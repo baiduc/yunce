@@ -10,32 +10,25 @@ struct LibraryView: View {
     @State private var showUploads = false
     @State private var showDenied = false
     @State private var pendingDelete: CloudPhoto?
-    @State private var showsChrome = false
 
     private let columns = [GridItem(.adaptive(minimum: 108), spacing: 2)]
 
-    private var chrome: Bool {
-        showsChrome || (model.photos.isEmpty && !model.isLoading)
-    }
-
     var body: some View {
         VStack(spacing: 0) {
-            if chrome {
-                header
-                filters
-                if model.libraryLimited {
-                    Text("当前只能上传你允许访问的照片。实况图若选不到，请在系统设置里允许云册访问所有照片。")
-                        .font(.footnote)
-                        .foregroundStyle(Theme.muted)
-                        .padding(.horizontal, 18)
-                        .padding(.bottom, 10)
-                }
+            header
+            filters
+            if model.libraryLimited {
+                Text("当前只能上传你允许访问的照片。实况图若选不到，请在系统设置里允许云册访问所有照片。")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.muted)
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 10)
             }
             content
         }
         .background(Theme.bg)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if chrome, !model.uploads.isEmpty { bottomBar }
+            if !model.uploads.isEmpty { bottomBar }
         }
         .sheet(isPresented: $showPicker) {
             PhotoPicker(isPresented: $showPicker) { ids in
@@ -53,15 +46,9 @@ struct LibraryView: View {
             UploadQueueView()
                 .environment(model)
         }
-        .fullScreenCover(item: $opened, onDismiss: { showsChrome = false }) { photo in
+        .fullScreenCover(item: $opened) { photo in
             PhotoDetailView(photo: photo)
                 .environment(model)
-        }
-        .onChange(of: model.banner) { _, banner in
-            if banner != nil { showsChrome = true }
-        }
-        .onChange(of: model.uploads.count) { old, new in
-            if new > old { showsChrome = true }
         }
         .alert("需要相册权限", isPresented: $showDenied) {
             Button("去设置") { openSettings() }
@@ -98,7 +85,6 @@ struct LibraryView: View {
                     .font(.subheadline)
                     .foregroundStyle(Theme.muted)
             }
-            .onTapGesture { toggleChrome() }
             Spacer()
             HStack(spacing: 8) {
                 Button(action: uploadTapped) {
@@ -179,20 +165,18 @@ struct LibraryView: View {
             empty
         } else {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: chrome ? 18 : 2) {
-                    if chrome, let banner = model.banner {
+                LazyVStack(alignment: .leading, spacing: 18) {
+                    if let banner = model.banner {
                         Text(banner)
                             .font(.footnote)
                             .foregroundStyle(Theme.danger)
                             .padding(.horizontal, 18)
                     }
                     ForEach(model.photos.groupedByDay()) { section in
-                        if chrome {
-                            Text(section.title)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(Theme.ink)
-                                .padding(.horizontal, 18)
-                        }
+                        Text(section.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Theme.ink)
+                            .padding(.horizontal, 18)
                         LazyVGrid(columns: columns, spacing: 2) {
                             ForEach(section.photos) { photo in
                                 cell(photo)
@@ -212,7 +196,6 @@ struct LibraryView: View {
                 .padding(.bottom, 12)
             }
             .refreshable { await model.reload() }
-            .modifier(LibraryReveal(enabled: !chrome, action: toggleChrome))
         }
     }
 
@@ -263,19 +246,9 @@ struct LibraryView: View {
         }
     }
 
-    private func toggleChrome() {
-        withAnimation(.easeInOut(duration: 0.2)) { showsChrome.toggle() }
-    }
-
     private func cell(_ photo: CloudPhoto) -> some View {
-        Group {
-            if chrome {
-                Button { opened = photo } label: { thumb(photo) }
-                    .buttonStyle(.plain)
-            } else {
-                thumb(photo)
-            }
-        }
+        Button { opened = photo } label: { thumb(photo) }
+            .buttonStyle(.plain)
         .accessibilityLabel(accessibilityName(photo))
         .contextMenu {
             Button("查看", systemImage: "eye") { opened = photo }
@@ -298,7 +271,7 @@ struct LibraryView: View {
             }
             .clipped()
             .overlay(alignment: .bottomLeading) {
-                if chrome && (photo.kind == .live || photo.kind == .video) {
+                if photo.kind == .live || photo.kind == .video {
                     Image(systemName: photo.kind == .live ? "livephoto" : "video.fill")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(Theme.ink)
@@ -395,19 +368,6 @@ struct LibraryView: View {
     private func openSettings() {
         guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
         UIApplication.shared.open(url)
-    }
-}
-
-private struct LibraryReveal: ViewModifier {
-    var enabled: Bool
-    var action: () -> Void
-
-    func body(content: Content) -> some View {
-        if enabled {
-            content.onTapGesture(perform: action)
-        } else {
-            content
-        }
     }
 }
 
