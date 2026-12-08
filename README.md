@@ -15,11 +15,11 @@ iPhone 上的相册云盘。照片、视频和实况图都上传到你自己的�
 
 ## 启动服务器
 
-在这台 Windows 电脑上：
+在这台 Windows 电脑上，用 cmd：
 
-```powershell
-cd C:\Users\MYH\Documents\YunCe\server
-powershell -ExecutionPolicy Bypass -File .\run.ps1
+```bat
+cd /d C:\Users\MYH\Documents\YunCe\server
+run.cmd
 ```
 
 终端会打印手机要填写的地址，类似 `http://192.168.1.8:8787`。手机和电脑连同一个 Wi-Fi。不要填 `localhost`，那是手机自己。如果系统询问防火墙，允许 Python 访问专用网络。
@@ -30,9 +30,10 @@ powershell -ExecutionPolicy Bypass -File .\run.ps1
 
 换端口：
 
-```powershell
-$env:PORT = "8790"
-powershell -ExecutionPolicy Bypass -File .\run.ps1
+```bat
+cd /d C:\Users\MYH\Documents\YunCe\server
+set PORT=8790
+run.cmd
 ```
 
 ## 没有 Mac 时安装到 iPhone
