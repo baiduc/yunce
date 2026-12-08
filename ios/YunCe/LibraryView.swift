@@ -4,15 +4,25 @@ import SwiftUI
 
 struct LibraryView: View {
     @Environment(AppModel.self) private var model
+    @State private var opened: CloudPhoto?
     @State private var showPicker = false
     @State private var showSettings = false
     @State private var showUploads = false
     @State private var showDenied = false
+    @State private var pendingDelete: CloudPhoto?
+    @State private var showsChrome = false
+
+    private let columns = [GridItem(.adaptive(minimum: 108), spacing: 2)]
+
+    private var chrome: Bool {
+        showsChrome || (model.photos.isEmpty && !model.isLoading)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            if model.photos.isEmpty {
+            if chrome {
                 header
+                filters
                 if model.libraryLimited {
                     Text("当前只能上传你允许访问的照片。实况图若选不到，请在系统设置里允许云册访问所有照片。")
                         .font(.footnote)
@@ -25,7 +35,7 @@ struct LibraryView: View {
         }
         .background(Theme.bg)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if !model.uploads.isEmpty, model.photos.isEmpty { bottomBar }
+            if chrome, !model.uploads.isEmpty { bottomBar }
         }
         .sheet(isPresented: $showPicker) {
             PhotoPicker(isPresented: $showPicker) { ids in
@@ -43,11 +53,38 @@ struct LibraryView: View {
             UploadQueueView()
                 .environment(model)
         }
+        .fullScreenCover(item: $opened, onDismiss: { showsChrome = false }) { photo in
+            PhotoDetailView(photo: photo)
+                .environment(model)
+        }
+        .onChange(of: model.banner) { _, banner in
+            if banner != nil { showsChrome = true }
+        }
+        .onChange(of: model.uploads.count) { old, new in
+            if new > old { showsChrome = true }
+        }
         .alert("需要相册权限", isPresented: $showDenied) {
             Button("去设置") { openSettings() }
             Button("取消", role: .cancel) {}
         } message: {
             Text("实况图要连同原始视频一起上传，需要读取相册里的原文件。")
+        }
+        .confirmationDialog(
+            "从云册删除？",
+            isPresented: Binding(
+                get: { pendingDelete != nil },
+                set: { if !$0 { pendingDelete = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("删除", role: .destructive) {
+                if let photo = pendingDelete {
+                    Task { await remove(photo) }
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("只从云册删除，手机相册里的原图还在。")
         }
     }
 
@@ -61,6 +98,7 @@ struct LibraryView: View {
                     .font(.subheadline)
                     .foregroundStyle(Theme.muted)
             }
+            .onTapGesture { toggleChrome() }
             Spacer()
             HStack(spacing: 8) {
                 Button(action: uploadTapped) {
@@ -93,6 +131,43 @@ struct LibraryView: View {
         return "\(model.total) 张 · \(model.liveCount) 张实况"
     }
 
+    private var filters: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(LibraryFilter.allCases) { filter in
+                    Button {
+                        Task { await model.setFilter(filter) }
+                    } label: {
+                        HStack(spacing: 5) {
+                            if filter == .live {
+                                Image(systemName: "livephoto")
+                            }
+                            Text(filter.title)
+                        }
+                        .font(.subheadline.weight(.medium))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .foregroundStyle(model.filter == filter ? Theme.onLive : Theme.ink)
+                        .background(chipColor(filter), in: Capsule())
+                        .overlay {
+                            if model.filter != filter {
+                                Capsule().stroke(Theme.line, lineWidth: 1)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.bottom, 12)
+        }
+    }
+
+    private func chipColor(_ filter: LibraryFilter) -> Color {
+        guard model.filter == filter else { return .clear }
+        return filter == .live ? Theme.live : Theme.ink
+    }
+
     @ViewBuilder
     private var content: some View {
         if model.isLoading && model.photos.isEmpty {
@@ -102,14 +177,42 @@ struct LibraryView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if model.photos.isEmpty {
             empty
-        } else if let first = model.photos.first {
-            PhotoDetailView(
-                photo: first,
-                embedded: true,
-                onUpload: uploadTapped,
-                onSettings: { showSettings = true },
-                onUploads: { showUploads = true }
-            )
+        } else {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: chrome ? 18 : 2) {
+                    if chrome, let banner = model.banner {
+                        Text(banner)
+                            .font(.footnote)
+                            .foregroundStyle(Theme.danger)
+                            .padding(.horizontal, 18)
+                    }
+                    ForEach(model.photos.groupedByDay()) { section in
+                        if chrome {
+                            Text(section.title)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Theme.ink)
+                                .padding(.horizontal, 18)
+                        }
+                        LazyVGrid(columns: columns, spacing: 2) {
+                            ForEach(section.photos) { photo in
+                                cell(photo)
+                            }
+                        }
+                    }
+                    if model.nextBefore != nil {
+                        ProgressView()
+                            .tint(Theme.live)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 16)
+                            .task(id: model.photos.count) {
+                                await model.loadMore()
+                            }
+                    }
+                }
+                .padding(.bottom, 12)
+            }
+            .refreshable { await model.reload() }
+            .modifier(LibraryReveal(enabled: !chrome, action: toggleChrome))
         }
     }
 
@@ -158,6 +261,57 @@ struct LibraryView: View {
         case .live: "上传时选一张带实况标记的照片。"
         case .image, .video: "这个分类里还没有内容。"
         }
+    }
+
+    private func toggleChrome() {
+        withAnimation(.easeInOut(duration: 0.2)) { showsChrome.toggle() }
+    }
+
+    private func cell(_ photo: CloudPhoto) -> some View {
+        Group {
+            if chrome {
+                Button { opened = photo } label: { thumb(photo) }
+                    .buttonStyle(.plain)
+            } else {
+                thumb(photo)
+            }
+        }
+        .accessibilityLabel(accessibilityName(photo))
+        .contextMenu {
+            Button("查看", systemImage: "eye") { opened = photo }
+            Button("删除", systemImage: "trash", role: .destructive) { pendingDelete = photo }
+        }
+        .onAppear { model.loadThumb(photo.id) }
+    }
+
+    private func thumb(_ photo: CloudPhoto) -> some View {
+        Color.clear
+            .aspectRatio(1, contentMode: .fit)
+            .overlay {
+                if let image = model.thumbnails.images[photo.id] {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    Theme.elevated
+                }
+            }
+            .clipped()
+            .overlay(alignment: .bottomLeading) {
+                if chrome && (photo.kind == .live || photo.kind == .video) {
+                    Image(systemName: photo.kind == .live ? "livephoto" : "video.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Theme.ink)
+                        .padding(5)
+                        .background(Theme.bg.opacity(0.82), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .padding(6)
+                }
+            }
+            .contentShape(Rectangle())
+    }
+
+    private func accessibilityName(_ photo: CloudPhoto) -> String {
+        "\(photo.kind.title) \(YunCeFormat.fullDate(photo.displayDate))"
     }
 
     private var bottomBar: some View {
@@ -230,9 +384,30 @@ struct LibraryView: View {
         }
     }
 
+    private func remove(_ photo: CloudPhoto) async {
+        do {
+            try await model.delete(photo)
+        } catch {
+            model.banner = error.localizedDescription
+        }
+    }
+
     private func openSettings() {
         guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
         UIApplication.shared.open(url)
+    }
+}
+
+private struct LibraryReveal: ViewModifier {
+    var enabled: Bool
+    var action: () -> Void
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.onTapGesture(perform: action)
+        } else {
+            content
+        }
     }
 }
 
