@@ -86,6 +86,8 @@ final class AppModel {
     private var tokenSeed = 0
     private var speedMark: (id: UUID, time: Date, bytes: Int64)?
     private var fileTasks: [String: Task<URL, Error>] = [:]
+    private let backgroundGate = BackgroundGate()
+    private var announcedBackground = false
 
     private enum Keys {
         static let server = "yunce.serverURL"
@@ -106,7 +108,26 @@ final class AppModel {
             return
         }
         phase = .library
+        UploadSession.shared.reconnect()
         await reload()
+    }
+
+    func noteBackground() {
+        guard draining || inflight != nil || hasPendingUpload else { return }
+        beginBackgroundWindow()
+        guard !announcedBackground else { return }
+        announcedBackground = true
+        log("进入后台，正在传输的会继续")
+    }
+
+    func noteForeground() {
+        let paused = backgroundGate.takeYield()
+        announcedBackground = false
+        guard hasPendingUpload || paused else { return }
+        if paused {
+            log("回到前台，继续上传")
+        }
+        resumeUploads()
     }
 
     func connect(code: String) async -> String? {
@@ -421,7 +442,12 @@ final class AppModel {
     }
 
     private func drain() async {
+        beginBackgroundWindow()
         while true {
+            if backgroundGate.yielded {
+                log("后台时间用完了，剩下的回到云册后继续")
+                break
+            }
             reconcileQueue()
             guard !queue.isEmpty else { break }
             let id = queue.removeFirst()
@@ -429,6 +455,8 @@ final class AppModel {
             await runCancellable(id)
         }
         draining = false
+        endBackgroundWindow()
+        guard !backgroundGate.yielded else { return }
         reconcileQueue()
         if !queue.isEmpty {
             ensureDrain()
@@ -464,15 +492,14 @@ final class AppModel {
             failUpload(jobID, token: token, "还没有连上电脑")
             return
         }
-        let background = UIApplication.shared.beginBackgroundTask(withName: "YunCeUpload") {}
-        defer {
-            if background != .invalid {
-                UIApplication.shared.endBackgroundTask(background)
-            }
-        }
         let identifier = uploads.first(where: { $0.id == jobID })?.localIdentifier ?? ""
+        var handedOff = false
         do {
             try Task.checkCancellation()
+            if backgroundGate.yielded {
+                requeue(jobID, token: token)
+                return
+            }
             updateUpload(jobID, token: token, phase: "正在读取原文件", progress: 0.02)
             let exported = try await PhotoArchive.export(localIdentifier: identifier) { phase, value in
                 self.updateUpload(jobID, token: token, phase: phase, progress: value * 0.7)
@@ -483,6 +510,7 @@ final class AppModel {
             guard phase == .library else { return }
             speedMark = (jobID, Date(), 0)
             updateUpload(jobID, token: token, phase: "正在上传", progress: 0.7)
+            handedOff = true
             let photo = try await client.upload(bundle: exported, base: context) { sent, expected in
                 Task { @MainActor in
                     self.noteBytes(jobID, token: token, sent: sent, expected: expected)
@@ -503,9 +531,16 @@ final class AppModel {
             place(photo)
         } catch is CancellationError {
             clearSpeed(jobID)
+            if !handedOff && backgroundGate.yielded {
+                requeue(jobID, token: token)
+            }
             return
         } catch {
             clearSpeed(jobID)
+            if !handedOff && backgroundGate.yielded {
+                requeue(jobID, token: token)
+                return
+            }
             failUpload(jobID, token: token, error.localizedDescription)
         }
     }
@@ -585,6 +620,36 @@ final class AppModel {
         }
     }
 
+    private var hasPendingUpload: Bool {
+        if inflight != nil || !queue.isEmpty { return true }
+        return uploads.contains { $0.error == nil && ($0.phase == "等待上传" || $0.phase == "正在上传" || $0.phase == "正在读取原文件") }
+    }
+
+    private func beginBackgroundWindow() {
+        backgroundGate.begin(name: "YunCeUpload") { [weak self] in
+            Task { @MainActor in
+                self?.log("后台时间用完了，正在传输的会接着传")
+            }
+        }
+    }
+
+    private func endBackgroundWindow() {
+        backgroundGate.end()
+    }
+
+    private func requeue(_ id: UUID, token: Int) {
+        guard runTokens[id] == token, let index = uploads.firstIndex(where: { $0.id == id }) else { return }
+        uploads[index].phase = "等待上传"
+        uploads[index].error = nil
+        uploads[index].progress = 0
+        uploads[index].speedText = ""
+        uploads[index].bytesSent = 0
+        if !queue.contains(id) {
+            queue.insert(id, at: 0)
+        }
+        log("\(uploads[index].title)：回到前台后继续")
+    }
+
     private func sessionContext() -> URL? {
         ServerURL.normalize(serverURL)
     }
@@ -594,6 +659,65 @@ private struct InflightWork {
     var id: UUID
     var task: Task<Void, Never>
     var gate: UploadResumeGate
+}
+
+private final class BackgroundGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: UIBackgroundTaskIdentifier = .invalid
+    private(set) var yielded = false
+
+    func begin(name: String, onExpire: @escaping () -> Void) {
+        lock.lock()
+        if yielded || task != .invalid {
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+        var id: UIBackgroundTaskIdentifier = .invalid
+        id = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+            self?.markYielded()
+            onExpire()
+        }
+        lock.lock()
+        if yielded || task != .invalid {
+            lock.unlock()
+            if id != .invalid {
+                UIApplication.shared.endBackgroundTask(id)
+            }
+            return
+        }
+        task = id
+        lock.unlock()
+    }
+
+    func markYielded() {
+        lock.lock()
+        yielded = true
+        let current = task
+        task = .invalid
+        lock.unlock()
+        if current != .invalid {
+            UIApplication.shared.endBackgroundTask(current)
+        }
+    }
+
+    func end() {
+        lock.lock()
+        let current = task
+        task = .invalid
+        lock.unlock()
+        if current != .invalid {
+            UIApplication.shared.endBackgroundTask(current)
+        }
+    }
+
+    func takeYield() -> Bool {
+        lock.lock()
+        let value = yielded
+        yielded = false
+        lock.unlock()
+        return value
+    }
 }
 
 private final class UploadResumeGate: @unchecked Sendable {

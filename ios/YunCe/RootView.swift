@@ -17,6 +17,16 @@ struct RootView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.bg)
         .task { await model.bootstrap() }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            model.noteBackground()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            model.noteForeground()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .yunceUploadsNeedRefresh)) { _ in
+            guard model.phase == .library else { return }
+            Task { await model.reload() }
+        }
     }
 }
 

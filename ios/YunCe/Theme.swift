@@ -1,14 +1,14 @@
 import SwiftUI
 
 enum Theme {
-    static let bg = Color(red: 0.071, green: 0.067, blue: 0.059)
-    static let elevated = Color(red: 0.125, green: 0.118, blue: 0.106)
-    static let ink = Color(red: 0.96, green: 0.945, blue: 0.91)
-    static let muted = Color(red: 0.62, green: 0.59, blue: 0.54)
-    static let line = Color.white.opacity(0.10)
-    static let live = Color(red: 1.0, green: 0.42, blue: 0.24)
-    static let danger = Color(red: 1.0, green: 0.48, blue: 0.40)
-    static let onLive = Color(red: 0.16, green: 0.07, blue: 0.04)
+    static let bg = Color(uiColor: .systemBackground)
+    static let elevated = Color.primary.opacity(0.06)
+    static let ink = Color.primary
+    static let muted = Color.secondary
+    static let line = Color.primary.opacity(0.18)
+    static let live = Color.primary
+    static let danger = Color.primary
+    static let onLive = Color(uiColor: .systemBackground)
 }
 
 struct LiveMark: View {

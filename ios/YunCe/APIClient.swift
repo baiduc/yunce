@@ -148,8 +148,7 @@ enum MultipartBody {
         }
 
         let boundary = "YunCe\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
-        let destination = FileManager.default.temporaryDirectory
-            .appendingPathComponent("yunce-upload-\(UUID().uuidString).body")
+        let destination = spoolDirectory.appendingPathComponent("yunce-upload-\(UUID().uuidString).body")
         FileManager.default.createFile(atPath: destination.path, contents: nil)
         let output = try FileHandle(forWritingTo: destination)
         defer { try? output.close() }
@@ -197,6 +196,13 @@ enum MultipartBody {
         let allowed = CharacterSet.urlPathAllowed
         let encoded = filename.addingPercentEncoding(withAllowedCharacters: allowed) ?? ascii
         return "Content-Disposition: form-data; name=\"\(field)\"; filename=\"\(ascii)\"; filename*=UTF-8''\(encoded)\r\n"
+    }
+
+    static var spoolDirectory: URL {
+        let url = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("YunCeUploads", isDirectory: true)
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
     }
 }
 
@@ -249,10 +255,9 @@ final class APIClient {
         let prepared = try await Task.detached(priority: .userInitiated) {
             try MultipartBody.make(bundle: bundle)
         }.value
-        defer { try? FileManager.default.removeItem(at: prepared.file) }
         var request = makeRequest(base: base, path: "v1/photos", method: "POST", query: [])
         request.setValue("multipart/form-data; boundary=\(prepared.boundary)", forHTTPHeaderField: "Content-Type")
-        let data = try await transfers.upload(request: request, file: prepared.file, progress: progress)
+        let data = try await UploadSession.shared.upload(request: request, file: prepared.file, progress: progress)
         return try Self.decode(CloudPhoto.self, from: data)
     }
 
@@ -524,4 +529,161 @@ private final class TransferCenter: NSObject, URLSessionDataDelegate, URLSession
         box.completion?(.failure(mapped))
         box.downloadCompletion?(.failure(mapped))
     }
+}
+
+extension Notification.Name {
+    static let yunceUploadsNeedRefresh = Notification.Name("yunceUploadsNeedRefresh")
+}
+
+final class UploadSession: NSObject, URLSessionDelegate, URLSessionTaskDelegate, URLSessionDataDelegate {
+    static let shared = UploadSession()
+    static let identifier = "com.yunce.photo.uploads"
+
+    private let lock = NSLock()
+    private var boxes: [Int: UploadBox] = [:]
+    private var eventsHandler: (() -> Void)?
+    private var deliveredOrphan = false
+    private var didSweep = false
+
+    private lazy var session: URLSession = {
+        let configuration = URLSessionConfiguration.background(withIdentifier: Self.identifier)
+        configuration.isDiscretionary = false
+        configuration.sessionSendsLaunchEvents = true
+        configuration.allowsCellularAccess = true
+        return URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
+    }()
+
+    private override init() {
+        super.init()
+    }
+
+    func handleEvents(_ handler: @escaping () -> Void) {
+        lock.lock()
+        let previous = eventsHandler
+        eventsHandler = handler
+        lock.unlock()
+        if let previous {
+            DispatchQueue.main.async { previous() }
+        }
+        reconnect()
+    }
+
+    func reconnect() {
+        _ = session
+        sweepOldFiles()
+    }
+
+    func upload(request: URLRequest, file: URL, progress: @escaping (Int64, Int64) -> Void) async throws -> Data {
+        reconnect()
+        let holder = UploadTaskHolder()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let task = session.uploadTask(with: request, fromFile: file)
+                holder.task = task
+                let box = UploadBox()
+                box.file = file
+                box.progress = progress
+                box.completion = { continuation.resume(with: $0) }
+                lock.lock()
+                boxes[task.taskIdentifier] = box
+                lock.unlock()
+                task.resume()
+            }
+        } onCancel: {
+            holder.task?.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        boxes[dataTask.taskIdentifier]?.data.append(data)
+        lock.unlock()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didSendBodyData bytesSent: Int64,
+        totalBytesSent: Int64,
+        totalBytesExpectedToSend: Int64
+    ) {
+        lock.lock()
+        let callback = boxes[task.taskIdentifier]?.progress
+        lock.unlock()
+        callback?(totalBytesSent, totalBytesExpectedToSend)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        let box = boxes.removeValue(forKey: task.taskIdentifier)
+        if box == nil { deliveredOrphan = true }
+        lock.unlock()
+        if let file = box?.file {
+            try? FileManager.default.removeItem(at: file)
+        }
+        guard let box else { return }
+        if let error {
+            box.completion?(.failure(Self.map(error)))
+            return
+        }
+        let status = (task.response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200...299).contains(status) else {
+            box.completion?(.failure(APIError.server(
+                status: status,
+                message: APIError.explain(data: box.data, status: status)
+            )))
+            return
+        }
+        box.completion?(.success(box.data))
+    }
+
+    func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
+        lock.lock()
+        let handler = eventsHandler
+        let orphan = deliveredOrphan
+        eventsHandler = nil
+        deliveredOrphan = false
+        lock.unlock()
+        DispatchQueue.main.async {
+            if orphan {
+                NotificationCenter.default.post(name: .yunceUploadsNeedRefresh, object: nil)
+            }
+            handler?()
+        }
+    }
+
+    private func sweepOldFiles() {
+        lock.lock()
+        if didSweep {
+            lock.unlock()
+            return
+        }
+        didSweep = true
+        lock.unlock()
+        let cutoff = Date().addingTimeInterval(-7 * 24 * 60 * 60)
+        let files = (try? FileManager.default.contentsOfDirectory(
+            at: MultipartBody.spoolDirectory,
+            includingPropertiesForKeys: [.contentModificationDateKey]
+        )) ?? []
+        for file in files {
+            let date = (try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if date < cutoff {
+                try? FileManager.default.removeItem(at: file)
+            }
+        }
+    }
+
+    private static func map(_ error: Error) -> Error {
+        if let urlError = error as? URLError {
+            return urlError.code == .cancelled ? CancellationError() : APIError.transport(urlError)
+        }
+        return error
+    }
+}
+
+private final class UploadBox {
+    var data = Data()
+    var file: URL?
+    var progress: ((Int64, Int64) -> Void)?
+    var completion: ((Result<Data, Error>) -> Void)?
 }

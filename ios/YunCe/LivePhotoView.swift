@@ -3,9 +3,11 @@ import AVKit
 import Photos
 import PhotosUI
 import SwiftUI
+import UIKit
 
 struct LivePhotoPlayer: UIViewRepresentable {
     var livePhoto: PHLivePhoto
+    var onTap: () -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -15,11 +17,15 @@ struct LivePhotoPlayer: UIViewRepresentable {
         let view = PHLivePhotoView()
         view.contentMode = .scaleAspectFit
         view.clipsToBounds = true
+        view.delegate = context.coordinator
         view.playbackGestureRecognizer.isEnabled = true
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tapped))
+        view.addGestureRecognizer(tap)
         return view
     }
 
     func updateUIView(_ uiView: PHLivePhotoView, context: Context) {
+        context.coordinator.onTap = onTap
         guard uiView.livePhoto !== livePhoto else { return }
         uiView.livePhoto = livePhoto
         guard !context.coordinator.didHint else { return }
@@ -29,8 +35,31 @@ struct LivePhotoPlayer: UIViewRepresentable {
         uiView.startPlayback(with: .hint)
     }
 
-    final class Coordinator {
+    final class Coordinator: NSObject, PHLivePhotoViewDelegate {
+        var onTap: () -> Void = {}
         var didHint = false
+        private var playing = false
+        private var suppressNextTap = false
+
+        func livePhotoView(_ livePhotoView: PHLivePhotoView, willBeginPlaybackWith playbackStyle: PHLivePhotoViewPlaybackStyle) {
+            guard playbackStyle == .full else { return }
+            playing = true
+        }
+
+        func livePhotoView(_ livePhotoView: PHLivePhotoView, didEndPlaybackWith playbackStyle: PHLivePhotoViewPlaybackStyle) {
+            guard playbackStyle == .full else { return }
+            playing = false
+            suppressNextTap = true
+        }
+
+        @objc func tapped() {
+            if suppressNextTap {
+                suppressNextTap = false
+                return
+            }
+            guard !playing else { return }
+            onTap()
+        }
     }
 }
 
@@ -93,7 +122,9 @@ private final class LivePhotoGate: @unchecked Sendable {
 
 struct StillPhotoView: View {
     var image: UIImage
+    var onSingleTap: () -> Void = {}
     @State private var scale: CGFloat = 1
+    @State private var singleTap: Task<Void, Never>?
 
     var body: some View {
         Image(uiImage: image)
@@ -110,8 +141,17 @@ struct StillPhotoView: View {
                     }
             )
             .onTapGesture(count: 2) {
+                singleTap?.cancel()
                 withAnimation(.spring(duration: 0.25)) {
                     scale = scale > 1 ? 1 : 2.5
+                }
+            }
+            .onTapGesture(count: 1) {
+                singleTap?.cancel()
+                singleTap = Task {
+                    try? await Task.sleep(for: .milliseconds(260))
+                    guard !Task.isCancelled else { return }
+                    onSingleTap()
                 }
             }
     }
