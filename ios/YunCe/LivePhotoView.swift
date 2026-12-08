@@ -423,7 +423,7 @@ struct StreamingVideoPlayer: UIViewControllerRepresentable {
     }
 }
 
-private final class YunCePlayerController: AVPlayerViewController {
+final class YunCePlayerController: AVPlayerViewController {
     var onAppear: (() -> Void)?
 
     override func viewDidAppear(_ animated: Bool) {
