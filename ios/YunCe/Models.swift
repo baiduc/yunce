@@ -36,17 +36,6 @@ enum LibraryFilter: String, CaseIterable, Identifiable {
     }
 }
 
-struct Account: Codable, Equatable {
-    var id: String
-    var email: String
-    var name: String
-}
-
-struct AuthResponse: Decodable {
-    var token: String
-    var account: Account
-}
-
 struct CloudPhoto: Identifiable, Hashable, Decodable {
     var id: String
     var kind: PhotoKind
@@ -116,6 +105,25 @@ enum ServerURL {
             text.removeLast()
         }
         return text
+    }
+
+    static func candidates(from raw: String) -> [URL] {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var found: [String] = []
+        if let data = text.data(using: .utf8),
+           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let urls = object["urls"] as? [String] {
+            found.append(contentsOf: urls)
+        } else {
+            found = text.split(whereSeparator: { $0.isNewline || $0 == " " || $0 == "," || $0 == "，" }).map(String.init)
+        }
+        var result: [URL] = []
+        var seen = Set<String>()
+        for item in found {
+            guard let canonical = canonical(item), let url = normalize(item), seen.insert(canonical).inserted else { continue }
+            result.append(url)
+        }
+        return result
     }
 }
 

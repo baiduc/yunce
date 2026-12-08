@@ -40,39 +40,23 @@ def main() -> None:
         with TestClient(yunce.app) as client:
             health = client.get("/v1/health")
             assert health.status_code == 200 and health.json()["ok"] is True
+            assert health.json()["service"] == "yunce"
+            connect = client.get("/v1/connect")
+            assert connect.status_code == 200, connect.text
+            connect_body = connect.json()
+            assert connect_body["service"] == "yunce"
+            assert isinstance(connect_body["urls"], list)
+            assert all(not url.startswith("http://127.") for url in connect_body["urls"])
             page = client.get("/")
-            assert page.status_code == 200 and "云册" in page.text
+            assert page.status_code == 200 and "二维码" in page.text and "<svg" in page.text
+            for url in connect_body["urls"]:
+                assert url in page.text
 
-            denied = client.get("/v1/photos")
-            assert denied.status_code == 401
-
-            short = client.post("/v1/auth/register", json={"email": "a@b.com", "password": "123", "name": "甲"})
-            assert short.status_code == 400
-
-            first = client.post(
-                "/v1/auth/register",
-                json={"email": "A@Example.com", "password": "secret1", "name": "甲"},
-            )
-            assert first.status_code == 200, first.text
-            token = first.json()["token"]
-            assert first.json()["account"]["email"] == "a@example.com"
-            headers = {"Authorization": f"Bearer {token}"}
-
-            duplicate = client.post(
-                "/v1/auth/register",
-                json={"email": "a@example.com", "password": "secret1", "name": "甲"},
-            )
-            assert duplicate.status_code == 400
-
-            bad_login = client.post("/v1/auth/login", json={"email": "a@example.com", "password": "nope!!"})
-            assert bad_login.status_code == 401
-
-            me = client.get("/v1/me", headers=headers)
-            assert me.json()["name"] == "甲"
+            open_library = client.get("/v1/photos")
+            assert open_library.status_code == 200 and open_library.json()["total"] == 0
 
             image = client.post(
                 "/v1/photos",
-                headers=headers,
                 data={
                     "kind": "image",
                     "width": "12",
@@ -93,7 +77,6 @@ def main() -> None:
 
             again = client.post(
                 "/v1/photos",
-                headers=headers,
                 data={"kind": "image", "width": "12", "height": "8", "image_filename": "evil.jpg"},
                 files={"image": ("evil.jpg", JPEG, "image/jpeg")},
             )
@@ -103,7 +86,6 @@ def main() -> None:
 
             missing_video = client.post(
                 "/v1/photos",
-                headers=headers,
                 data={"kind": "live", "image_filename": "IMG.HEIC"},
                 files={"image": ("IMG.HEIC", b"still-bytes", "image/heic")},
             )
@@ -111,7 +93,6 @@ def main() -> None:
 
             live = client.post(
                 "/v1/photos",
-                headers=headers,
                 data={
                     "kind": "live",
                     "width": "4032",
@@ -137,42 +118,33 @@ def main() -> None:
             assert live_body["content_id"] == "LIVE-CONTENT-ID"
             live_id = live_body["id"]
 
-            still = client.get(f"/v1/photos/{live_id}/image", headers=headers)
-            movie = client.get(f"/v1/photos/{live_id}/video", headers=headers)
+            still = client.get(f"/v1/photos/{live_id}/image")
+            movie = client.get(f"/v1/photos/{live_id}/video")
             assert still.status_code == 200 and still.content == b"heic-bytes-original"
             assert movie.status_code == 200 and movie.content == b"mov-bytes-original"
             assert "IMG_0001.HEIC" in still.headers.get("content-disposition", "")
 
-            listed = client.get("/v1/photos", headers=headers)
+            listed = client.get("/v1/photos")
             assert listed.status_code == 200
             body = listed.json()
             assert body["total"] == 2
             assert body["live_count"] == 1
             assert [item["kind"] for item in body["items"]] == ["image", "live"]
 
-            only_live = client.get("/v1/photos?kind=live", headers=headers)
+            only_live = client.get("/v1/photos?kind=live")
             assert [item["id"] for item in only_live.json()["items"]] == [live_id]
 
-            page1 = client.get("/v1/photos?limit=1", headers=headers).json()
+            page1 = client.get("/v1/photos?limit=1").json()
             assert len(page1["items"]) == 1 and page1["next_before"]
-            page2 = client.get("/v1/photos", headers=headers, params={"limit": 1, "before": page1["next_before"]}).json()
+            page2 = client.get("/v1/photos", params={"limit": 1, "before": page1["next_before"]}).json()
             assert len(page2["items"]) == 1
             assert page2["items"][0]["id"] != page1["items"][0]["id"]
             assert page2["next_before"] is None
 
-            other = client.post(
-                "/v1/auth/register",
-                json={"email": "b@example.com", "password": "secret2", "name": "乙"},
-            )
-            other_headers = {"Authorization": f"Bearer {other.json()['token']}"}
-            hidden = client.get(f"/v1/photos/{live_id}/video", headers=other_headers)
-            assert hidden.status_code == 404
-            assert client.get("/v1/photos", headers=other_headers).json()["total"] == 0
-
-            removed = client.delete(f"/v1/photos/{live_id}", headers=headers)
+            removed = client.delete(f"/v1/photos/{live_id}")
             assert removed.status_code == 204
-            assert client.get(f"/v1/photos/{live_id}/image", headers=headers).status_code == 404
-            assert client.get("/v1/photos", headers=headers).json()["live_count"] == 0
+            assert client.get(f"/v1/photos/{live_id}/image").status_code == 404
+            assert client.get("/v1/photos").json()["live_count"] == 0
 
             blobs = Path(temp) / "blobs"
             for path in blobs.rglob("*"):

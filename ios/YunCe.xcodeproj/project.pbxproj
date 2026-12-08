@@ -11,7 +11,6 @@
 		A10000000000000000000041 /* YunCeApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000021 /* YunCeApp.swift */; };
 		A10000000000000000000042 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000022 /* Theme.swift */; };
 		A10000000000000000000043 /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000023 /* Models.swift */; };
-		A10000000000000000000044 /* KeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000024 /* KeychainStore.swift */; };
 		A10000000000000000000045 /* APIClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000025 /* APIClient.swift */; };
 		A10000000000000000000046 /* PhotoArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000026 /* PhotoArchive.swift */; };
 		A10000000000000000000047 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000027 /* AppModel.swift */; };
@@ -28,7 +27,6 @@
 		A10000000000000000000021 /* YunCeApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YunCeApp.swift; sourceTree = "<group>"; };
 		A10000000000000000000022 /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
 		A10000000000000000000023 /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
-		A10000000000000000000024 /* KeychainStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeychainStore.swift; sourceTree = "<group>"; };
 		A10000000000000000000025 /* APIClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = APIClient.swift; sourceTree = "<group>"; };
 		A10000000000000000000026 /* PhotoArchive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhotoArchive.swift; sourceTree = "<group>"; };
 		A10000000000000000000027 /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
@@ -82,7 +80,6 @@
 				A10000000000000000000027 /* AppModel.swift */,
 				A10000000000000000000026 /* PhotoArchive.swift */,
 				A10000000000000000000025 /* APIClient.swift */,
-				A10000000000000000000024 /* KeychainStore.swift */,
 				A10000000000000000000023 /* Models.swift */,
 				A10000000000000000000022 /* Theme.swift */,
 				A10000000000000000000030 /* Assets.xcassets */,
@@ -164,7 +161,6 @@
 				A10000000000000000000041 /* YunCeApp.swift in Sources */,
 				A10000000000000000000042 /* Theme.swift in Sources */,
 				A10000000000000000000043 /* Models.swift in Sources */,
-				A10000000000000000000044 /* KeychainStore.swift in Sources */,
 				A10000000000000000000045 /* APIClient.swift in Sources */,
 				A10000000000000000000046 /* PhotoArchive.swift in Sources */,
 				A10000000000000000000047 /* AppModel.swift in Sources */,

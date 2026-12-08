@@ -212,56 +212,56 @@ final class APIClient {
         jsonSession = URLSession(configuration: configuration)
     }
 
-    func register(base: URL, name: String, email: String, password: String) async throws -> AuthResponse {
-        try await sendJSON(
-            base: base,
-            path: "v1/auth/register",
-            method: "POST",
-            token: nil,
-            body: ["email": email, "password": password, "name": name]
-        )
+    func probe(base: URL) async -> Bool {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 2.5
+        configuration.timeoutIntervalForResource = 3
+        configuration.waitsForConnectivity = false
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        let session = URLSession(configuration: configuration)
+        defer { session.finishTasksAndInvalidate() }
+        var request = URLRequest(url: base.appending(path: "v1/health"))
+        request.httpMethod = "GET"
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        do {
+            let (payload, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return false }
+            guard let object = try JSONSerialization.jsonObject(with: payload) as? [String: Any] else { return false }
+            return (object["ok"] as? Bool) == true && (object["service"] as? String) == "yunce"
+        } catch {
+            return false
+        }
     }
 
-    func login(base: URL, email: String, password: String) async throws -> AuthResponse {
-        try await sendJSON(
-            base: base,
-            path: "v1/auth/login",
-            method: "POST",
-            token: nil,
-            body: ["email": email, "password": password]
-        )
-    }
-
-    func listPhotos(base: URL, token: String, kind: String?, before: String?) async throws -> PhotoPage {
+    func listPhotos(base: URL, kind: String?, before: String?) async throws -> PhotoPage {
         var items = [URLQueryItem(name: "limit", value: "40")]
         if let kind { items.append(URLQueryItem(name: "kind", value: kind)) }
         if let before { items.append(URLQueryItem(name: "before", value: before)) }
-        return try await sendJSON(base: base, path: "v1/photos", method: "GET", token: token, query: items)
+        return try await sendJSON(base: base, path: "v1/photos", method: "GET", query: items)
     }
 
-    func delete(photoID: String, base: URL, token: String) async throws {
-        let request = makeRequest(base: base, path: "v1/photos/\(photoID)", method: "DELETE", token: token, query: [])
+    func delete(photoID: String, base: URL) async throws {
+        let request = makeRequest(base: base, path: "v1/photos/\(photoID)", method: "DELETE", query: [])
         _ = try await data(for: request)
     }
 
-    func upload(bundle: ExportBundle, base: URL, token: String, progress: @escaping (Double) -> Void) async throws -> CloudPhoto {
+    func upload(bundle: ExportBundle, base: URL, progress: @escaping (Double) -> Void) async throws -> CloudPhoto {
         let prepared = try await Task.detached(priority: .userInitiated) {
             try MultipartBody.make(bundle: bundle)
         }.value
         defer { try? FileManager.default.removeItem(at: prepared.file) }
-        var request = makeRequest(base: base, path: "v1/photos", method: "POST", token: token, query: [])
+        var request = makeRequest(base: base, path: "v1/photos", method: "POST", query: [])
         request.setValue("multipart/form-data; boundary=\(prepared.boundary)", forHTTPHeaderField: "Content-Type")
         let data = try await transfers.upload(request: request, file: prepared.file, progress: progress)
         return try Self.decode(CloudPhoto.self, from: data)
     }
 
-    func download(url: URL, to destination: URL, token: String, progress: @escaping (Double) -> Void) async throws -> URL {
+    func download(url: URL, to destination: URL, progress: @escaping (Double) -> Void) async throws -> URL {
         if let size = Self.fileSize(destination), size > 0 {
             progress(1)
             return destination
         }
         var request = URLRequest(url: url)
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         return try await transfers.download(request: request, to: destination, progress: progress)
     }
@@ -270,11 +270,10 @@ final class APIClient {
         base: URL,
         path: String,
         method: String,
-        token: String?,
         query: [URLQueryItem] = [],
         body: [String: String]? = nil
     ) async throws -> Response {
-        var request = makeRequest(base: base, path: path, method: method, token: token, query: query)
+        var request = makeRequest(base: base, path: path, method: method, query: query)
         if let body {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
@@ -305,7 +304,7 @@ final class APIClient {
         }
     }
 
-    private func makeRequest(base: URL, path: String, method: String, token: String?, query: [URLQueryItem]) -> URLRequest {
+    private func makeRequest(base: URL, path: String, method: String, query: [URLQueryItem]) -> URLRequest {
         let clean = path.hasPrefix("/") ? String(path.dropFirst()) : path
         var components = URLComponents(url: base.appending(path: clean), resolvingAgainstBaseURL: false)
         if !query.isEmpty {
@@ -314,9 +313,6 @@ final class APIClient {
         var request = URLRequest(url: components?.url ?? base.appending(path: clean))
         request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        if let token {
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        }
         return request
     }
 

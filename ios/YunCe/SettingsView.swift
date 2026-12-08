@@ -9,25 +9,19 @@ struct SettingsView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
-                    if let account = model.account {
-                        section("账号") {
-                            Text(account.name)
-                                .font(.title3.weight(.semibold))
-                                .foregroundStyle(Theme.ink)
-                            Text(account.email)
-                                .font(.subheadline)
-                                .foregroundStyle(Theme.muted)
-                        }
-                    }
-
-                    section("服务器") {
-                        Text(model.serverURL.isEmpty ? "还没有填写" : model.serverURL)
+                    section("电脑") {
+                        Text(model.serverURL.isEmpty ? "还没有连接" : model.serverURL)
                             .font(.subheadline)
                             .foregroundStyle(Theme.ink)
                             .textSelection(.enabled)
-                        Text("更换地址时退出登录，再用新地址重新登录。")
+                        Text("换电脑或换了网络时，重新扫描页面上的二维码。")
                             .font(.footnote)
                             .foregroundStyle(Theme.muted)
+                        Button("重新扫码") {
+                            model.forgetServer()
+                            dismiss()
+                        }
+                        .foregroundStyle(Theme.ink)
                     }
 
                     section("本机缓存") {
@@ -51,12 +45,6 @@ struct SettingsView: View {
                             .foregroundStyle(Theme.muted)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-
-                    Button("退出登录", role: .destructive) {
-                        model.signOut()
-                        dismiss()
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
 
                     Text("云册 \(version)")
                         .font(.caption)

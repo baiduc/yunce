@@ -7,11 +7,10 @@
 from __future__ import annotations
 
 import hashlib
-import hmac
+import json
 import logging
 import os
 import re
-import secrets
 import shutil
 import socket
 import sqlite3
@@ -23,7 +22,7 @@ from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Response, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
@@ -32,8 +31,8 @@ from pydantic import BaseModel
 log = logging.getLogger("yunce")
 db_lock = threading.Lock()
 conn: sqlite3.Connection | None = None
-dummy_password_hash = ""
 MAX_BYTES = 4 * 1024 * 1024 * 1024
+LOCAL_USER_ID = "local"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -75,28 +74,6 @@ CREATE TABLE IF NOT EXISTS photos (
 CREATE UNIQUE INDEX IF NOT EXISTS photos_user_sha ON photos(user_id, sha256);
 CREATE INDEX IF NOT EXISTS photos_user_sort ON photos(user_id, sort_at DESC, id DESC);
 """
-
-
-class AccountOut(BaseModel):
-    id: str
-    email: str
-    name: str
-
-
-class AuthOut(BaseModel):
-    token: str
-    account: AccountOut
-
-
-class RegisterIn(BaseModel):
-    email: str
-    password: str
-    name: str = ""
-
-
-class LoginIn(BaseModel):
-    email: str
-    password: str
 
 
 class PhotoOut(BaseModel):
@@ -146,26 +123,6 @@ def now() -> str:
     return iso(datetime.now(timezone.utc))
 
 
-def hash_password(password: str) -> str:
-    salt = secrets.token_hex(16)
-    iterations = 200_000
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), iterations)
-    return f"pbkdf2_sha256${iterations}${salt}${digest.hex()}"
-
-
-def verify_password(password: str, stored: str) -> bool:
-    try:
-        _algo, iterations, salt, expected = stored.split("$", 3)
-        digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), int(iterations))
-        return hmac.compare_digest(digest.hex(), expected)
-    except (ValueError, TypeError):
-        return False
-
-
-def hash_token(token: str) -> str:
-    return hashlib.sha256(token.encode()).hexdigest()
-
-
 def db() -> sqlite3.Connection:
     if conn is None:
         raise RuntimeError("database is not ready")
@@ -173,7 +130,7 @@ def db() -> sqlite3.Connection:
 
 
 def init_db() -> None:
-    global conn, dummy_password_hash
+    global conn
     root = data_root()
     (root / "blobs").mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(root / "yunce.db", check_same_thread=False)
@@ -184,7 +141,7 @@ def init_db() -> None:
     connection.executescript(SCHEMA)
     connection.commit()
     conn = connection
-    dummy_password_hash = hash_password("yunce-placeholder")
+    ensure_local_user()
 
 
 def close_db() -> None:
@@ -192,22 +149,6 @@ def close_db() -> None:
     if conn is not None:
         conn.close()
         conn = None
-
-
-def normalize_email(email: str) -> str:
-    return email.strip().lower()
-
-
-def validate_email(email: str) -> str:
-    cleaned = normalize_email(email)
-    if "@" not in cleaned or cleaned.startswith("@") or cleaned.endswith("@") or len(cleaned) > 200:
-        raise HTTPException(400, "邮箱格式不正确")
-    return cleaned
-
-
-def validate_password(password: str) -> None:
-    if len(password) < 6 or len(password) > 200:
-        raise HTTPException(400, "密码至少 6 位")
 
 
 def display_name(filename: str | None) -> str | None:
@@ -297,40 +238,29 @@ def resolve_stored(relative: str | None) -> Path:
     return path
 
 
-def current_user(authorization: str | None = Header(default=None)) -> dict:
-    if not authorization or not authorization.lower().startswith("bearer "):
-        raise HTTPException(401, "请先登录")
-    token = authorization.split(" ", 1)[1].strip()
-    if not token:
-        raise HTTPException(401, "请先登录")
+def ensure_local_user() -> None:
+    """局域网里只有这一本相册。以前用账号上传的照片归到这里。"""
     with db_lock:
-        row = db().execute(
-            """
-            SELECT users.id, users.email, users.name
-            FROM sessions
-            JOIN users ON users.id = sessions.user_id
-            WHERE sessions.token_hash = ?
-            """,
-            (hash_token(token),),
-        ).fetchone()
-    if row is None:
-        raise HTTPException(401, "登录已失效，请重新登录")
-    return {"id": row["id"], "email": row["email"], "name": row["name"]}
-
-
-def issue_token(user_id: str) -> str:
-    token = secrets.token_urlsafe(32)
-    with db_lock:
-        db().execute(
-            "INSERT INTO sessions (token_hash, user_id, created_at) VALUES (?, ?, ?)",
-            (hash_token(token), user_id, now()),
-        )
+        existing = db().execute("SELECT id FROM users WHERE id = ?", (LOCAL_USER_ID,)).fetchone()
+        if existing is None:
+            db().execute(
+                "INSERT INTO users (id, email, name, password_hash, created_at) VALUES (?, ?, ?, ?, ?)",
+                (LOCAL_USER_ID, "local@yunce", "云册", "none", now()),
+            )
+        others = db().execute(
+            "SELECT id, sha256, image_path, video_path, thumb_path FROM photos WHERE user_id != ?",
+            (LOCAL_USER_ID,),
+        ).fetchall()
+        for row in others:
+            clash = db().execute(
+                "SELECT id FROM photos WHERE user_id = ? AND sha256 = ?",
+                (LOCAL_USER_ID, row["sha256"]),
+            ).fetchone()
+            if clash is not None:
+                db().execute("DELETE FROM photos WHERE id = ?", (row["id"],))
+                continue
+            db().execute("UPDATE photos SET user_id = ? WHERE id = ?", (LOCAL_USER_ID, row["id"]))
         db().commit()
-    return token
-
-
-def account_from(user: dict) -> AccountOut:
-    return AccountOut(id=user["id"], email=user["email"], name=user["name"])
 
 
 async def spool(upload: UploadFile | None, dest: Path, hasher, label: str) -> int:
@@ -358,36 +288,159 @@ async def spool(upload: UploadFile | None, dest: Path, hasher, label: str) -> in
     return size
 
 
-def lan_urls(port: int) -> list[str]:
-    found: set[str] = set()
+def usable_ipv4(ip: str) -> bool:
+    parts = ip.split(".")
+    if len(parts) != 4:
+        return False
+    try:
+        nums = [int(part) for part in parts]
+    except ValueError:
+        return False
+    if any(num < 0 or num > 255 for num in nums):
+        return False
+    if nums[0] in {0, 127}:
+        return False
+    if nums[0] == 169 and nums[1] == 254:
+        return False
+    return True
+
+
+def preferred_ipv4() -> str | None:
     try:
         probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         probe.connect(("8.8.8.8", 80))
-        found.add(probe.getsockname()[0])
+        ip = probe.getsockname()[0]
         probe.close()
     except OSError:
+        return None
+    return ip if usable_ipv4(ip) else None
+
+
+def windows_ipv4s() -> set[str]:
+    import ctypes
+    from ctypes import wintypes
+
+    class SOCKADDR_IN(ctypes.Structure):
+        _fields_ = [
+            ("sin_family", wintypes.USHORT),
+            ("sin_port", wintypes.USHORT),
+            ("sin_addr", wintypes.BYTE * 4),
+            ("sin_zero", ctypes.c_char * 8),
+        ]
+
+    class SOCKET_ADDRESS(ctypes.Structure):
+        _fields_ = [("lpSockaddr", ctypes.c_void_p), ("iSockaddrLength", ctypes.c_int)]
+
+    class IP_ADAPTER_UNICAST_ADDRESS(ctypes.Structure):
         pass
+
+    IP_ADAPTER_UNICAST_ADDRESS._fields_ = [
+        ("Length", wintypes.ULONG),
+        ("Flags", wintypes.DWORD),
+        ("Next", ctypes.POINTER(IP_ADAPTER_UNICAST_ADDRESS)),
+        ("Address", SOCKET_ADDRESS),
+    ]
+
+    class IP_ADAPTER_ADDRESSES(ctypes.Structure):
+        pass
+
+    IP_ADAPTER_ADDRESSES._fields_ = [
+        ("Length", wintypes.ULONG),
+        ("IfIndex", wintypes.DWORD),
+        ("Next", ctypes.POINTER(IP_ADAPTER_ADDRESSES)),
+        ("AdapterName", ctypes.c_void_p),
+        ("FirstUnicastAddress", ctypes.POINTER(IP_ADAPTER_UNICAST_ADDRESS)),
+    ]
+
+    af_inet = 2
+    flags = 0x0002 | 0x0004 | 0x0008
+    size = wintypes.ULONG(16_000)
+    buffer = ctypes.create_string_buffer(size.value)
+    get_addresses = ctypes.windll.iphlpapi.GetAdaptersAddresses
+    adapter_type = ctypes.POINTER(IP_ADAPTER_ADDRESSES)
+    get_addresses.argtypes = [
+        wintypes.ULONG,
+        wintypes.ULONG,
+        ctypes.c_void_p,
+        adapter_type,
+        ctypes.POINTER(wintypes.ULONG),
+    ]
+    get_addresses.restype = wintypes.ULONG
+    ret = get_addresses(af_inet, flags, None, ctypes.cast(buffer, adapter_type), ctypes.byref(size))
+    if ret == 111:
+        buffer = ctypes.create_string_buffer(size.value)
+        ret = get_addresses(af_inet, flags, None, ctypes.cast(buffer, adapter_type), ctypes.byref(size))
+    if ret != 0:
+        return set()
+    found: set[str] = set()
+    adapter = ctypes.cast(buffer, adapter_type)
+    while adapter:
+        uni = adapter.contents.FirstUnicastAddress
+        while uni:
+            sockaddr = uni.contents.Address.lpSockaddr
+            if sockaddr:
+                family = ctypes.cast(sockaddr, ctypes.POINTER(wintypes.USHORT)).contents.value
+                if family == af_inet:
+                    raw = ctypes.cast(sockaddr, ctypes.POINTER(SOCKADDR_IN)).contents.sin_addr
+                    found.add(".".join(str(byte) for byte in raw))
+            uni = uni.contents.Next
+        adapter = adapter.contents.Next
+    return found
+
+
+def ipv4_addresses() -> list[str]:
+    found: set[str] = set()
+    preferred = preferred_ipv4()
+    if preferred:
+        found.add(preferred)
     try:
         for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
             found.add(info[4][0])
     except OSError:
         pass
-    addresses = sorted(ip for ip in found if ip and not ip.startswith("127."))
-    if not addresses:
-        addresses = ["这台电脑的局域网IP"]
-    return [f"http://{ip}:{port}" for ip in addresses]
+    if sys.platform == "win32":
+        try:
+            found.update(windows_ipv4s())
+        except (OSError, AttributeError):
+            pass
+    usable = [ip for ip in found if usable_ipv4(ip)]
+
+    def rank(ip: str) -> tuple[int, str]:
+        first, second, *_ = (int(part) for part in ip.split("."))
+        if first == 192 and second == 168:
+            group = 0
+        elif first == 10:
+            group = 1
+        elif first == 172 and 16 <= second <= 31:
+            group = 2
+        else:
+            group = 3
+        return (group, ip)
+
+    ordered = [preferred] if preferred in usable else []
+    ordered.extend(sorted((ip for ip in usable if ip not in ordered), key=rank))
+    return ordered
+
+
+def lan_urls(port: int) -> list[str]:
+    return [f"http://{ip}:{port}" for ip in ipv4_addresses()]
+
+
+def connect_payload() -> dict:
+    return {"service": "yunce", "urls": lan_urls(service_port())}
 
 
 def print_banner() -> None:
     if os.environ.get("YUNCE_QUIET") == "1":
         return
-    port = service_port()
-    lines = "\n".join(f"  {url}" for url in lan_urls(port))
+    urls = lan_urls(service_port())
+    lines = "\n".join(f"  {url}" for url in urls) or "  （没有发现局域网地址）"
     print(
         "\n云册服务器已启动\n"
-        "在 iPhone 的云册里填写下面的地址：\n"
+        "在电脑浏览器打开 http://127.0.0.1:"
+        f"{service_port()} ，用手机里的云册扫描页面上的二维码。\n"
+        "手机和电脑要在同一个 Wi-Fi。二维码里有下面这些地址，手机会逐个试到能连上的那个：\n"
         f"{lines}\n"
-        "手机和电脑要在同一个 Wi-Fi。不要填 localhost。\n"
         "如果 Windows 弹出防火墙提示，请允许专用网络访问。\n",
         flush=True,
     )
@@ -421,18 +474,29 @@ async def invalid_request(_request, _exc: RequestValidationError):
 
 @app.get("/", response_class=HTMLResponse)
 def index():
-    port = service_port()
-    items = "".join(f"<li><code>{escape(url)}</code></li>" for url in lan_urls(port))
+    import segno
+
+    payload = connect_payload()
+    urls = payload["urls"]
+    qr = segno.make(json.dumps(payload, separators=(",", ":")), error="m")
+    svg = qr.svg_inline(scale=7, border=2, dark="#12110f", light="#ffffff")
+    if urls:
+        items = "".join(f"<li><code>{escape(url)}</code></li>" for url in urls)
+        hint = "手机和电脑在同一个 Wi-Fi。电脑有多个地址时，手机会逐个试，用第一个能连上的。"
+    else:
+        items = "<li>没有发现局域网地址。请确认电脑已连上 Wi-Fi 或网线。</li>"
+        hint = "先让这台电脑连上手机所在的网络，然后刷新这个页面。"
     page = f"""<!doctype html>
 <html lang="zh-CN">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>云册</title>
 <body style="margin:0;background:#12110f;color:#f4f1e8;font:16px/1.6 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif">
-<main style="max-width:640px;margin:0 auto;padding:64px 24px">
+<main style="max-width:640px;margin:0 auto;padding:48px 24px">
   <p style="letter-spacing:.2em;color:#ff6b3d;font-size:13px">YUNCE</p>
-  <h1 style="font-weight:560;font-size:44px;margin:8px 0 12px">云册服务器正在运行</h1>
-  <p style="color:#b7b1a6">在 iPhone 上打开云册，把服务器地址填成下面任意一条。手机和电脑需要在同一个 Wi-Fi，不要使用 localhost。</p>
+  <h1 style="font-weight:560;font-size:40px;margin:8px 0 12px">用手机扫描二维码</h1>
+  <p style="color:#b7b1a6">打开 iPhone 上的云册，对准下面的二维码。{hint}</p>
+  <div style="background:#fff;display:inline-block;padding:16px;border-radius:16px;margin:12px 0">{svg}</div>
   <ul style="padding-left:18px">{items}</ul>
 </main>
 </body>
@@ -450,42 +514,9 @@ def health():
     return {"ok": True, "service": "yunce"}
 
 
-@app.post("/v1/auth/register", response_model=AuthOut)
-def register(body: RegisterIn):
-    email = validate_email(body.email)
-    validate_password(body.password)
-    name = body.name.strip()[:40] or email.split("@", 1)[0][:40] or "云册用户"
-    user_id = str(uuid.uuid4())
-    created = now()
-    try:
-        with db_lock:
-            db().execute(
-                "INSERT INTO users (id, email, name, password_hash, created_at) VALUES (?, ?, ?, ?, ?)",
-                (user_id, email, name, hash_password(body.password), created),
-            )
-            db().commit()
-    except sqlite3.IntegrityError as error:
-        raise HTTPException(400, "这个邮箱已经注册") from error
-    token = issue_token(user_id)
-    return AuthOut(token=token, account=AccountOut(id=user_id, email=email, name=name))
-
-
-@app.post("/v1/auth/login", response_model=AuthOut)
-def login(body: LoginIn):
-    email = validate_email(body.email)
-    validate_password(body.password)
-    with db_lock:
-        row = db().execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
-    stored = row["password_hash"] if row is not None else dummy_password_hash
-    if row is None or not verify_password(body.password, stored):
-        raise HTTPException(401, "邮箱或密码不对")
-    token = issue_token(row["id"])
-    return AuthOut(token=token, account=AccountOut(id=row["id"], email=row["email"], name=row["name"]))
-
-
-@app.get("/v1/me", response_model=AccountOut)
-def me(user: dict = Depends(current_user)):
-    return account_from(user)
+@app.get("/v1/connect")
+def connect():
+    return connect_payload()
 
 
 @app.get("/v1/photos", response_model=PhotoPage)
@@ -493,7 +524,6 @@ def list_photos(
     kind: str | None = None,
     before: str | None = None,
     limit: int = 40,
-    user: dict = Depends(current_user),
 ):
     if kind not in {None, "", "image", "live", "video"}:
         raise HTTPException(400, "分类不正确")
@@ -509,7 +539,7 @@ def list_photos(
         cursor = (sort_at, photo_id)
 
     clauses = ["user_id = ?"]
-    args: list[object] = [user["id"]]
+    args: list[object] = [LOCAL_USER_ID]
     if kind:
         clauses.append("kind = ?")
         args.append(kind)
@@ -525,10 +555,10 @@ def list_photos(
     args.append(limit + 1)
     with db_lock:
         rows = db().execute(query, args).fetchall()
-        total = db().execute("SELECT COUNT(*) AS n FROM photos WHERE user_id = ?", (user["id"],)).fetchone()["n"]
+        total = db().execute("SELECT COUNT(*) AS n FROM photos WHERE user_id = ?", (LOCAL_USER_ID,)).fetchone()["n"]
         live_count = db().execute(
             "SELECT COUNT(*) AS n FROM photos WHERE user_id = ? AND kind = 'live'",
-            (user["id"],),
+            (LOCAL_USER_ID,),
         ).fetchone()["n"]
     extra = len(rows) > limit
     visible = rows[:limit]
@@ -560,7 +590,6 @@ async def create_photo(
     image: UploadFile | None = File(None),
     video: UploadFile | None = File(None),
     thumbnail: UploadFile | None = File(None),
-    user: dict = Depends(current_user),
 ):
     if kind not in {"image", "live", "video"}:
         raise HTTPException(400, "类型不正确")
@@ -576,7 +605,7 @@ async def create_photo(
     video_name = display_name(video_filename)
 
     photo_id = str(uuid.uuid4())
-    photo_dir = data_root() / "blobs" / user["id"] / photo_id
+    photo_dir = data_root() / "blobs" / LOCAL_USER_ID / photo_id
     photo_dir.mkdir(parents=True, exist_ok=True)
     created = False
     try:
@@ -603,7 +632,7 @@ async def create_photo(
         sort_at = taken or created_at
         record = {
             "id": photo_id,
-            "user_id": user["id"],
+            "user_id": LOCAL_USER_ID,
             "kind": kind,
             "width": width,
             "height": height,
@@ -664,7 +693,7 @@ async def create_photo(
                 db().rollback()
                 existing = db().execute(
                     "SELECT * FROM photos WHERE user_id = ? AND sha256 = ?",
-                    (user["id"], digest),
+                    (LOCAL_USER_ID, digest),
                 ).fetchone()
             if existing is None:
                 raise
@@ -680,11 +709,11 @@ async def create_photo(
             shutil.rmtree(photo_dir, ignore_errors=True)
 
 
-def owned_photo(photo_id: str, user_id: str) -> sqlite3.Row:
+def owned_photo(photo_id: str) -> sqlite3.Row:
     with db_lock:
         row = db().execute(
             "SELECT * FROM photos WHERE id = ? AND user_id = ?",
-            (photo_id, user_id),
+            (photo_id, LOCAL_USER_ID),
         ).fetchone()
     if row is None:
         raise HTTPException(404, "找不到这张照片")
@@ -692,8 +721,8 @@ def owned_photo(photo_id: str, user_id: str) -> sqlite3.Row:
 
 
 @app.get("/v1/photos/{photo_id}", response_model=PhotoOut)
-def get_photo(photo_id: str, user: dict = Depends(current_user)):
-    return photo_out(owned_photo(photo_id, user["id"]))
+def get_photo(photo_id: str):
+    return photo_out(owned_photo(photo_id))
 
 
 def send_role(row: sqlite3.Row, role: str) -> FileResponse:
@@ -711,32 +740,32 @@ def send_role(row: sqlite3.Row, role: str) -> FileResponse:
 
 
 @app.get("/v1/photos/{photo_id}/image")
-def get_image(photo_id: str, user: dict = Depends(current_user)):
-    row = owned_photo(photo_id, user["id"])
+def get_image(photo_id: str):
+    row = owned_photo(photo_id)
     if not row["image_path"]:
         raise HTTPException(404, "没有静图")
     return send_role(row, "image")
 
 
 @app.get("/v1/photos/{photo_id}/video")
-def get_video(photo_id: str, user: dict = Depends(current_user)):
-    row = owned_photo(photo_id, user["id"])
+def get_video(photo_id: str):
+    row = owned_photo(photo_id)
     if not row["video_path"]:
         raise HTTPException(404, "没有视频")
     return send_role(row, "video")
 
 
 @app.get("/v1/photos/{photo_id}/thumbnail")
-def get_thumbnail(photo_id: str, user: dict = Depends(current_user)):
-    row = owned_photo(photo_id, user["id"])
+def get_thumbnail(photo_id: str):
+    row = owned_photo(photo_id)
     if not row["thumb_path"]:
         raise HTTPException(404, "没有预览")
     return send_role(row, "thumbnail")
 
 
 @app.delete("/v1/photos/{photo_id}", status_code=204)
-def delete_photo(photo_id: str, user: dict = Depends(current_user)):
-    row = owned_photo(photo_id, user["id"])
+def delete_photo(photo_id: str):
+    row = owned_photo(photo_id)
     directory = None
     for key in ("image_path", "video_path", "thumb_path"):
         if row[key]:
@@ -745,7 +774,7 @@ def delete_photo(photo_id: str, user: dict = Depends(current_user)):
     if directory is not None and directory.exists():
         shutil.rmtree(directory)
     with db_lock:
-        db().execute("DELETE FROM photos WHERE id = ? AND user_id = ?", (photo_id, user["id"]))
+        db().execute("DELETE FROM photos WHERE id = ? AND user_id = ?", (photo_id, LOCAL_USER_ID))
         db().commit()
     return Response(status_code=204)
 

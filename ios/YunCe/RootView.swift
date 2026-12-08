@@ -8,9 +8,9 @@ struct RootView: View {
             switch model.phase {
             case .booting:
                 BootView()
-            case .signedOut:
-                AuthView()
-            case .signedIn:
+            case .connect:
+                ConnectView()
+            case .library:
                 LibraryView()
             }
         }

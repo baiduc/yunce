@@ -11,8 +11,10 @@
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
+	<key>NSCameraUsageDescription</key>
+	<string>扫描电脑上的云册二维码，用来连接局域网里的服务器。</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>云册要连接你自己的服务器，才能上传和查看照片。</string>
+	<string>云册要连接你自己的电脑，才能上传和查看照片。</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>把云端照片和实况图保存回系统相册。实况图会连同动态和声音一起写回，保存后可在「照片」里按住播放。</string>
 	<key>NSPhotoLibraryUsageDescription</key>
