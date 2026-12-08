@@ -4,6 +4,10 @@ import UIKit
 
 struct PhotoDetailView: View {
     var photo: CloudPhoto
+    var embedded = false
+    var onUpload: (() -> Void)?
+    var onSettings: (() -> Void)?
+    var onUploads: (() -> Void)?
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var currentID: String
@@ -28,8 +32,18 @@ struct PhotoDetailView: View {
     @State private var ignoreTap = false
     @State private var playbackAttempt = 0
 
-    init(photo: CloudPhoto) {
+    init(
+        photo: CloudPhoto,
+        embedded: Bool = false,
+        onUpload: (() -> Void)? = nil,
+        onSettings: (() -> Void)? = nil,
+        onUploads: (() -> Void)? = nil
+    ) {
         self.photo = photo
+        self.embedded = embedded
+        self.onUpload = onUpload
+        self.onSettings = onSettings
+        self.onUploads = onUploads
         _currentID = State(initialValue: photo.id)
     }
 
@@ -139,6 +153,10 @@ struct PhotoDetailView: View {
     }
 
     private func closeByPull() {
+        guard !embedded else {
+            withAnimation(.spring(duration: 0.28)) { pull = 0 }
+            return
+        }
         withAnimation(.easeOut(duration: 0.18)) { pull = 720 }
         dismiss()
     }
@@ -295,17 +313,19 @@ struct PhotoDetailView: View {
     }
 
     private var topBar: some View {
-        HStack {
-            Button {
-                dismiss()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundStyle(Theme.ink)
-                    .frame(width: 36, height: 36)
-                    .background(Theme.bg.opacity(0.72), in: Circle())
+        HStack(spacing: 8) {
+            if !embedded {
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(Theme.ink)
+                        .frame(width: 36, height: 36)
+                        .background(Theme.bg.opacity(0.72), in: Circle())
+                }
+                .accessibilityLabel("关闭")
             }
-            .accessibilityLabel("关闭")
             Spacer()
             if item.kind == .live {
                 HStack(spacing: 6) {
@@ -319,6 +339,26 @@ struct PhotoDetailView: View {
                 .background(Theme.bg.opacity(0.72), in: Capsule())
             }
             Spacer()
+            if let onUpload {
+                Button(action: onUpload) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(Theme.ink)
+                        .frame(width: 36, height: 36)
+                        .background(Theme.bg.opacity(0.72), in: Circle())
+                }
+                .accessibilityLabel("上传照片")
+            }
+            if let onSettings {
+                Button(action: onSettings) {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(Theme.ink)
+                        .frame(width: 36, height: 36)
+                        .background(Theme.bg.opacity(0.72), in: Circle())
+                }
+                .accessibilityLabel("设置")
+            }
             Button {
                 showInfo = true
             } label: {
@@ -336,6 +376,20 @@ struct PhotoDetailView: View {
 
     private var bottomBar: some View {
         VStack(spacing: 12) {
+            if embedded, !model.uploads.isEmpty, let onUploads {
+                Button(action: onUploads) {
+                    HStack(spacing: 8) {
+                        Text(model.runningCount > 0 ? "正在上传 \(model.runningCount) 项" : "上传任务")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Theme.ink)
+                        Spacer(minLength: 8)
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(Theme.muted)
+                    }
+                }
+                .buttonStyle(.plain)
+            }
             if let notice {
                 Text(notice)
                     .font(.subheadline.weight(.medium))
@@ -473,7 +527,13 @@ struct PhotoDetailView: View {
     private func remove() async {
         do {
             try await model.delete(item)
-            dismiss()
+            if embedded {
+                if let next = model.photos.first {
+                    currentID = next.id
+                }
+            } else {
+                dismiss()
+            }
         } catch {
             failure = error.localizedDescription
         }
