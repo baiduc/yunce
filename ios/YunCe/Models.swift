@@ -79,6 +79,7 @@ struct UploadJob: Identifiable, Equatable {
     var progress: Double
     var error: String?
     var speedText: String = ""
+    var speedBytes: Double = 0
     var bytesSent: Int64 = 0
     var bytesExpected: Int64 = 0
 }

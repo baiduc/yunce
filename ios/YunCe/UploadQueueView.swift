@@ -33,7 +33,18 @@ struct UploadQueueView: View {
 
     private var summary: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let active = model.activeJob {
+            if model.runningCount > 1 {
+                Text("同时上传 \(model.runningCount) 项")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(Theme.ink)
+                Text(combinedSpeed)
+                    .font(.system(size: 28, weight: .semibold, design: .rounded))
+                    .foregroundStyle(Theme.live)
+                    .monospacedDigit()
+                Text("每项的速度和进度在下面。")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.muted)
+            } else if let active = model.activeJob {
                 Text(active.title)
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(Theme.ink)
@@ -91,7 +102,7 @@ struct UploadQueueView: View {
     }
 
     private func taskRow(_ job: UploadJob) -> some View {
-        let running = model.activeJob?.id == job.id
+        let running = model.isRunning(job.id)
         return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline) {
                 Text(job.title)
@@ -174,6 +185,11 @@ struct UploadQueueView: View {
 
     private var failedCount: Int {
         model.uploads.filter { $0.error != nil }.count
+    }
+
+    private var combinedSpeed: String {
+        let rate = model.uploads.filter { model.isRunning($0.id) }.reduce(0) { $0 + $1.speedBytes }
+        return rate > 1 ? YunCeFormat.speed(rate) : "正在读取原文件"
     }
 
     private func detail(_ job: UploadJob) -> String {

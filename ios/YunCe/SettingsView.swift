@@ -24,6 +24,23 @@ struct SettingsView: View {
                         .foregroundStyle(Theme.ink)
                     }
 
+                    section("上传") {
+                        Stepper(
+                            value: Binding(
+                                get: { model.uploadConcurrency },
+                                set: { model.setUploadConcurrency($0) }
+                            ),
+                            in: 1...4
+                        ) {
+                            Text("同时上传 \(model.uploadConcurrency) 路")
+                                .foregroundStyle(Theme.ink)
+                        }
+                        Text("1 路最省电。路数多会同时读原文件，手机和 Wi-Fi 都会更忙。建议 2 路。")
+                            .font(.footnote)
+                            .foregroundStyle(Theme.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
                     section("本机缓存") {
                         Text(cacheText.isEmpty ? "正在计算" : cacheText)
                             .font(.subheadline)

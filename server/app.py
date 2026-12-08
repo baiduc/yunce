@@ -733,7 +733,7 @@ def send_role(row: sqlite3.Row, role: str) -> FileResponse:
     filename = "thumb.jpg"
     if filename_column:
         filename = row[filename_column] or path.name
-    media = "image/jpeg"
+    media = "video/quicktime" if role == "video" else "image/jpeg"
     if type_column and row[type_column]:
         media = row[type_column]
     return FileResponse(path, media_type=media, filename=filename, content_disposition_type="inline")

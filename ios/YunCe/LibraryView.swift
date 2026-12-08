@@ -10,25 +10,32 @@ struct LibraryView: View {
     @State private var showUploads = false
     @State private var showDenied = false
     @State private var pendingDelete: CloudPhoto?
+    @State private var showsChrome = false
 
     private let columns = [GridItem(.adaptive(minimum: 108), spacing: 2)]
 
+    private var chrome: Bool {
+        showsChrome || (model.photos.isEmpty && !model.isLoading)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            header
-            filters
-            if model.libraryLimited {
-                Text("当前只能上传你允许访问的照片。实况图若选不到，请在系统设置里允许云册访问所有照片。")
-                    .font(.footnote)
-                    .foregroundStyle(Theme.muted)
-                    .padding(.horizontal, 18)
-                    .padding(.bottom, 10)
+            if chrome {
+                header
+                filters
+                if model.libraryLimited {
+                    Text("当前只能上传你允许访问的照片。实况图若选不到，请在系统设置里允许云册访问所有照片。")
+                        .font(.footnote)
+                        .foregroundStyle(Theme.muted)
+                        .padding(.horizontal, 18)
+                        .padding(.bottom, 10)
+                }
             }
             content
         }
         .background(Theme.bg)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            bottomBar
+            if chrome, !model.uploads.isEmpty { bottomBar }
         }
         .sheet(isPresented: $showPicker) {
             PhotoPicker(isPresented: $showPicker) { ids in
@@ -41,16 +48,20 @@ struct LibraryView: View {
         .sheet(isPresented: $showSettings) {
             SettingsView()
                 .environment(model)
-                .preferredColorScheme(.dark)
         }
         .sheet(isPresented: $showUploads) {
             UploadQueueView()
                 .environment(model)
-                .preferredColorScheme(.dark)
         }
-        .fullScreenCover(item: $opened) { photo in
+        .fullScreenCover(item: $opened, onDismiss: { showsChrome = false }) { photo in
             PhotoDetailView(photo: photo)
                 .environment(model)
+        }
+        .onChange(of: model.banner) { _, banner in
+            if banner != nil { showsChrome = true }
+        }
+        .onChange(of: model.uploads.count) { old, new in
+            if new > old { showsChrome = true }
         }
         .alert("需要相册权限", isPresented: $showDenied) {
             Button("去设置") { openSettings() }
@@ -87,17 +98,28 @@ struct LibraryView: View {
                     .font(.subheadline)
                     .foregroundStyle(Theme.muted)
             }
+            .onTapGesture { toggleChrome() }
             Spacer()
-            Button {
-                showSettings = true
-            } label: {
-                Image(systemName: "gearshape")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(Theme.ink)
-                    .frame(width: 40, height: 40)
-                    .background(Theme.elevated, in: Circle())
+            HStack(spacing: 8) {
+                Button(action: uploadTapped) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(Theme.ink)
+                        .frame(width: 40, height: 40)
+                        .background(Theme.elevated, in: Circle())
+                }
+                .accessibilityLabel("上传照片")
+                Button {
+                    showSettings = true
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(Theme.ink)
+                        .frame(width: 40, height: 40)
+                        .background(Theme.elevated, in: Circle())
+                }
+                .accessibilityLabel("设置")
             }
-            .accessibilityLabel("设置")
         }
         .padding(.horizontal, 18)
         .padding(.top, 8)
@@ -157,18 +179,20 @@ struct LibraryView: View {
             empty
         } else {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 18) {
-                    if let banner = model.banner {
+                LazyVStack(alignment: .leading, spacing: chrome ? 18 : 2) {
+                    if chrome, let banner = model.banner {
                         Text(banner)
                             .font(.footnote)
                             .foregroundStyle(Theme.danger)
                             .padding(.horizontal, 18)
                     }
                     ForEach(model.photos.groupedByDay()) { section in
-                        Text(section.title)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Theme.ink)
-                            .padding(.horizontal, 18)
+                        if chrome {
+                            Text(section.title)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Theme.ink)
+                                .padding(.horizontal, 18)
+                        }
                         LazyVGrid(columns: columns, spacing: 2) {
                             ForEach(section.photos) { photo in
                                 cell(photo)
@@ -188,6 +212,7 @@ struct LibraryView: View {
                 .padding(.bottom, 12)
             }
             .refreshable { await model.reload() }
+            .modifier(LibraryReveal(enabled: !chrome, action: toggleChrome))
         }
     }
 
@@ -238,34 +263,19 @@ struct LibraryView: View {
         }
     }
 
+    private func toggleChrome() {
+        withAnimation(.easeInOut(duration: 0.2)) { showsChrome.toggle() }
+    }
+
     private func cell(_ photo: CloudPhoto) -> some View {
-        Button {
-            opened = photo
-        } label: {
-            Color.clear
-                .aspectRatio(1, contentMode: .fit)
-                .overlay {
-                    if let image = model.thumbnails.images[photo.id] {
-                        Image(uiImage: image)
-                            .resizable()
-                            .scaledToFill()
-                    } else {
-                        Theme.elevated
-                    }
-                }
-                .clipped()
-                .overlay(alignment: .bottomLeading) {
-                    if photo.kind == .live || photo.kind == .video {
-                        Image(systemName: photo.kind == .live ? "livephoto" : "video.fill")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .shadow(color: .black.opacity(0.65), radius: 2, y: 1)
-                            .padding(6)
-                    }
-                }
-                .contentShape(Rectangle())
+        Group {
+            if chrome {
+                Button { opened = photo } label: { thumb(photo) }
+                    .buttonStyle(.plain)
+            } else {
+                thumb(photo)
+            }
         }
-        .buttonStyle(.plain)
         .accessibilityLabel(accessibilityName(photo))
         .contextMenu {
             Button("查看", systemImage: "eye") { opened = photo }
@@ -274,54 +284,83 @@ struct LibraryView: View {
         .onAppear { model.loadThumb(photo.id) }
     }
 
+    private func thumb(_ photo: CloudPhoto) -> some View {
+        Color.clear
+            .aspectRatio(1, contentMode: .fit)
+            .overlay {
+                if let image = model.thumbnails.images[photo.id] {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    Theme.elevated
+                }
+            }
+            .clipped()
+            .overlay(alignment: .bottomLeading) {
+                if chrome && (photo.kind == .live || photo.kind == .video) {
+                    Image(systemName: photo.kind == .live ? "livephoto" : "video.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Theme.ink)
+                        .padding(5)
+                        .background(Theme.bg.opacity(0.82), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .padding(6)
+                }
+            }
+            .contentShape(Rectangle())
+    }
+
     private func accessibilityName(_ photo: CloudPhoto) -> String {
         "\(photo.kind.title) \(YunCeFormat.fullDate(photo.displayDate))"
     }
 
     private var bottomBar: some View {
-        VStack(spacing: 0) {
-            if !model.uploads.isEmpty {
-                Button {
-                    showUploads = true
-                } label: {
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("上传任务")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(Theme.ink)
-                            Text(uploadStatus)
-                                .font(.caption)
-                                .foregroundStyle(Theme.muted)
-                                .lineLimit(1)
-                        }
-                        Spacer(minLength: 8)
-                        if let speed = model.activeJob?.speedText, !speed.isEmpty, speed != "—" {
-                            Text(speed)
-                                .font(.caption.monospacedDigit().weight(.semibold))
-                                .foregroundStyle(Theme.live)
-                        }
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(Theme.muted)
-                    }
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 12)
-                    .contentShape(Rectangle())
+        Button {
+            showUploads = true
+        } label: {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("上传任务")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.ink)
+                    Text(uploadStatus)
+                        .font(.caption)
+                        .foregroundStyle(Theme.muted)
+                        .lineLimit(1)
                 }
-                .buttonStyle(.plain)
+                Spacer(minLength: 8)
+                if let speed = runningSpeed {
+                    Text(speed)
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(Theme.live)
+                }
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(Theme.muted)
             }
-            Button(action: uploadTapped) {
-                Text("上传照片")
-            }
-            .buttonStyle(LiveButtonStyle())
             .padding(.horizontal, 18)
-            .padding(.top, 10)
-            .padding(.bottom, 8)
+            .padding(.vertical, 12)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
         .background(Theme.bg)
     }
 
+    private var runningSpeed: String? {
+        let running = model.uploads.filter { model.isRunning($0.id) }
+        guard !running.isEmpty else { return nil }
+        if running.count == 1 {
+            let text = running[0].speedText
+            return text.isEmpty || text == "—" ? nil : text
+        }
+        let rate = running.reduce(0) { $0 + $1.speedBytes }
+        return rate > 1 ? YunCeFormat.speed(rate) : nil
+    }
+
     private var uploadStatus: String {
+        if model.runningCount > 1 {
+            return "同时上传 \(model.runningCount) 项"
+        }
         if let active = model.activeJob {
             return "\(active.title) · \(active.phase)"
         }
@@ -356,6 +395,19 @@ struct LibraryView: View {
     private func openSettings() {
         guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
         UIApplication.shared.open(url)
+    }
+}
+
+private struct LibraryReveal: ViewModifier {
+    var enabled: Bool
+    var action: () -> Void
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.onTapGesture(perform: action)
+        } else {
+            content
+        }
     }
 }
 
