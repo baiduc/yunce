@@ -1,0 +1,399 @@
+import AVFoundation
+import ImageIO
+import Photos
+import UIKit
+import UniformTypeIdentifiers
+
+struct ExportBundle: Sendable {
+    var directory: URL
+    var kind: PhotoKind
+    var imageURL: URL?
+    var videoURL: URL?
+    var thumbnailURL: URL?
+    var imageFilename: String?
+    var videoFilename: String?
+    var imageType: String?
+    var videoType: String?
+    var width: Int
+    var height: Int
+    var duration: Double?
+    var takenAt: Date?
+    var contentID: String?
+}
+
+enum ArchiveError: LocalizedError {
+    case missingAsset
+    case missingImage
+    case missingLiveVideo
+    case emptyFile
+    case unsupported
+    case saveFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .missingAsset:
+            return "在相册里找不到这张照片。请允许云册访问照片后再试。"
+        case .missingImage:
+            return "没有读到照片原文件。"
+        case .missingLiveVideo:
+            return "没有取到实况图的配套视频。如果它还在 iCloud，请先在「照片」里打开一次，等原片下载完再上传。"
+        case .emptyFile:
+            return "原文件是空的，已取消上传。"
+        case .unsupported:
+            return "这种媒体暂时不能上传。"
+        case .saveFailed(let reason):
+            return "保存到相册失败：\(reason)"
+        }
+    }
+}
+
+/// 实况图必须原样带走静图和 paired video。
+/// 不要转码、不要只传 JPEG，否则存回相册后就不再是实况图。
+@MainActor
+enum PhotoArchive {
+    static func previewTitle(for localIdentifier: String) -> String {
+        guard let asset = fetch(localIdentifier) else { return "照片" }
+        let resources = PHAssetResource.assetResources(for: asset)
+        if let name = resources.first?.originalFilename, !name.isEmpty {
+            return URL(fileURLWithPath: name).lastPathComponent
+        }
+        if asset.mediaSubtypes.contains(.photoLive) { return "实况图" }
+        if asset.mediaType == .video { return "视频" }
+        return "照片"
+    }
+
+    static func export(
+        localIdentifier: String,
+        progress: @escaping (String, Double) -> Void
+    ) async throws -> ExportBundle {
+        guard let asset = fetch(localIdentifier) else { throw ArchiveError.missingAsset }
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("YunCeExport", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+
+        do {
+            let resources = PHAssetResource.assetResources(for: asset)
+            let kind: PhotoKind
+            if asset.mediaSubtypes.contains(.photoLive) {
+                kind = .live
+            } else if asset.mediaType == .video {
+                kind = .video
+            } else if asset.mediaType == .image {
+                kind = .image
+            } else {
+                throw ArchiveError.unsupported
+            }
+
+            var imageURL: URL?
+            var videoURL: URL?
+            var imageFilename: String?
+            var videoFilename: String?
+            var imageType: String?
+            var videoType: String?
+
+            switch kind {
+            case .live:
+                let renderedImage = pick(resources, [.photo])
+                let renderedVideo = pick(resources, [.pairedVideo])
+                let originalImage = pick(resources, [.fullSizePhoto])
+                let originalVideo = pick(resources, [.fullSizePairedVideo])
+                let imageResource: PHAssetResource?
+                let videoResource: PHAssetResource?
+                if let renderedImage, let renderedVideo {
+                    imageResource = renderedImage
+                    videoResource = renderedVideo
+                } else if let originalImage, let originalVideo {
+                    imageResource = originalImage
+                    videoResource = originalVideo
+                } else {
+                    imageResource = renderedImage ?? originalImage
+                    videoResource = renderedVideo ?? originalVideo
+                }
+                guard let imageResource else { throw ArchiveError.missingImage }
+                guard let videoResource else { throw ArchiveError.missingLiveVideo }
+                let image = try await write(imageResource, to: directory, fallback: "photo.heic", phase: "正在导出静图", range: 0.05...0.42, progress: progress)
+                var videoFallback = filename(for: videoResource, fallback: "paired.mov")
+                if videoFallback == image.name {
+                    videoFallback = "paired-\(videoFallback)"
+                }
+                let video = try await write(videoResource, to: directory, name: videoFallback, phase: "正在导出实况视频", range: 0.42...0.9, progress: progress)
+                imageURL = image.url
+                videoURL = video.url
+                imageFilename = image.name
+                videoFilename = video.name
+                imageType = image.mime
+                videoType = video.mime
+            case .image:
+                guard let imageResource = pick(resources, [.photo, .fullSizePhoto, .alternatePhoto]) else {
+                    throw ArchiveError.missingImage
+                }
+                let image = try await write(imageResource, to: directory, fallback: "photo.jpg", phase: "正在导出照片", range: 0.05...0.88, progress: progress)
+                imageURL = image.url
+                imageFilename = image.name
+                imageType = image.mime
+            case .video:
+                guard let videoResource = pick(resources, [.video, .fullSizeVideo]) else {
+                    throw ArchiveError.missingImage
+                }
+                let video = try await write(videoResource, to: directory, fallback: "video.mov", phase: "正在导出视频", range: 0.05...0.88, progress: progress)
+                videoURL = video.url
+                videoFilename = video.name
+                videoType = video.mime
+            }
+
+            if let imageURL, fileSize(imageURL) <= 0 { throw ArchiveError.emptyFile }
+            if let videoURL, fileSize(videoURL) <= 0 { throw ArchiveError.emptyFile }
+
+            var thumbnailURL: URL?
+            progress("正在生成预览", 0.94)
+            let thumb = directory.appendingPathComponent("thumbnail.jpg")
+            if let data = try? await thumbnailData(asset) {
+                try data.write(to: thumb, options: .atomic)
+                thumbnailURL = thumb
+            }
+
+            let contentID = await contentIdentifier(image: imageURL, video: videoURL)
+            progress("正在准备上传", 1)
+            return ExportBundle(
+                directory: directory,
+                kind: kind,
+                imageURL: imageURL,
+                videoURL: videoURL,
+                thumbnailURL: thumbnailURL,
+                imageFilename: imageFilename,
+                videoFilename: videoFilename,
+                imageType: imageType,
+                videoType: videoType,
+                width: asset.pixelWidth,
+                height: asset.pixelHeight,
+                duration: asset.duration > 0 ? asset.duration : nil,
+                takenAt: asset.creationDate,
+                contentID: contentID
+            )
+        } catch {
+            try? FileManager.default.removeItem(at: directory)
+            throw error
+        }
+    }
+
+    static func save(
+        imageURL: URL?,
+        imageName: String?,
+        videoURL: URL?,
+        videoName: String?,
+        kind: PhotoKind
+    ) async throws {
+        let current = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        let status: PHAuthorizationStatus
+        if current == .notDetermined {
+            status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+        } else {
+            status = current
+        }
+        guard status == .authorized || status == .limited else {
+            throw ArchiveError.saveFailed("没有写入相册的权限")
+        }
+        if kind == .live && (imageURL == nil || videoURL == nil) {
+            throw ArchiveError.missingLiveVideo
+        }
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                let request = PHAssetCreationRequest.forAsset()
+                switch kind {
+                case .live:
+                    let imageOptions = PHAssetResourceCreationOptions()
+                    imageOptions.originalFilename = imageName
+                    let videoOptions = PHAssetResourceCreationOptions()
+                    videoOptions.originalFilename = videoName
+                    request.addResource(with: .photo, fileURL: imageURL!, options: imageOptions)
+                    request.addResource(with: .pairedVideo, fileURL: videoURL!, options: videoOptions)
+                case .image:
+                    let options = PHAssetResourceCreationOptions()
+                    options.originalFilename = imageName
+                    request.addResource(with: .photo, fileURL: imageURL!, options: options)
+                case .video:
+                    let options = PHAssetResourceCreationOptions()
+                    options.originalFilename = videoName
+                    request.addResource(with: .video, fileURL: videoURL!, options: options)
+                }
+            }
+        } catch let error as ArchiveError {
+            throw error
+        } catch {
+            throw ArchiveError.saveFailed(error.localizedDescription)
+        }
+    }
+
+    private static func fetch(_ identifier: String) -> PHAsset? {
+        PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject
+    }
+
+    private static func pick(_ resources: [PHAssetResource], _ types: [PHAssetResourceType]) -> PHAssetResource? {
+        for type in types {
+            if let found = resources.first(where: { $0.type == type }) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    private struct WrittenFile {
+        var url: URL
+        var name: String
+        var mime: String
+    }
+
+    private static func write(
+        _ resource: PHAssetResource,
+        to directory: URL,
+        fallback: String? = nil,
+        name preferredName: String? = nil,
+        phase: String,
+        range: ClosedRange<Double>,
+        progress: @escaping (String, Double) -> Void
+    ) async throws -> WrittenFile {
+        let name = preferredName ?? filename(for: resource, fallback: fallback ?? "file.bin")
+        let url = directory.appendingPathComponent(name)
+        if FileManager.default.fileExists(atPath: url.path) {
+            try FileManager.default.removeItem(at: url)
+        }
+        let options = PHAssetResourceRequestOptions()
+        options.isNetworkAccessAllowed = true
+        options.progressHandler = { value in
+            let mapped = range.lowerBound + (range.upperBound - range.lowerBound) * min(max(value, 0), 1)
+            Task { @MainActor in
+                progress(phase, mapped)
+            }
+        }
+        progress(phase, range.lowerBound)
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            PHAssetResourceManager.default().writeData(for: resource, toFile: url, options: options) { error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume()
+                }
+            }
+        }
+        return WrittenFile(url: url, name: name, mime: mime(for: resource, fallback: "application/octet-stream"))
+    }
+
+    private static func filename(for resource: PHAssetResource, fallback: String) -> String {
+        let name = URL(fileURLWithPath: resource.originalFilename).lastPathComponent
+        if name.isEmpty || name == "." || name == ".." { return fallback }
+        return name
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+    }
+
+    private static func mime(for resource: PHAssetResource, fallback: String) -> String {
+        if let type = UTType(resource.uniformTypeIdentifier), let value = type.preferredMIMEType {
+            return value
+        }
+        return fallback
+    }
+
+    private static func thumbnailData(_ asset: PHAsset) async throws -> Data {
+        try await withCheckedThrowingContinuation { continuation in
+            let options = PHImageRequestOptions()
+            options.deliveryMode = .highQualityFormat
+            options.resizeMode = .fast
+            options.version = .current
+            options.isNetworkAccessAllowed = true
+            let gate = ResumeGate(continuation)
+            PHImageManager.default().requestImage(
+                for: asset,
+                targetSize: CGSize(width: 480, height: 480),
+                contentMode: .aspectFill,
+                options: options
+            ) { image, info in
+                if (info?[PHImageCancelledKey] as? Bool) == true {
+                    gate.fail(ArchiveError.missingImage)
+                    return
+                }
+                if (info?[PHImageResultIsDegradedKey] as? Bool) == true {
+                    return
+                }
+                if let error = info?[PHImageErrorKey] as? Error {
+                    gate.fail(error)
+                    return
+                }
+                guard let image, let data = image.jpegData(compressionQuality: 0.82) else {
+                    gate.fail(ArchiveError.missingImage)
+                    return
+                }
+                gate.succeed(data)
+            }
+        }
+    }
+
+    private static func contentIdentifier(image: URL?, video: URL?) async -> String? {
+        if let image, let identifier = makerAppleIdentifier(image) {
+            return identifier
+        }
+        if let video, let identifier = await quickTimeIdentifier(video) {
+            return identifier
+        }
+        return nil
+    }
+
+    private static func makerAppleIdentifier(_ url: URL) -> String? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [AnyHashable: Any],
+              let maker = properties[kCGImagePropertyMakerAppleDictionary] as? [AnyHashable: Any]
+        else { return nil }
+        let keys: [AnyHashable] = ["17", 17]
+        for key in keys {
+            if let text = maker[key] as? String, !text.isEmpty { return text }
+            if let data = maker[key] as? Data, let text = String(data: data, encoding: .utf8) {
+                let trimmed = text.trimmingCharacters(in: .controlCharacters.union(.whitespacesAndNewlines))
+                if !trimmed.isEmpty { return trimmed }
+            }
+        }
+        return nil
+    }
+
+    private static func quickTimeIdentifier(_ url: URL) async -> String? {
+        let asset = AVURLAsset(url: url)
+        guard let items = try? await asset.load(.metadata) else { return nil }
+        for item in items {
+            guard item.identifier == AVMetadataIdentifier.quickTimeMetadataContentIdentifier else { continue }
+            if let value = try? await item.load(.stringValue), !value.isEmpty {
+                return value
+            }
+        }
+        return nil
+    }
+
+    private static func fileSize(_ url: URL) -> Int64 {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        return (attributes?[.size] as? NSNumber)?.int64Value ?? 0
+    }
+}
+
+private final class ResumeGate<T>: @unchecked Sendable {
+    private var resumed = false
+    private let lock = NSLock()
+    private let continuation: CheckedContinuation<T, Error>
+
+    init(_ continuation: CheckedContinuation<T, Error>) {
+        self.continuation = continuation
+    }
+
+    func succeed(_ value: T) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !resumed else { return }
+        resumed = true
+        continuation.resume(returning: value)
+    }
+
+    func fail(_ error: Error) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !resumed else { return }
+        resumed = true
+        continuation.resume(throwing: error)
+    }
+}

@@ -1,0 +1,518 @@
+import Foundation
+
+enum APIError: LocalizedError {
+    case badURL
+    case server(status: Int, message: String)
+    case transport(URLError)
+    case decoding
+
+    var errorDescription: String? {
+        switch self {
+        case .badURL:
+            return "服务器地址不正确。例如 http://192.168.1.8:8787"
+        case .server(_, let message):
+            return message
+        case .transport(let error):
+            switch error.code {
+            case .appTransportSecurityRequiresSecureConnection:
+                return "这个地址被系统拦截了。同一 Wi-Fi 下的局域网 IP 可以用 http，公网地址需要 https。"
+            case .notConnectedToInternet, .cannotConnectToHost, .networkConnectionLost, .timedOut, .cannotFindHost, .dnsLookupFailed:
+                return "连不上服务器。请确认电脑已启动云册，手机和电脑在同一个 Wi-Fi，地址填电脑的局域网 IP，不要填 localhost。"
+            default:
+                return error.localizedDescription
+            }
+        case .decoding:
+            return "服务器返回的数据无法识别"
+        }
+    }
+
+    static func explain(data: Data, status: Int) -> String {
+        if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let detail = object["detail"] as? String,
+           !detail.isEmpty {
+            return detail
+        }
+        if status == 413 { return "文件太大" }
+        return "服务器错误（\(status)）"
+    }
+}
+
+enum MediaRole: String {
+    case thumbnail
+    case image
+    case video
+
+    func filename(for photo: CloudPhoto) -> String {
+        switch self {
+        case .thumbnail:
+            return "thumb.jpg"
+        case .image:
+            return "image." + MediaCache.ext(photo.imageFilename, default: "jpg")
+        case .video:
+            return "video." + MediaCache.ext(photo.videoFilename, default: "mov")
+        }
+    }
+
+    var pathComponent: String {
+        switch self {
+        case .thumbnail: "thumbnail"
+        case .image: "image"
+        case .video: "video"
+        }
+    }
+}
+
+enum MediaCache {
+    static var root: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("YunCe", isDirectory: true)
+    }
+
+    static func file(id: String, name: String) -> URL {
+        root.appendingPathComponent(id, isDirectory: true).appendingPathComponent(name)
+    }
+
+    static func remove(_ id: String) {
+        try? FileManager.default.removeItem(at: root.appendingPathComponent(id, isDirectory: true))
+    }
+
+    static func clear() {
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    static func byteCount() -> Int64 {
+        guard let enumerator = FileManager.default.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.fileSizeKey]
+        ) else { return 0 }
+        var total: Int64 = 0
+        for case let url as URL in enumerator {
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            total += Int64(size)
+        }
+        return total
+    }
+
+    static func ext(_ filename: String?, default fallback: String) -> String {
+        guard let filename else { return fallback }
+        let value = URL(fileURLWithPath: filename).pathExtension.lowercased()
+        guard value.range(of: #"^[a-z0-9]{1,8}$"#, options: .regularExpression) != nil else {
+            return fallback
+        }
+        return value
+    }
+}
+
+struct PreparedBody: Sendable {
+    var file: URL
+    var boundary: String
+}
+
+enum MultipartBody {
+    struct FilePart: Sendable {
+        var field: String
+        var filename: String
+        var mime: String
+        var url: URL
+    }
+
+    static func make(bundle: ExportBundle) throws -> PreparedBody {
+        var fields: [String: String] = [
+            "kind": bundle.kind.rawValue,
+            "width": String(bundle.width),
+            "height": String(bundle.height)
+        ]
+        if let duration = bundle.duration {
+            fields["duration"] = String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), duration)
+        }
+        if let takenAt = bundle.takenAt {
+            fields["taken_at"] = YunCeFormat.iso8601(takenAt)
+        }
+        if let contentID = bundle.contentID, !contentID.isEmpty {
+            fields["content_id"] = contentID
+        }
+        if let name = bundle.imageFilename { fields["image_filename"] = name }
+        if let name = bundle.videoFilename { fields["video_filename"] = name }
+        if let type = bundle.imageType { fields["image_type"] = type }
+        if let type = bundle.videoType { fields["video_type"] = type }
+
+        var files: [FilePart] = []
+        if let url = bundle.imageURL, let name = bundle.imageFilename {
+            files.append(FilePart(field: "image", filename: name, mime: bundle.imageType ?? "application/octet-stream", url: url))
+        }
+        if let url = bundle.videoURL, let name = bundle.videoFilename {
+            files.append(FilePart(field: "video", filename: name, mime: bundle.videoType ?? "application/octet-stream", url: url))
+        }
+        if let url = bundle.thumbnailURL {
+            files.append(FilePart(field: "thumbnail", filename: "thumbnail.jpg", mime: "image/jpeg", url: url))
+        }
+
+        let boundary = "YunCe\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+        let destination = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yunce-upload-\(UUID().uuidString).body")
+        FileManager.default.createFile(atPath: destination.path, contents: nil)
+        let output = try FileHandle(forWritingTo: destination)
+        defer { try? output.close() }
+
+        func write(_ string: String) throws {
+            guard let data = string.data(using: .utf8) else { return }
+            try output.write(contentsOf: data)
+        }
+
+        for (key, value) in fields {
+            let clean = value.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: "")
+            try write("--\(boundary)\r\n")
+            try write("Content-Disposition: form-data; name=\"\(key)\"\r\n\r\n")
+            try write(clean)
+            try write("\r\n")
+        }
+        for file in files {
+            try write("--\(boundary)\r\n")
+            try write(contentDisposition(field: file.field, filename: file.filename))
+            try write("Content-Type: \(file.mime)\r\n")
+            try write("Content-Transfer-Encoding: binary\r\n\r\n")
+            let input = try FileHandle(forReadingFrom: file.url)
+            defer { try? input.close() }
+            while true {
+                if let chunk = try input.read(upToCount: 1024 * 1024), !chunk.isEmpty {
+                    try output.write(contentsOf: chunk)
+                } else {
+                    break
+                }
+            }
+            try write("\r\n")
+        }
+        try write("--\(boundary)--\r\n")
+        return PreparedBody(file: destination, boundary: boundary)
+    }
+
+    private static func contentDisposition(field: String, filename: String) -> String {
+        let ascii = String(filename.unicodeScalars.map { scalar -> Character in
+            let value = scalar.value
+            if value >= 0x20 && value < 0x7f && scalar != "\"" && scalar != "\\" {
+                return Character(scalar)
+            }
+            return "_"
+        })
+        let allowed = CharacterSet.urlPathAllowed
+        let encoded = filename.addingPercentEncoding(withAllowedCharacters: allowed) ?? ascii
+        return "Content-Disposition: form-data; name=\"\(field)\"; filename=\"\(ascii)\"; filename*=UTF-8''\(encoded)\r\n"
+    }
+}
+
+final class APIClient {
+    private let jsonSession: URLSession
+    private let transfers = TransferCenter()
+
+    init() {
+        let configuration = URLSessionConfiguration.default
+        configuration.timeoutIntervalForRequest = 30
+        configuration.timeoutIntervalForResource = 60
+        configuration.waitsForConnectivity = true
+        jsonSession = URLSession(configuration: configuration)
+    }
+
+    func register(base: URL, name: String, email: String, password: String) async throws -> AuthResponse {
+        try await sendJSON(
+            base: base,
+            path: "v1/auth/register",
+            method: "POST",
+            token: nil,
+            body: ["email": email, "password": password, "name": name]
+        )
+    }
+
+    func login(base: URL, email: String, password: String) async throws -> AuthResponse {
+        try await sendJSON(
+            base: base,
+            path: "v1/auth/login",
+            method: "POST",
+            token: nil,
+            body: ["email": email, "password": password]
+        )
+    }
+
+    func listPhotos(base: URL, token: String, kind: String?, before: String?) async throws -> PhotoPage {
+        var items = [URLQueryItem(name: "limit", value: "40")]
+        if let kind { items.append(URLQueryItem(name: "kind", value: kind)) }
+        if let before { items.append(URLQueryItem(name: "before", value: before)) }
+        return try await sendJSON(base: base, path: "v1/photos", method: "GET", token: token, query: items)
+    }
+
+    func delete(photoID: String, base: URL, token: String) async throws {
+        let request = makeRequest(base: base, path: "v1/photos/\(photoID)", method: "DELETE", token: token, query: [])
+        _ = try await data(for: request)
+    }
+
+    func upload(bundle: ExportBundle, base: URL, token: String, progress: @escaping (Double) -> Void) async throws -> CloudPhoto {
+        let prepared = try await Task.detached(priority: .userInitiated) {
+            try MultipartBody.make(bundle: bundle)
+        }.value
+        defer { try? FileManager.default.removeItem(at: prepared.file) }
+        var request = makeRequest(base: base, path: "v1/photos", method: "POST", token: token, query: [])
+        request.setValue("multipart/form-data; boundary=\(prepared.boundary)", forHTTPHeaderField: "Content-Type")
+        let data = try await transfers.upload(request: request, file: prepared.file, progress: progress)
+        return try Self.decode(CloudPhoto.self, from: data)
+    }
+
+    func download(url: URL, to destination: URL, token: String, progress: @escaping (Double) -> Void) async throws -> URL {
+        if let size = Self.fileSize(destination), size > 0 {
+            progress(1)
+            return destination
+        }
+        var request = URLRequest(url: url)
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        return try await transfers.download(request: request, to: destination, progress: progress)
+    }
+
+    private func sendJSON<Response: Decodable>(
+        base: URL,
+        path: String,
+        method: String,
+        token: String?,
+        query: [URLQueryItem] = [],
+        body: [String: String]? = nil
+    ) async throws -> Response {
+        var request = makeRequest(base: base, path: path, method: method, token: token, query: query)
+        if let body {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+        let data = try await data(for: request)
+        return try Self.decode(Response.self, from: data)
+    }
+
+    private func data(for request: URLRequest) async throws -> Data {
+        let (status, payload) = try await send(request)
+        guard (200...299).contains(status) else {
+            throw APIError.server(status: status, message: APIError.explain(data: payload, status: status))
+        }
+        return payload
+    }
+
+    private func send(_ request: URLRequest) async throws -> (Int, Data) {
+        do {
+            let (payload, response) = try await jsonSession.data(for: request)
+            guard let http = response as? HTTPURLResponse else { throw APIError.decoding }
+            return (http.statusCode, payload)
+        } catch let error as APIError {
+            throw error
+        } catch let error as URLError {
+            throw APIError.transport(error)
+        } catch {
+            throw APIError.transport(URLError(.unknown))
+        }
+    }
+
+    private func makeRequest(base: URL, path: String, method: String, token: String?, query: [URLQueryItem]) -> URLRequest {
+        let clean = path.hasPrefix("/") ? String(path.dropFirst()) : path
+        var components = URLComponents(url: base.appending(path: clean), resolvingAgainstBaseURL: false)
+        if !query.isEmpty {
+            components?.queryItems = query
+        }
+        var request = URLRequest(url: components?.url ?? base.appending(path: clean))
+        request.httpMethod = method
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let token {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        return request
+    }
+
+    private static func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        decoder.dateDecodingStrategy = .custom { decoder in
+            let container = try decoder.singleValueContainer()
+            let value = try container.decode(String.self)
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime]
+            if let date = formatter.date(from: value) { return date }
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let date = formatter.date(from: value) { return date }
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: value)
+        }
+        do {
+            return try decoder.decode(T.self, from: data)
+        } catch {
+            throw APIError.decoding
+        }
+    }
+
+    private static func fileSize(_ url: URL) -> Int64? {
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        return (attributes?[.size] as? NSNumber)?.int64Value
+    }
+}
+
+private final class TransferBox {
+    var data = Data()
+    var progress: ((Double) -> Void)?
+    var destination: URL?
+    var downloadResult: URL?
+    var storedError: Error?
+    var completion: ((Result<Data, Error>) -> Void)?
+    var downloadCompletion: ((Result<URL, Error>) -> Void)?
+}
+
+private final class TransferCenter: NSObject, URLSessionDataDelegate, URLSessionDownloadDelegate {
+    private lazy var session: URLSession = {
+        let configuration = URLSessionConfiguration.default
+        configuration.timeoutIntervalForRequest = 180
+        configuration.timeoutIntervalForResource = 60 * 60
+        configuration.waitsForConnectivity = true
+        return URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
+    }()
+
+    private let lock = NSLock()
+    private var boxes: [Int: TransferBox] = [:]
+
+    func upload(request: URLRequest, file: URL, progress: @escaping (Double) -> Void) async throws -> Data {
+        try await withCheckedThrowingContinuation { continuation in
+            let task = session.uploadTask(with: request, fromFile: file)
+            let box = TransferBox()
+            box.progress = progress
+            box.completion = { result in
+                continuation.resume(with: result)
+            }
+            store(box, for: task)
+            task.resume()
+        }
+    }
+
+    func download(request: URLRequest, to destination: URL, progress: @escaping (Double) -> Void) async throws -> URL {
+        try await withCheckedThrowingContinuation { continuation in
+            let task = session.downloadTask(with: request)
+            let box = TransferBox()
+            box.destination = destination
+            box.progress = progress
+            box.downloadCompletion = { result in
+                continuation.resume(with: result)
+            }
+            store(box, for: task)
+            task.resume()
+        }
+    }
+
+    private func store(_ box: TransferBox, for task: URLSessionTask) {
+        lock.lock()
+        boxes[task.taskIdentifier] = box
+        lock.unlock()
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        boxes[dataTask.taskIdentifier]?.data.append(data)
+        lock.unlock()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didSendBodyData bytesSent: Int64,
+        totalBytesSent: Int64,
+        totalBytesExpectedToSend: Int64
+    ) {
+        guard totalBytesExpectedToSend > 0 else { return }
+        report(task, fraction: Double(totalBytesSent) / Double(totalBytesExpectedToSend))
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        guard totalBytesExpectedToWrite > 0 else { return }
+        report(downloadTask, fraction: Double(totalBytesWritten) / Double(totalBytesExpectedToWrite))
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
+        if !(200...299).contains(status) {
+            let payload = (try? Data(contentsOf: location)) ?? Data()
+            lock.lock()
+            boxes[downloadTask.taskIdentifier]?.storedError = APIError.server(
+                status: status,
+                message: APIError.explain(data: payload, status: status)
+            )
+            lock.unlock()
+            return
+        }
+        lock.lock()
+        let destination = boxes[downloadTask.taskIdentifier]?.destination
+        lock.unlock()
+        guard let destination else { return }
+        do {
+            try FileManager.default.createDirectory(
+                at: destination.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            if FileManager.default.fileExists(atPath: destination.path) {
+                try FileManager.default.removeItem(at: destination)
+            }
+            try FileManager.default.moveItem(at: location, to: destination)
+            lock.lock()
+            boxes[downloadTask.taskIdentifier]?.downloadResult = destination
+            lock.unlock()
+        } catch {
+            lock.lock()
+            boxes[downloadTask.taskIdentifier]?.storedError = error
+            lock.unlock()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        let box = boxes.removeValue(forKey: task.taskIdentifier)
+        lock.unlock()
+        guard let box else { return }
+
+        if let error {
+            fail(box, error)
+            return
+        }
+        if let stored = box.storedError {
+            fail(box, stored)
+            return
+        }
+        if box.downloadCompletion != nil {
+            if let url = box.downloadResult {
+                box.downloadCompletion?(.success(url))
+            } else {
+                box.downloadCompletion?(.failure(APIError.decoding))
+            }
+            return
+        }
+        let status = (task.response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200...299).contains(status) else {
+            box.completion?(.failure(APIError.server(
+                status: status,
+                message: APIError.explain(data: box.data, status: status)
+            )))
+            return
+        }
+        box.completion?(.success(box.data))
+    }
+
+    private func report(_ task: URLSessionTask, fraction: Double) {
+        lock.lock()
+        let progress = boxes[task.taskIdentifier]?.progress
+        lock.unlock()
+        progress?(min(max(fraction, 0), 1))
+    }
+
+    private func fail(_ box: TransferBox, _ error: Error) {
+        let mapped: Error
+        if let urlError = error as? URLError {
+            mapped = APIError.transport(urlError)
+        } else {
+            mapped = error
+        }
+        box.completion?(.failure(mapped))
+        box.downloadCompletion?(.failure(mapped))
+    }
+}

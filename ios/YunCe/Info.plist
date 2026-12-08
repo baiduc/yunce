@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>云册</string>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>云册要连接你自己的服务器，才能上传和查看照片。</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>把云端照片和实况图保存回系统相册。实况图会连同动态和声音一起写回，保存后可在「照片」里按住播放。</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>读取照片和实况图的原始文件。实况图会同时取出静图和配套视频，避免上传后变成普通照片。</string>
+	<key>UILaunchScreen</key>
+	<dict>
+		<key>UIColorName</key>
+		<string>LaunchBackground</string>
+	</dict>
+</dict>
+</plist>

@@ -1,0 +1,179 @@
+import Foundation
+
+enum PhotoKind: String, Codable {
+    case image
+    case live
+    case video
+
+    var title: String {
+        switch self {
+        case .image: "照片"
+        case .live: "实况图"
+        case .video: "视频"
+        }
+    }
+}
+
+enum LibraryFilter: String, CaseIterable, Identifiable {
+    case all
+    case live
+    case image
+    case video
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .all: "全部"
+        case .live: "实况"
+        case .image: "照片"
+        case .video: "视频"
+        }
+    }
+
+    var kindQuery: String? {
+        self == .all ? nil : rawValue
+    }
+}
+
+struct Account: Codable, Equatable {
+    var id: String
+    var email: String
+    var name: String
+}
+
+struct AuthResponse: Decodable {
+    var token: String
+    var account: Account
+}
+
+struct CloudPhoto: Identifiable, Hashable, Decodable {
+    var id: String
+    var kind: PhotoKind
+    var width: Int
+    var height: Int
+    var duration: Double?
+    var takenAt: Date?
+    var createdAt: Date
+    var byteSize: Int64
+    var imageFilename: String?
+    var videoFilename: String?
+    var imageType: String?
+    var videoType: String?
+    var hasImage: Bool
+    var hasVideo: Bool
+    var contentId: String?
+    var deduped: Bool
+
+    var displayDate: Date { takenAt ?? createdAt }
+}
+
+struct PhotoPage: Decodable {
+    var items: [CloudPhoto]
+    var total: Int
+    var liveCount: Int
+    var nextBefore: String?
+}
+
+struct PhotoSection: Identifiable {
+    var day: Date
+    var photos: [CloudPhoto]
+    var id: String { String(day.timeIntervalSince1970) }
+    var title: String { YunCeFormat.dayTitle(day) }
+}
+
+struct UploadJob: Identifiable, Equatable {
+    var id: UUID
+    var localIdentifier: String
+    var title: String
+    var phase: String
+    var progress: Double
+    var error: String?
+}
+
+enum ServerURL {
+    static func normalize(_ raw: String) -> URL? {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        if !text.contains("://") {
+            text = "http://" + text
+        }
+        guard let url = URL(string: text),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host,
+              !host.isEmpty,
+              var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        else { return nil }
+        components.scheme = scheme
+        return components.url
+    }
+
+    static func canonical(_ raw: String) -> String? {
+        guard let url = normalize(raw) else { return nil }
+        var text = url.absoluteString
+        while text.hasSuffix("/") {
+            text.removeLast()
+        }
+        return text
+    }
+}
+
+enum YunCeFormat {
+    static func dayTitle(_ date: Date, now: Date = Date()) -> String {
+        let calendar = Calendar.current
+        if calendar.isDateInToday(date) { return "今天" }
+        if calendar.isDateInYesterday(date) { return "昨天" }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        if calendar.component(.year, from: date) == calendar.component(.year, from: now) {
+            formatter.setLocalizedDateFormatFromTemplate("MMMdEEEE")
+        } else {
+            formatter.setLocalizedDateFormatFromTemplate("yMMMd")
+        }
+        return formatter.string(from: date)
+    }
+
+    static func fullDate(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "yyyy年M月d日 HH:mm"
+        return formatter.string(from: date)
+    }
+
+    static func duration(_ seconds: Double) -> String {
+        if seconds < 60 {
+            return String(format: "%.1f 秒", seconds)
+        }
+        let whole = Int(seconds.rounded())
+        return String(format: "%d:%02d", whole / 60, whole % 60)
+    }
+
+    static func iso8601(_ date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter.string(from: date)
+    }
+}
+
+extension Int64 {
+    var fileSizeText: String {
+        ByteCountFormatter.string(fromByteCount: self, countStyle: .file)
+    }
+}
+
+extension Array where Element == CloudPhoto {
+    func groupedByDay() -> [PhotoSection] {
+        let calendar = Calendar.current
+        var sections: [PhotoSection] = []
+        for photo in self {
+            let day = calendar.startOfDay(for: photo.displayDate)
+            if let index = sections.indices.last, calendar.isDate(sections[index].day, inSameDayAs: day) {
+                sections[index].photos.append(photo)
+            } else {
+                sections.append(PhotoSection(day: day, photos: [photo]))
+            }
+        }
+        return sections
+    }
+}
