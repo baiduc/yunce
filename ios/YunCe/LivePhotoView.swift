@@ -44,14 +44,14 @@ enum LivePhotoLoader {
                 targetSize: CGSize(width: 1800, height: 1800),
                 contentMode: .aspectFit
             ) { livePhoto, info in
-                if (info?[PHLivePhotoInfoCancelledKey] as? Bool) == true {
+                if (info[PHLivePhotoInfoCancelledKey] as? Bool) == true {
                     gate.fail(CancellationError())
                     return
                 }
-                if (info?[PHLivePhotoInfoIsDegradedKey] as? Bool) == true {
+                if (info[PHLivePhotoInfoIsDegradedKey] as? Bool) == true {
                     return
                 }
-                if let error = info?[PHLivePhotoInfoErrorKey] as? Error {
+                if let error = info[PHLivePhotoInfoErrorKey] as? Error {
                     gate.fail(error)
                     return
                 }
