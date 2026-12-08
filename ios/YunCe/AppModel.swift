@@ -71,6 +71,7 @@ final class AppModel {
     var nextBefore: String?
     var banner: String?
     var uploads: [UploadJob] = []
+    var logs: [UploadLogLine] = []
     var libraryLimited = false
     let thumbnails = ThumbnailStore()
 
@@ -79,7 +80,11 @@ final class AppModel {
     private var bootstrapped = false
     private var generation = 0
     private var queue: [UUID] = []
-    private var drainTask: Task<Void, Never>?
+    private var draining = false
+    private var inflight: InflightWork?
+    private var runTokens: [UUID: Int] = [:]
+    private var tokenSeed = 0
+    private var speedMark: (id: UUID, time: Date, bytes: Int64)?
     private var fileTasks: [String: Task<URL, Error>] = [:]
 
     private enum Keys {
@@ -134,12 +139,16 @@ final class AppModel {
         total = 0
         liveCount = 0
         nextBefore = nil
-        uploads = []
+        phase = .connect
         queue = []
+        uploads = []
+        logs = []
+        runTokens = [:]
+        speedMark = nil
+        cancelInflight()
         banner = nil
         generation += 1
         thumbnails.clear()
-        phase = .connect
     }
 
     func reload() async {
@@ -185,6 +194,15 @@ final class AppModel {
         }
     }
 
+    var waitingCount: Int {
+        uploads.filter { $0.error == nil && $0.phase == "等待上传" }.count
+    }
+
+    var activeJob: UploadJob? {
+        guard let id = inflight?.id else { return nil }
+        return uploads.first { $0.id == id }
+    }
+
     func enqueue(localIdentifiers: [String]) {
         var accepted: [String] = []
         for id in localIdentifiers {
@@ -193,16 +211,15 @@ final class AppModel {
             if accepted.contains(id) { continue }
             accepted.append(id)
         }
-        queue.removeAll { id in !uploads.contains { $0.id == id } }
         guard !accepted.isEmpty else {
-            startDrain()
+            ensureDrain()
             return
         }
         for id in accepted {
             let job = UploadJob(
                 id: UUID(),
                 localIdentifier: id,
-                title: PhotoArchive.previewTitle(for: id),
+                title: "照片",
                 phase: "等待上传",
                 progress: 0,
                 error: nil
@@ -210,23 +227,56 @@ final class AppModel {
             uploads.append(job)
             queue.append(job.id)
         }
-        startDrain()
+        log("加入队列 \(accepted.count) 项，当前等待 \(waitingCount) 项")
+        ensureDrain()
+        let ids = accepted
+        Task { @MainActor in
+            for id in ids {
+                await Task.yield()
+                let title = PhotoArchive.previewTitle(for: id)
+                guard let index = self.uploads.firstIndex(where: { $0.localIdentifier == id }) else { continue }
+                self.uploads[index].title = title
+            }
+        }
     }
 
     func retry(_ job: UploadJob) {
-        dismissUpload(job.id)
-        enqueue(localIdentifiers: [job.localIdentifier])
+        let identifier = job.localIdentifier
+        cancelJob(job.id, quiet: true)
+        enqueue(localIdentifiers: [identifier])
     }
 
-    func dismissUpload(_ id: UUID) {
+    func cancelJob(_ id: UUID, quiet: Bool = false) {
+        let title = uploads.first(where: { $0.id == id })?.title ?? "照片"
+        let running = inflight?.id == id
         uploads.removeAll { $0.id == id }
         queue.removeAll { $0 == id }
+        runTokens[id] = nil
+        if running {
+            speedMark = nil
+            inflight?.task.cancel()
+            inflight?.gate.fire()
+            if !quiet { log("已跳过正在处理的\(title)，继续下一项") }
+        } else if !quiet {
+            log("已取消 \(title)")
+        }
+        ensureDrain()
+    }
+
+    func resumeUploads() {
+        ensureDrain()
     }
 
     func cancelQueued() {
         let waiting = Set(queue)
         queue.removeAll()
+        let titles = uploads.filter { waiting.contains($0.id) }.map(\.title)
         uploads.removeAll { waiting.contains($0.id) }
+        for id in waiting { runTokens[id] = nil }
+        if !titles.isEmpty {
+            log("已取消 \(titles.count) 个等待中的任务")
+        }
+        ensureDrain()
     }
 
     func delete(_ photo: CloudPhoto) async throws {
@@ -354,26 +404,64 @@ final class AppModel {
         }
     }
 
-    private func startDrain() {
-        guard drainTask == nil else { return }
-        drainTask = Task { await drain() }
+    private func ensureDrain() {
+        reconcileQueue()
+        guard !draining else { return }
+        guard !queue.isEmpty else { return }
+        draining = true
+        Task { await self.drain() }
+    }
+
+    private func reconcileQueue() {
+        let queued = Set(queue)
+        let running = inflight?.id
+        for job in uploads where job.error == nil && job.phase == "等待上传" && job.id != running && !queued.contains(job.id) {
+            queue.append(job.id)
+        }
     }
 
     private func drain() async {
-        while !queue.isEmpty {
+        while true {
+            reconcileQueue()
+            guard !queue.isEmpty else { break }
             let id = queue.removeFirst()
-            await uploadOne(id)
+            guard uploads.contains(where: { $0.id == id && $0.error == nil }) else { continue }
+            await runCancellable(id)
         }
-        drainTask = nil
+        draining = false
+        reconcileQueue()
         if !queue.isEmpty {
-            startDrain()
+            ensureDrain()
+        } else if uploads.contains(where: { $0.error == nil && $0.phase == "等待上传" }) {
+            log("还有任务停在等待上传，已重新开始")
+            ensureDrain()
         }
     }
 
-    private func uploadOne(_ jobID: UUID) async {
-        guard uploads.contains(where: { $0.id == jobID }) else { return }
+    private func runCancellable(_ jobID: UUID) async {
+        tokenSeed += 1
+        let token = tokenSeed
+        runTokens[jobID] = token
+        let gate = UploadResumeGate()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let task = Task { @MainActor in
+                await self.uploadOne(jobID, token: token)
+                gate.fire()
+            }
+            inflight = InflightWork(id: jobID, task: task, gate: gate)
+            gate.arm {
+                continuation.resume()
+            }
+        }
+        if inflight?.id == jobID {
+            inflight = nil
+        }
+    }
+
+    private func uploadOne(_ jobID: UUID, token: Int) async {
+        guard runTokens[jobID] == token, uploads.contains(where: { $0.id == jobID }) else { return }
         guard phase == .library, let context = sessionContext() else {
-            failUpload(jobID, "还没有连上电脑")
+            failUpload(jobID, token: token, "还没有连上电脑")
             return
         }
         let background = UIApplication.shared.beginBackgroundTask(withName: "YunCeUpload") {}
@@ -384,30 +472,78 @@ final class AppModel {
         }
         let identifier = uploads.first(where: { $0.id == jobID })?.localIdentifier ?? ""
         do {
-            updateUpload(jobID, phase: "正在读取原文件", progress: 0.02)
+            try Task.checkCancellation()
+            updateUpload(jobID, token: token, phase: "正在读取原文件", progress: 0.02)
             let exported = try await PhotoArchive.export(localIdentifier: identifier) { phase, value in
-                self.updateUpload(jobID, phase: phase, progress: value * 0.7)
+                self.updateUpload(jobID, token: token, phase: phase, progress: value * 0.7)
             }
             defer { try? FileManager.default.removeItem(at: exported.directory) }
+            try Task.checkCancellation()
+            guard runTokens[jobID] == token else { return }
             guard phase == .library else { return }
-            updateUpload(jobID, phase: "正在上传", progress: 0.7)
-            let photo = try await client.upload(bundle: exported, base: context) { value in
+            speedMark = (jobID, Date(), 0)
+            updateUpload(jobID, token: token, phase: "正在上传", progress: 0.7)
+            let photo = try await client.upload(bundle: exported, base: context) { sent, expected in
                 Task { @MainActor in
-                    self.updateUpload(jobID, phase: "正在上传", progress: 0.7 + 0.3 * value)
+                    self.noteBytes(jobID, token: token, sent: sent, expected: expected)
                 }
             }
+            try Task.checkCancellation()
+            guard runTokens[jobID] == token else { return }
             guard self.phase == .library else { return }
             if photo.deduped {
-                updateUpload(jobID, phase: "已在云册", progress: 1)
-                try? await Task.sleep(for: .seconds(0.8))
+                updateUpload(jobID, token: token, phase: "已在云册", progress: 1)
+                try? await Task.sleep(for: .seconds(0.4))
+            } else {
+                log("\(self.jobTitle(jobID))：上传完成")
             }
+            clearSpeed(jobID)
             uploads.removeAll { $0.id == jobID }
+            runTokens[jobID] = nil
             place(photo)
         } catch is CancellationError {
+            clearSpeed(jobID)
             return
         } catch {
-            failUpload(jobID, error.localizedDescription)
+            clearSpeed(jobID)
+            failUpload(jobID, token: token, error.localizedDescription)
         }
+    }
+
+    private func noteBytes(_ id: UUID, token: Int, sent: Int64, expected: Int64) {
+        guard runTokens[id] == token, let index = uploads.firstIndex(where: { $0.id == id }) else { return }
+        let now = Date()
+        let same = speedMark?.id == id
+        let elapsed = same ? now.timeIntervalSince(speedMark?.time ?? now) : 1
+        let finished = expected > 0 && sent >= expected
+        guard elapsed >= 0.4 || finished || !same else { return }
+        var speed = uploads[index].speedText
+        if same, let mark = speedMark, sent >= mark.bytes, elapsed > 0 {
+            speed = YunCeFormat.speed(Double(sent - mark.bytes) / elapsed)
+            speedMark = (id, now, sent)
+        } else if !same {
+            speedMark = (id, now, sent)
+        }
+        let fraction = expected > 0 ? min(max(Double(sent) / Double(expected), 0), 1) : uploads[index].progress
+        uploads[index].bytesSent = sent
+        uploads[index].bytesExpected = max(expected, 0)
+        uploads[index].speedText = speed
+        uploads[index].phase = "正在上传"
+        uploads[index].progress = 0.7 + 0.3 * fraction
+    }
+
+    private func clearSpeed(_ id: UUID) {
+        if speedMark?.id == id { speedMark = nil }
+    }
+
+    private func jobTitle(_ id: UUID) -> String {
+        uploads.first(where: { $0.id == id })?.title ?? "照片"
+    }
+
+    private func cancelInflight() {
+        inflight?.task.cancel()
+        inflight?.gate.fire()
+        inflight = nil
     }
 
     private func place(_ photo: CloudPhoto) {
@@ -424,19 +560,64 @@ final class AppModel {
         photos.insert(photo, at: index)
     }
 
-    private func updateUpload(_ id: UUID, phase: String, progress: Double) {
-        guard let index = uploads.firstIndex(where: { $0.id == id }) else { return }
+    private func updateUpload(_ id: UUID, token: Int, phase: String, progress: Double) {
+        guard runTokens[id] == token, let index = uploads.firstIndex(where: { $0.id == id }) else { return }
+        let previous = uploads[index].phase
         uploads[index].phase = phase
         uploads[index].progress = min(max(progress, 0), 1)
+        if previous != phase {
+            log("\(uploads[index].title)：\(phase)")
+        }
     }
 
-    private func failUpload(_ id: UUID, _ message: String) {
-        guard let index = uploads.firstIndex(where: { $0.id == id }) else { return }
+    private func failUpload(_ id: UUID, token: Int, _ message: String) {
+        guard runTokens[id] == token, let index = uploads.firstIndex(where: { $0.id == id }) else { return }
         uploads[index].phase = "上传失败"
         uploads[index].error = message
+        uploads[index].speedText = ""
+        log("\(uploads[index].title)：失败，\(message)")
+    }
+
+    private func log(_ message: String) {
+        logs.append(UploadLogLine(time: Date(), message: message))
+        if logs.count > 400 {
+            logs.removeFirst(logs.count - 400)
+        }
     }
 
     private func sessionContext() -> URL? {
         ServerURL.normalize(serverURL)
+    }
+}
+
+private struct InflightWork {
+    var id: UUID
+    var task: Task<Void, Never>
+    var gate: UploadResumeGate
+}
+
+private final class UploadResumeGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fired = false
+    private var resume: (() -> Void)?
+
+    func arm(_ resume: @escaping () -> Void) {
+        lock.lock()
+        if fired {
+            lock.unlock()
+            resume()
+            return
+        }
+        self.resume = resume
+        lock.unlock()
+    }
+
+    func fire() {
+        lock.lock()
+        let resume = self.resume
+        fired = true
+        self.resume = nil
+        lock.unlock()
+        resume?()
     }
 }

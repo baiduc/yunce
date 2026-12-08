@@ -78,6 +78,15 @@ struct UploadJob: Identifiable, Equatable {
     var phase: String
     var progress: Double
     var error: String?
+    var speedText: String = ""
+    var bytesSent: Int64 = 0
+    var bytesExpected: Int64 = 0
+}
+
+struct UploadLogLine: Identifiable, Equatable {
+    var id = UUID()
+    var time: Date
+    var message: String
 }
 
 enum ServerURL {
@@ -155,6 +164,19 @@ enum YunCeFormat {
         }
         let whole = Int(seconds.rounded())
         return String(format: "%d:%02d", whole / 60, whole % 60)
+    }
+
+    static func clock(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter.string(from: date)
+    }
+
+    static func speed(_ bytesPerSecond: Double) -> String {
+        guard bytesPerSecond.isFinite, bytesPerSecond > 1 else { return "—" }
+        let text = ByteCountFormatter.string(fromByteCount: Int64(bytesPerSecond.rounded()), countStyle: .file)
+        return "\(text)/秒"
     }
 
     static func iso8601(_ date: Date) -> String {

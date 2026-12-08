@@ -7,6 +7,7 @@ struct LibraryView: View {
     @State private var opened: CloudPhoto?
     @State private var showPicker = false
     @State private var showSettings = false
+    @State private var showUploads = false
     @State private var showDenied = false
     @State private var pendingDelete: CloudPhoto?
 
@@ -39,6 +40,11 @@ struct LibraryView: View {
         }
         .sheet(isPresented: $showSettings) {
             SettingsView()
+                .environment(model)
+                .preferredColorScheme(.dark)
+        }
+        .sheet(isPresented: $showUploads) {
+            UploadQueueView()
                 .environment(model)
                 .preferredColorScheme(.dark)
         }
@@ -275,7 +281,34 @@ struct LibraryView: View {
     private var bottomBar: some View {
         VStack(spacing: 0) {
             if !model.uploads.isEmpty {
-                uploadTray
+                Button {
+                    showUploads = true
+                } label: {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("上传任务")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Theme.ink)
+                            Text(uploadStatus)
+                                .font(.caption)
+                                .foregroundStyle(Theme.muted)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 8)
+                        if let speed = model.activeJob?.speedText, !speed.isEmpty, speed != "—" {
+                            Text(speed)
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(Theme.live)
+                        }
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(Theme.muted)
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 12)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
             Button(action: uploadTapped) {
                 Text("上传照片")
@@ -288,56 +321,18 @@ struct LibraryView: View {
         .background(Theme.bg)
     }
 
-    private var uploadTray: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("上传时请保持云册打开")
-                    .font(.caption)
-                    .foregroundStyle(Theme.muted)
-                Spacer()
-                if model.uploads.contains(where: { $0.phase == "等待上传" }) {
-                    Button("取消后续") { model.cancelQueued() }
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Theme.ink)
-                }
-            }
-            ForEach(model.uploads) { job in
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text(job.title)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(Theme.ink)
-                            .lineLimit(1)
-                        Spacer()
-                        if job.error != nil {
-                            Button("重试") { model.retry(job) }
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(Theme.live)
-                        } else {
-                            Text("\(Int(job.progress * 100))%")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(Theme.muted)
-                        }
-                        Button {
-                            model.dismissUpload(job.id)
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(Theme.muted)
-                        }
-                        .accessibilityLabel("关闭")
-                    }
-                    Text(job.error ?? job.phase)
-                        .font(.caption)
-                        .foregroundStyle(job.error == nil ? Theme.muted : Theme.danger)
-                        .lineLimit(2)
-                    ProgressView(value: job.progress)
-                        .tint(job.error == nil ? Theme.live : Theme.danger)
-                }
-            }
+    private var uploadStatus: String {
+        if let active = model.activeJob {
+            return "\(active.title) · \(active.phase)"
         }
-        .padding(.horizontal, 18)
-        .padding(.top, 12)
+        let failed = model.uploads.filter { $0.error != nil }.count
+        if model.waitingCount > 0 {
+            return "\(model.waitingCount) 项等待上传"
+        }
+        if failed > 0 {
+            return "\(failed) 项失败"
+        }
+        return "查看上传进度"
     }
 
     private func uploadTapped() {

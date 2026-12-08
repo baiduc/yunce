@@ -245,7 +245,7 @@ final class APIClient {
         _ = try await data(for: request)
     }
 
-    func upload(bundle: ExportBundle, base: URL, progress: @escaping (Double) -> Void) async throws -> CloudPhoto {
+    func upload(bundle: ExportBundle, base: URL, progress: @escaping (Int64, Int64) -> Void) async throws -> CloudPhoto {
         let prepared = try await Task.detached(priority: .userInitiated) {
             try MultipartBody.make(bundle: bundle)
         }.value
@@ -343,9 +343,14 @@ final class APIClient {
     }
 }
 
+private final class UploadTaskHolder: @unchecked Sendable {
+    var task: URLSessionTask?
+}
+
 private final class TransferBox {
     var data = Data()
     var progress: ((Double) -> Void)?
+    var uploadProgress: ((Int64, Int64) -> Void)?
     var destination: URL?
     var downloadResult: URL?
     var storedError: Error?
@@ -365,16 +370,22 @@ private final class TransferCenter: NSObject, URLSessionDataDelegate, URLSession
     private let lock = NSLock()
     private var boxes: [Int: TransferBox] = [:]
 
-    func upload(request: URLRequest, file: URL, progress: @escaping (Double) -> Void) async throws -> Data {
-        try await withCheckedThrowingContinuation { continuation in
-            let task = session.uploadTask(with: request, fromFile: file)
-            let box = TransferBox()
-            box.progress = progress
-            box.completion = { result in
-                continuation.resume(with: result)
+    func upload(request: URLRequest, file: URL, progress: @escaping (Int64, Int64) -> Void) async throws -> Data {
+        let holder = UploadTaskHolder()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let task = session.uploadTask(with: request, fromFile: file)
+                holder.task = task
+                let box = TransferBox()
+                box.uploadProgress = progress
+                box.completion = { result in
+                    continuation.resume(with: result)
+                }
+                store(box, for: task)
+                task.resume()
             }
-            store(box, for: task)
-            task.resume()
+        } onCancel: {
+            holder.task?.cancel()
         }
     }
 
@@ -411,8 +422,10 @@ private final class TransferCenter: NSObject, URLSessionDataDelegate, URLSession
         totalBytesSent: Int64,
         totalBytesExpectedToSend: Int64
     ) {
-        guard totalBytesExpectedToSend > 0 else { return }
-        report(task, fraction: Double(totalBytesSent) / Double(totalBytesExpectedToSend))
+        lock.lock()
+        let callback = boxes[task.taskIdentifier]?.uploadProgress
+        lock.unlock()
+        callback?(totalBytesSent, totalBytesExpectedToSend)
     }
 
     func urlSession(
@@ -504,7 +517,7 @@ private final class TransferCenter: NSObject, URLSessionDataDelegate, URLSession
     private func fail(_ box: TransferBox, _ error: Error) {
         let mapped: Error
         if let urlError = error as? URLError {
-            mapped = APIError.transport(urlError)
+            mapped = urlError.code == .cancelled ? CancellationError() : APIError.transport(urlError)
         } else {
             mapped = error
         }

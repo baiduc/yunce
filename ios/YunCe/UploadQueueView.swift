@@ -1,0 +1,187 @@
+import SwiftUI
+
+struct UploadQueueView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 22) {
+                    summary
+                    tasks
+                    logSection
+                }
+                .padding(22)
+            }
+            .background(Theme.bg)
+            .navigationTitle("上传")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    if model.waitingCount > 0 {
+                        Button("取消等待") { model.cancelQueued() }
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+        .task { model.resumeUploads() }
+    }
+
+    private var summary: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let active = model.activeJob {
+                Text(active.title)
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(Theme.ink)
+                    .lineLimit(1)
+                Text(active.speedText.isEmpty ? active.phase : active.speedText)
+                    .font(.system(size: 28, weight: .semibold, design: .rounded))
+                    .foregroundStyle(Theme.live)
+                    .monospacedDigit()
+                Text(detail(active))
+                    .font(.footnote)
+                    .foregroundStyle(Theme.muted)
+                ProgressView(value: active.progress)
+                    .tint(Theme.live)
+            } else if model.waitingCount > 0 {
+                Text("没有正在上传的任务")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(Theme.ink)
+                Text("\(model.waitingCount) 项还在等待。点继续后会从第一项重新开始。")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.muted)
+                Button("继续上传") { model.resumeUploads() }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.live)
+            } else if failedCount > 0 {
+                Text("\(failedCount) 项失败")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(Theme.ink)
+            } else {
+                Text("没有上传任务")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(Theme.ink)
+            }
+            Text("\(model.uploads.count) 项 · 等待 \(model.waitingCount) · 失败 \(failedCount)")
+                .font(.caption)
+                .foregroundStyle(Theme.muted)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var tasks: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("任务")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Theme.live)
+            if model.uploads.isEmpty {
+                Text("从相册选好的照片会出现在这里。")
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.muted)
+            } else {
+                ForEach(model.uploads) { job in
+                    taskRow(job)
+                }
+            }
+        }
+    }
+
+    private func taskRow(_ job: UploadJob) -> some View {
+        let running = model.activeJob?.id == job.id
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(job.title)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(Theme.ink)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                if job.error != nil {
+                    Button("重试") { model.retry(job) }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.live)
+                } else if running, !job.speedText.isEmpty {
+                    Text(job.speedText)
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(Theme.live)
+                } else {
+                    Text("\(Int(job.progress * 100))%")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(Theme.muted)
+                }
+                Button {
+                    model.cancelJob(job.id)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(Theme.muted)
+                        .frame(width: 28, height: 28)
+                }
+                .accessibilityLabel(running ? "跳过并上传下一项" : "取消")
+            }
+            Text(job.error ?? detail(job))
+                .font(.caption)
+                .foregroundStyle(job.error == nil ? Theme.muted : Theme.danger)
+                .lineLimit(2)
+            ProgressView(value: job.progress)
+                .tint(job.error == nil ? Theme.live : Theme.danger)
+        }
+    }
+
+    private var logSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("日志")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.live)
+                Spacer()
+                if !model.logs.isEmpty {
+                    Button("清空") { model.logs.removeAll() }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.muted)
+                }
+            }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 4) {
+                        if model.logs.isEmpty {
+                            Text("上传时的步骤会记在这里。")
+                                .font(.caption)
+                                .foregroundStyle(Theme.muted)
+                        } else {
+                            ForEach(model.logs) { line in
+                                Text("\(YunCeFormat.clock(line.time))  \(line.message)")
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(Theme.ink.opacity(0.9))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .id(line.id)
+                            }
+                        }
+                    }
+                }
+                .frame(maxHeight: 240)
+                .onChange(of: model.logs.count) { _, _ in
+                    if let last = model.logs.last?.id {
+                        proxy.scrollTo(last, anchor: .bottom)
+                    }
+                }
+            }
+        }
+    }
+
+    private var failedCount: Int {
+        model.uploads.filter { $0.error != nil }.count
+    }
+
+    private func detail(_ job: UploadJob) -> String {
+        if job.bytesExpected > 0 {
+            let sent = ByteCountFormatter.string(fromByteCount: job.bytesSent, countStyle: .file)
+            let total = ByteCountFormatter.string(fromByteCount: job.bytesExpected, countStyle: .file)
+            return "\(job.phase) · \(sent) / \(total)"
+        }
+        return job.phase
+    }
+}

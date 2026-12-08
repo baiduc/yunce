@@ -267,6 +267,7 @@ enum PhotoArchive {
             }
         }
         progress(phase, range.lowerBound)
+        try Task.checkCancellation()
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             PHAssetResourceManager.default().writeData(for: resource, toFile: url, options: options) { error in
                 if let error {

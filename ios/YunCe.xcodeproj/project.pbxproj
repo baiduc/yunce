@@ -20,6 +20,7 @@
 		A1000000000000000000004B /* PhotoDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000002B /* PhotoDetailView.swift */; };
 		A1000000000000000000004C /* LivePhotoView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000002C /* LivePhotoView.swift */; };
 		A1000000000000000000004D /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000002D /* SettingsView.swift */; };
+		A1000000000000000000004E /* UploadQueueView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000002E /* UploadQueueView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -36,6 +37,7 @@
 		A1000000000000000000002B /* PhotoDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhotoDetailView.swift; sourceTree = "<group>"; };
 		A1000000000000000000002C /* LivePhotoView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LivePhotoView.swift; sourceTree = "<group>"; };
 		A1000000000000000000002D /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
+		A1000000000000000000002E /* UploadQueueView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UploadQueueView.swift; sourceTree = "<group>"; };
 		A10000000000000000000030 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		A10000000000000000000032 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -77,6 +79,7 @@
 				A1000000000000000000002B /* PhotoDetailView.swift */,
 				A1000000000000000000002C /* LivePhotoView.swift */,
 				A1000000000000000000002D /* SettingsView.swift */,
+				A1000000000000000000002E /* UploadQueueView.swift */,
 				A10000000000000000000027 /* AppModel.swift */,
 				A10000000000000000000026 /* PhotoArchive.swift */,
 				A10000000000000000000025 /* APIClient.swift */,
@@ -170,6 +173,7 @@
 				A1000000000000000000004B /* PhotoDetailView.swift in Sources */,
 				A1000000000000000000004C /* LivePhotoView.swift in Sources */,
 				A1000000000000000000004D /* SettingsView.swift in Sources */,
+				A1000000000000000000004E /* UploadQueueView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
