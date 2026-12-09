@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -68,7 +69,9 @@ CREATE TABLE IF NOT EXISTS photos (
     image_filename TEXT,
     video_filename TEXT,
     image_type TEXT,
-    video_type TEXT
+    video_type TEXT,
+    latitude REAL,
+    longitude REAL
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS photos_user_sha ON photos(user_id, sha256);
@@ -93,6 +96,8 @@ class PhotoOut(BaseModel):
     has_video: bool
     content_id: str | None
     deduped: bool = False
+    latitude: float | None = None
+    longitude: float | None = None
 
 
 class PhotoPage(BaseModel):
@@ -141,7 +146,18 @@ def init_db() -> None:
     connection.executescript(SCHEMA)
     connection.commit()
     conn = connection
+    ensure_columns()
     ensure_local_user()
+
+
+def ensure_columns() -> None:
+    names = {row[1] for row in db().execute("PRAGMA table_info(photos)")}
+    with db_lock:
+        if "latitude" not in names:
+            db().execute("ALTER TABLE photos ADD COLUMN latitude REAL")
+        if "longitude" not in names:
+            db().execute("ALTER TABLE photos ADD COLUMN longitude REAL")
+        db().commit()
 
 
 def close_db() -> None:
@@ -201,6 +217,23 @@ def parse_taken_at(value: str | None) -> str | None:
     return iso(parsed)
 
 
+def parse_coordinates(
+    latitude: float | None, longitude: float | None
+) -> tuple[float | None, float | None]:
+    if latitude is None and longitude is None:
+        return None, None
+    if latitude is None or longitude is None:
+        raise HTTPException(400, "定位需要同时提供纬度和经度")
+    if not (
+        math.isfinite(latitude)
+        and math.isfinite(longitude)
+        and -90 <= latitude <= 90
+        and -180 <= longitude <= 180
+    ):
+        raise HTTPException(400, "定位坐标不正确")
+    return latitude, longitude
+
+
 def photo_out(row: sqlite3.Row, deduped: bool = False) -> PhotoOut:
     return PhotoOut(
         id=row["id"],
@@ -219,6 +252,8 @@ def photo_out(row: sqlite3.Row, deduped: bool = False) -> PhotoOut:
         has_video=bool(row["video_path"]),
         content_id=row["content_id"],
         deduped=deduped,
+        latitude=row["latitude"],
+        longitude=row["longitude"],
     )
 
 
@@ -582,6 +617,8 @@ async def create_photo(
     height: int = Form(0),
     duration: float | None = Form(None),
     taken_at: str | None = Form(None),
+    latitude: float | None = Form(None),
+    longitude: float | None = Form(None),
     content_id: str | None = Form(None),
     image_filename: str | None = Form(None),
     video_filename: str | None = Form(None),
@@ -598,6 +635,7 @@ async def create_photo(
     if duration is not None and (duration < 0 or duration > 24 * 3600):
         raise HTTPException(400, "时长不正确")
     taken = parse_taken_at(taken_at)
+    latitude, longitude = parse_coordinates(latitude, longitude)
     content = blank(content_id)
     if content:
         content = content[:128]
@@ -650,6 +688,8 @@ async def create_photo(
             "video_filename": video_name,
             "image_type": clean_media_type(image_type, "image/jpeg") if image_size else None,
             "video_type": clean_media_type(video_type, "video/quicktime") if video_size else None,
+            "latitude": latitude,
+            "longitude": longitude,
         }
         try:
             with db_lock:
@@ -658,11 +698,11 @@ async def create_photo(
                     INSERT INTO photos (
                         id, user_id, kind, width, height, duration, taken_at, created_at, sort_at,
                         byte_size, sha256, content_id, image_path, video_path, thumb_path,
-                        image_filename, video_filename, image_type, video_type
+                        image_filename, video_filename, image_type, video_type, latitude, longitude
                     ) VALUES (
                         :id, :user_id, :kind, :width, :height, :duration, :taken_at, :created_at, :sort_at,
                         :byte_size, :sha256, :content_id, :image_path, :video_path, :thumb_path,
-                        :image_filename, :video_filename, :image_type, :video_type
+                        :image_filename, :video_filename, :image_type, :video_type, :latitude, :longitude
                     )
                     """,
                     record,
@@ -686,6 +726,8 @@ async def create_photo(
                 has_image=image_size > 0,
                 has_video=video_size > 0,
                 content_id=content,
+                latitude=latitude,
+                longitude=longitude,
                 deduped=False,
             )
         except sqlite3.IntegrityError:
@@ -695,6 +737,16 @@ async def create_photo(
                     "SELECT * FROM photos WHERE user_id = ? AND sha256 = ?",
                     (LOCAL_USER_ID, digest),
                 ).fetchone()
+                if existing is not None and existing["latitude"] is None and latitude is not None:
+                    db().execute(
+                        "UPDATE photos SET latitude = ?, longitude = ? WHERE id = ?",
+                        (latitude, longitude, existing["id"]),
+                    )
+                    db().commit()
+                    existing = db().execute(
+                        "SELECT * FROM photos WHERE id = ?",
+                        (existing["id"],),
+                    ).fetchone()
             if existing is None:
                 raise
             response.status_code = 200

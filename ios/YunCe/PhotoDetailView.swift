@@ -1,3 +1,5 @@
+import CoreLocation
+import MapKit
 import Photos
 import SwiftUI
 import UIKit
@@ -93,6 +95,12 @@ struct PhotoDetailView: View {
                             .background(Theme.bg.opacity(0.72), in: Circle())
                     }
                     .accessibilityLabel("播放")
+                } else if showBuffering {
+                    ProgressView()
+                        .tint(Theme.ink)
+                        .frame(width: 44, height: 44)
+                        .background(Theme.bg.opacity(0.72), in: Circle())
+                        .accessibilityLabel("正在缓冲")
                 }
             }
         }
@@ -400,6 +408,10 @@ struct PhotoDetailView: View {
         item.kind == .video && videoURL != nil && failure == nil && playback.started && !playback.playing
     }
 
+    private var showBuffering: Bool {
+        item.kind == .video && videoURL != nil && failure == nil && playback.buffering
+    }
+
     private var videoTransport: some View {
         let span = max(playback.duration, 0.01)
         return HStack(spacing: 10) {
@@ -536,10 +548,41 @@ struct PhotoDetailView: View {
 private struct PhotoInfoSheet: View {
     var photo: CloudPhoto
     @Environment(\.dismiss) private var dismiss
+    @State private var coordinate: CLLocationCoordinate2D?
+    @State private var place: String?
+    @State private var regionName: String?
 
     var body: some View {
         NavigationStack {
             List {
+                if let coordinate {
+                    Map(initialPosition: .region(MKCoordinateRegion(
+                        center: coordinate,
+                        latitudinalMeters: 800,
+                        longitudinalMeters: 800
+                    ))) {
+                        Marker("拍摄位置", coordinate: coordinate)
+                    }
+                    .mapStyle(.standard)
+                    .frame(height: 220)
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 4, trailing: 16))
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("位置")
+                            .font(.caption)
+                            .foregroundStyle(Theme.muted)
+                        Text(place ?? coordinateText(coordinate))
+                            .foregroundStyle(Theme.ink)
+                        if let regionName {
+                            Text(regionName)
+                                .font(.subheadline)
+                                .foregroundStyle(Theme.muted)
+                        }
+                    }
+                    .listRowBackground(Theme.elevated)
+                }
                 info("类型", photo.kind.title)
                 if photo.width > 0 && photo.height > 0 {
                     info("尺寸", "\(photo.width) × \(photo.height)")
@@ -567,6 +610,49 @@ private struct PhotoInfoSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
+        .task { await loadPlace() }
+    }
+
+    private func loadPlace() async {
+        let spot: (latitude: Double, longitude: Double)?
+        if let latitude = photo.latitude, let longitude = photo.longitude {
+            spot = (latitude, longitude)
+        } else {
+            spot = await PhotoLocation.cached(for: photo)
+        }
+        guard let spot else { return }
+        let next = CLLocationCoordinate2D(latitude: spot.latitude, longitude: spot.longitude)
+        guard CLLocationCoordinate2DIsValid(next) else { return }
+        coordinate = next
+        let marks = try? await CLGeocoder().reverseGeocodeLocation(
+            CLLocation(latitude: next.latitude, longitude: next.longitude)
+        )
+        guard let mark = marks?.first else { return }
+        let lines = placeLines(mark)
+        if !lines.title.isEmpty {
+            place = lines.title
+        }
+        regionName = lines.subtitle
+    }
+
+    private func placeLines(_ mark: CLPlacemark) -> (title: String, subtitle: String?) {
+        let title = mark.name ?? mark.thoroughfare ?? mark.locality ?? ""
+        var parts: [String] = []
+        for part in [mark.subLocality, mark.locality, mark.administrativeArea, mark.country] {
+            guard let part, !part.isEmpty, part != title, !parts.contains(part) else { continue }
+            parts.append(part)
+        }
+        return (title, parts.isEmpty ? nil : parts.joined(separator: " "))
+    }
+
+    private func coordinateText(_ coordinate: CLLocationCoordinate2D) -> String {
+        let latitude = coordinate.latitude >= 0
+            ? String(format: "北纬 %.5f", coordinate.latitude)
+            : String(format: "南纬 %.5f", -coordinate.latitude)
+        let longitude = coordinate.longitude >= 0
+            ? String(format: "东经 %.5f", coordinate.longitude)
+            : String(format: "西经 %.5f", -coordinate.longitude)
+        return "\(latitude)，\(longitude)"
     }
 
     private func info(_ title: String, _ value: String) -> some View {

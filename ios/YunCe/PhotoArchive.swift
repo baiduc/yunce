@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreLocation
 import ImageIO
 import Photos
 import UIKit
@@ -19,6 +20,8 @@ struct ExportBundle: Sendable {
     var duration: Double?
     var takenAt: Date?
     var contentID: String?
+    var latitude: Double?
+    var longitude: Double?
 }
 
 enum ArchiveError: LocalizedError {
@@ -154,6 +157,8 @@ enum PhotoArchive {
             }
 
             let contentID = await contentIdentifier(image: imageURL, video: videoURL)
+            let located = await PhotoLocation.read(image: imageURL, video: videoURL)
+                ?? PhotoLocation.coordinate(asset.location)
             progress("正在准备上传", 1)
             return ExportBundle(
                 directory: directory,
@@ -169,7 +174,9 @@ enum PhotoArchive {
                 height: asset.pixelHeight,
                 duration: asset.duration > 0 ? asset.duration : nil,
                 takenAt: asset.creationDate,
-                contentID: contentID
+                contentID: contentID,
+                latitude: located?.latitude,
+                longitude: located?.longitude
             )
         } catch {
             try? FileManager.default.removeItem(at: directory)
@@ -370,6 +377,88 @@ enum PhotoArchive {
     private static func fileSize(_ url: URL) -> Int64 {
         let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
         return (attributes?[.size] as? NSNumber)?.int64Value ?? 0
+    }
+}
+
+enum PhotoLocation {
+    static func read(image: URL?, video: URL?) async -> (latitude: Double, longitude: Double)? {
+        if let image, let coordinate = coordinate(image: image) {
+            return coordinate
+        }
+        if let video, let coordinate = await coordinate(video: video) {
+            return coordinate
+        }
+        return nil
+    }
+
+    static func cached(for photo: CloudPhoto) async -> (latitude: Double, longitude: Double)? {
+        let image = MediaCache.file(id: photo.id, name: MediaRole.image.filename(for: photo))
+        if fileExists(image), let coordinate = coordinate(image: image) {
+            return coordinate
+        }
+        let video = MediaCache.file(id: photo.id, name: MediaRole.video.filename(for: photo))
+        if fileExists(video), let coordinate = await coordinate(video: video) {
+            return coordinate
+        }
+        return nil
+    }
+
+    static func coordinate(_ location: CLLocation?) -> (latitude: Double, longitude: Double)? {
+        guard let coordinate = location?.coordinate else { return nil }
+        return valid(latitude: coordinate.latitude, longitude: coordinate.longitude)
+    }
+
+    static func coordinate(image url: URL) -> (latitude: Double, longitude: Double)? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [AnyHashable: Any],
+              let gps = properties[kCGImagePropertyGPSDictionary] as? [AnyHashable: Any],
+              let rawLatitude = number(gps[kCGImagePropertyGPSLatitude]),
+              let rawLongitude = number(gps[kCGImagePropertyGPSLongitude])
+        else { return nil }
+        let latitude = (gps[kCGImagePropertyGPSLatitudeRef] as? String) == "S" ? -abs(rawLatitude) : abs(rawLatitude)
+        let longitude = (gps[kCGImagePropertyGPSLongitudeRef] as? String) == "W" ? -abs(rawLongitude) : abs(rawLongitude)
+        return valid(latitude: latitude, longitude: longitude)
+    }
+
+    static func coordinate(video url: URL) async -> (latitude: Double, longitude: Double)? {
+        let asset = AVURLAsset(url: url)
+        guard let items = try? await asset.load(.metadata) else { return nil }
+        for item in items {
+            guard item.identifier == .quickTimeMetadataLocationISO6709 else { continue }
+            if let value = try? await item.load(.stringValue), let coordinate = iso6709(value) {
+                return coordinate
+            }
+        }
+        return nil
+    }
+
+    private static func iso6709(_ raw: String) -> (latitude: Double, longitude: Double)? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let regex = try? NSRegularExpression(pattern: #"^([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)"#) else { return nil }
+        let range = NSRange(text.startIndex..., in: text)
+        guard let match = regex.firstMatch(in: text, range: range),
+              let latitudeRange = Range(match.range(at: 1), in: text),
+              let longitudeRange = Range(match.range(at: 2), in: text),
+              let latitude = Double(text[latitudeRange]),
+              let longitude = Double(text[longitudeRange])
+        else { return nil }
+        return valid(latitude: latitude, longitude: longitude)
+    }
+
+    private static func valid(latitude: Double, longitude: Double) -> (latitude: Double, longitude: Double)? {
+        guard latitude >= -90, latitude <= 90, longitude >= -180, longitude <= 180 else { return nil }
+        return (latitude, longitude)
+    }
+
+    private static func number(_ value: Any?) -> Double? {
+        if let number = value as? NSNumber { return number.doubleValue }
+        if let text = value as? String { return Double(text) }
+        return nil
+    }
+
+    private static func fileExists(_ url: URL) -> Bool {
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        return size > 0
     }
 }
 

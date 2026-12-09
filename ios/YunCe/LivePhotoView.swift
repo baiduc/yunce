@@ -219,6 +219,7 @@ struct StillPhotoView: View {
 @Observable
 final class VideoPlayback {
     var playing = false
+    var buffering = false
     var started = false
     var current: Double = 0
     var duration: Double = 0
@@ -241,6 +242,7 @@ final class VideoPlayback {
 
     func reset() {
         playing = false
+        buffering = false
         started = false
         current = 0
         duration = 0
@@ -273,11 +275,12 @@ final class VideoPlayback {
         scrubbing = false
     }
 
-    func apply(playing: Bool, time: Double, duration: Double) {
+    func apply(playing: Bool, buffering: Bool, time: Double, duration: Double) {
         if duration.isFinite, duration > 0 {
             self.duration = duration
         }
         guard !scrubbing else { return }
+        self.buffering = buffering
         self.playing = playing
         if playing { started = true }
         guard time.isFinite else { return }
@@ -320,6 +323,7 @@ struct StreamingVideoPlayer: UIViewRepresentable {
         private var loadedAttempt = -1
         private var statusObs: NSKeyValueObservation?
         private var controlObs: NSKeyValueObservation?
+        private var keepUpObs: NSKeyValueObservation?
         private var tick: Any?
         private var posterView: UIImageView?
         private var startPoint: CGPoint = .zero
@@ -343,9 +347,7 @@ struct StreamingVideoPlayer: UIViewRepresentable {
             bindPlayback()
             guard loaded != parent.url || loadedAttempt != parent.attempt else {
                 updatePoster(parent.poster, on: view, reset: false)
-                if player?.timeControlStatus != .playing {
-                    requestAutoPlay()
-                }
+                requestAutoPlay()
                 return
             }
             releasePlayer()
@@ -362,7 +364,7 @@ struct StreamingVideoPlayer: UIViewRepresentable {
             let item = AVPlayerItem(asset: asset)
             item.preferredForwardBufferDuration = 2
             let player = AVPlayer(playerItem: item)
-            player.automaticallyWaitsToMinimizeStalling = false
+            player.automaticallyWaitsToMinimizeStalling = true
             self.player = player
             view.playerLayer.player = player
             updatePoster(parent.poster, on: view, reset: true)
@@ -384,6 +386,16 @@ struct StreamingVideoPlayer: UIViewRepresentable {
                     self?.noteControl()
                 }
             }
+            keepUpObs = item.observe(\.isPlaybackLikelyToKeepUp, options: [.new]) { [weak self] item, _ in
+                let keepUp = item.isPlaybackLikelyToKeepUp
+                Task { @MainActor in
+                    guard let self else { return }
+                    if keepUp {
+                        self.resumeIfStalled()
+                    }
+                    self.publish()
+                }
+            }
             let interval = CMTime(seconds: 0.2, preferredTimescale: 600)
             tick = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] _ in
                 self?.publish()
@@ -402,7 +414,7 @@ struct StreamingVideoPlayer: UIViewRepresentable {
         private func beginScrub() {
             seekGeneration += 1
             if !holding {
-                resumeAfterScrub = player?.timeControlStatus == .playing
+                resumeAfterScrub = !userPaused && (player.map { !isAtEnd($0) } ?? false)
             }
             holding = true
             player?.pause()
@@ -426,7 +438,7 @@ struct StreamingVideoPlayer: UIViewRepresentable {
                     self.parent.playback.finishScrub()
                     if resume {
                         self.userPaused = false
-                        self.player?.playImmediately(atRate: 1)
+                        self.player?.play()
                     } else {
                         self.userPaused = true
                     }
@@ -444,10 +456,10 @@ struct StreamingVideoPlayer: UIViewRepresentable {
                 let dur = player.currentItem?.duration.seconds ?? .nan
                 if now.isFinite, dur.isFinite, dur > 0, now >= dur - 0.15 {
                     player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak player] _ in
-                        player?.playImmediately(atRate: 1)
+                        player?.play()
                     }
                 } else {
-                    player.playImmediately(atRate: 1)
+                    player.play()
                 }
             } else {
                 userPaused = true
@@ -457,28 +469,51 @@ struct StreamingVideoPlayer: UIViewRepresentable {
 
         private func noteControl() {
             guard let player else { return }
-            let status = player.timeControlStatus
-            if status == .playing {
+            if player.timeControlStatus == .playing {
                 hasStarted = true
                 posterView?.isHidden = true
-            } else if status == .paused, hasStarted, !holding {
-                userPaused = true
+            } else if player.timeControlStatus == .paused {
+                resumeIfStalled()
             }
             publish()
         }
 
+        private func resumeIfStalled() {
+            guard !userPaused, !holding, let player, !isAtEnd(player) else { return }
+            guard player.timeControlStatus != .playing else { return }
+            player.play()
+        }
+
+        private func isAtEnd(_ player: AVPlayer) -> Bool {
+            let now = player.currentTime().seconds
+            let dur = player.currentItem?.duration.seconds ?? .nan
+            return now.isFinite && dur.isFinite && dur > 0 && now >= dur - 0.15
+        }
+
+        private func isWaiting(_ player: AVPlayer) -> Bool {
+            if player.timeControlStatus == .waitingToPlayAtSpecifiedRate { return true }
+            if player.reasonForWaitingToPlay != nil { return true }
+            return player.currentItem?.isPlaybackBufferEmpty == true && player.timeControlStatus != .playing
+        }
+
         private func publish() {
             guard let player else { return }
+            let waiting = !userPaused && !holding && !isAtEnd(player) && isWaiting(player)
+            let playing = player.timeControlStatus == .playing || waiting
             parent.playback.apply(
-                playing: player.timeControlStatus == .playing,
+                playing: playing,
+                buffering: waiting,
                 time: player.currentTime().seconds,
                 duration: player.currentItem?.duration.seconds ?? .nan
             )
         }
 
         private func requestAutoPlay() {
-            guard !userPaused, let player else { return }
-            player.playImmediately(atRate: 1)
+            guard !userPaused, !holding, let player, !isAtEnd(player) else { return }
+            if player.timeControlStatus == .playing || player.timeControlStatus == .waitingToPlayAtSpecifiedRate {
+                return
+            }
+            player.play()
         }
 
         func invalidate() {
@@ -489,8 +524,10 @@ struct StreamingVideoPlayer: UIViewRepresentable {
         private func releasePlayer() {
             statusObs?.invalidate()
             controlObs?.invalidate()
+            keepUpObs?.invalidate()
             statusObs = nil
             controlObs = nil
+            keepUpObs = nil
             if let tick, let player {
                 player.removeTimeObserver(tick)
             }

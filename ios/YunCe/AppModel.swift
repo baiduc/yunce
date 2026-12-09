@@ -91,6 +91,7 @@ final class AppModel {
     private var fileTasks: [String: Task<URL, Error>] = [:]
     private let backgroundGate = BackgroundGate()
     private var announcedBackground = false
+    private var connecting = false
 
     private enum Keys {
         static let server = "yunce.serverURL"
@@ -137,10 +138,13 @@ final class AppModel {
     }
 
     func connect(code: String) async -> String? {
+        guard !connecting else { return nil }
         let urls = ServerURL.candidates(from: code)
         guard !urls.isEmpty else {
             return "这不是云册的二维码。请扫描电脑浏览器里云册页面上的码。"
         }
+        connecting = true
+        defer { connecting = false }
         for url in urls {
             let label = ServerURL.canonical(url.absoluteString) ?? url.absoluteString
             linking = label

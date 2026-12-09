@@ -73,6 +73,8 @@ def main() -> None:
             image_id = image.json()["id"]
             assert image.json()["image_filename"] == "evil.jpg"
             assert image.json()["deduped"] is False
+            assert image.json()["latitude"] is None
+            assert image.json()["longitude"] is None
             assert not (Path(temp) / "evil.jpg").exists()
 
             again = client.post(
@@ -83,6 +85,43 @@ def main() -> None:
             assert again.status_code == 200, again.text
             assert again.json()["deduped"] is True
             assert again.json()["id"] == image_id
+
+            located = client.post(
+                "/v1/photos",
+                data={
+                    "kind": "image",
+                    "width": "12",
+                    "height": "8",
+                    "image_filename": "evil.jpg",
+                    "latitude": "31.2304",
+                    "longitude": "121.4737",
+                },
+                files={"image": ("evil.jpg", JPEG, "image/jpeg")},
+            )
+            assert located.status_code == 200, located.text
+            assert located.json()["deduped"] is True
+            assert located.json()["id"] == image_id
+            assert abs(located.json()["latitude"] - 31.2304) < 1e-6
+            assert abs(located.json()["longitude"] - 121.4737) < 1e-6
+
+            missing_longitude = client.post(
+                "/v1/photos",
+                data={"kind": "image", "latitude": "31.2", "image_filename": "half.jpg"},
+                files={"image": ("half.jpg", JPEG, "image/jpeg")},
+            )
+            assert missing_longitude.status_code == 400, missing_longitude.text
+
+            out_of_range = client.post(
+                "/v1/photos",
+                data={
+                    "kind": "image",
+                    "latitude": "100",
+                    "longitude": "10",
+                    "image_filename": "bad.jpg",
+                },
+                files={"image": ("bad.jpg", JPEG, "image/jpeg")},
+            )
+            assert out_of_range.status_code == 400, out_of_range.text
 
             missing_video = client.post(
                 "/v1/photos",
@@ -129,6 +168,9 @@ def main() -> None:
             body = listed.json()
             assert body["total"] == 2
             assert body["live_count"] == 1
+            stored = next(item for item in body["items"] if item["id"] == image_id)
+            assert abs(stored["latitude"] - 31.2304) < 1e-6
+            assert abs(stored["longitude"] - 121.4737) < 1e-6
             assert [item["kind"] for item in body["items"]] == ["image", "live"]
 
             only_live = client.get("/v1/photos?kind=live")

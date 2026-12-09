@@ -135,6 +135,10 @@ enum MultipartBody {
         if let name = bundle.videoFilename { fields["video_filename"] = name }
         if let type = bundle.imageType { fields["image_type"] = type }
         if let type = bundle.videoType { fields["video_type"] = type }
+        if let latitude = bundle.latitude, let longitude = bundle.longitude {
+            fields["latitude"] = Self.coordinate(latitude)
+            fields["longitude"] = Self.coordinate(longitude)
+        }
 
         var files: [FilePart] = []
         if let url = bundle.imageURL, let name = bundle.imageFilename {
@@ -185,6 +189,10 @@ enum MultipartBody {
         return PreparedBody(file: destination, boundary: boundary)
     }
 
+    private static func coordinate(_ value: Double) -> String {
+        String(format: "%.8f", locale: Locale(identifier: "en_US_POSIX"), value)
+    }
+
     private static func contentDisposition(field: String, filename: String) -> String {
         let ascii = String(filename.unicodeScalars.map { scalar -> Character in
             let value = scalar.value
@@ -208,6 +216,7 @@ enum MultipartBody {
 
 final class APIClient {
     private let jsonSession: URLSession
+    private let probeSession: URLSession
     private let transfers = TransferCenter()
 
     init() {
@@ -216,26 +225,54 @@ final class APIClient {
         configuration.timeoutIntervalForResource = 60
         configuration.waitsForConnectivity = true
         jsonSession = URLSession(configuration: configuration)
+
+        let probeConfiguration = URLSessionConfiguration.ephemeral
+        probeConfiguration.timeoutIntervalForRequest = 2.5
+        probeConfiguration.timeoutIntervalForResource = 3
+        probeConfiguration.waitsForConnectivity = false
+        probeConfiguration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        probeSession = URLSession(configuration: probeConfiguration)
     }
 
     func probe(base: URL) async -> Bool {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 2.5
-        configuration.timeoutIntervalForResource = 3
-        configuration.waitsForConnectivity = false
-        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        let session = URLSession(configuration: configuration)
-        defer { session.finishTasksAndInvalidate() }
+        // 摄像头刚关掉，或系统刚放行局域网时，第一次请求经常失败，同一条连接再试才能通。
+        let first = await probeOnce(base: base)
+        if first == .ok || first == .rejected { return first == .ok }
+        try? await Task.sleep(nanoseconds: 350_000_000)
+        if Task.isCancelled { return false }
+        return await probeOnce(base: base) == .ok
+    }
+
+    private enum ProbeResult {
+        case ok
+        case rejected
+        case transient
+    }
+
+    private func probeOnce(base: URL) async -> ProbeResult {
         var request = URLRequest(url: base.appending(path: "v1/health"))
         request.httpMethod = "GET"
+        request.timeoutInterval = 2.5
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         do {
-            let (payload, response) = try await session.data(for: request)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return false }
-            guard let object = try JSONSerialization.jsonObject(with: payload) as? [String: Any] else { return false }
-            return (object["ok"] as? Bool) == true && (object["service"] as? String) == "yunce"
+            let (payload, response) = try await probeSession.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                return .rejected
+            }
+            guard let object = try JSONSerialization.jsonObject(with: payload) as? [String: Any] else {
+                return .rejected
+            }
+            let matched = (object["ok"] as? Bool) == true && (object["service"] as? String) == "yunce"
+            return matched ? .ok : .rejected
+        } catch let error as URLError {
+            switch error.code {
+            case .cancelled, .cannotConnectToHost, .badURL, .unsupportedURL, .appTransportSecurityRequiresSecureConnection:
+                return .rejected
+            default:
+                return .transient
+            }
         } catch {
-            return false
+            return .transient
         }
     }
 

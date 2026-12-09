@@ -53,6 +53,8 @@ struct CloudPhoto: Identifiable, Hashable, Decodable {
     var hasVideo: Bool
     var contentId: String?
     var deduped: Bool
+    var latitude: Double?
+    var longitude: Double?
 
     var displayDate: Date { takenAt ?? createdAt }
 }
@@ -175,7 +177,7 @@ enum YunCeFormat {
     }
 
     static func speed(_ bytesPerSecond: Double) -> String {
-        guard bytesPerSecond.isFinite, bytesPerSecond > 1 else { return "—" }
+        guard bytesPerSecond.isFinite, bytesPerSecond > 1 else { return "0 KB/秒" }
         let text = ByteCountFormatter.string(fromByteCount: Int64(bytesPerSecond.rounded()), countStyle: .file)
         return "\(text)/秒"
     }

@@ -4,6 +4,7 @@ import SwiftUI
 struct ConnectView: View {
     @Environment(AppModel.self) private var model
     @State private var scanning = false
+    @State private var scannedCode: String?
     @State private var error: String?
     @State private var cameraDenied = false
 
@@ -27,14 +28,19 @@ struct ConnectView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.bg)
-        .fullScreenCover(isPresented: $scanning) {
+        .fullScreenCover(isPresented: $scanning, onDismiss: {
+            guard let code = scannedCode else { return }
+            scannedCode = nil
+            Task { error = await model.connect(code: code) }
+        }) {
             ScanCover(
                 onCode: { code in
-                    scanning = false
+                    scannedCode = code
                     error = nil
-                    Task { error = await model.connect(code: code) }
+                    scanning = false
                 },
                 onClose: {
+                    scannedCode = nil
                     scanning = false
                     error = nil
                 }
@@ -123,7 +129,10 @@ private struct ScanCover: View {
 
             VStack(spacing: 0) {
                 HStack {
-                    Button(action: onClose) {
+                    Button {
+                        locked = true
+                        onClose()
+                    } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 14, weight: .bold))
                             .foregroundStyle(Theme.ink)
@@ -167,88 +176,148 @@ struct QRScanner: UIViewControllerRepresentable {
 final class ScannerController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
     var onCode: ((String) -> Void)?
     private let session = AVCaptureSession()
+    private let sessionQueue = DispatchQueue(label: "yunce.qr.session")
+    private let metadataQueue = DispatchQueue(label: "yunce.qr.metadata")
+    private var output: AVCaptureMetadataOutput?
     private var preview: AVCaptureVideoPreviewLayer?
     private var configured = false
-    private var delivered = false
+    private var appeared = false
     private var wantsRunning = false
-    private let queue = DispatchQueue(label: "yunce.qr")
+    private var armed = false
+    private var delivered = false
+    private var pending: String?
+    private var acceptWork: DispatchWorkItem?
 
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
     }
 
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        markAppeared()
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        appeared = false
+        sync()
+    }
+
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         preview?.frame = view.bounds
+        if view.window != nil {
+            markAppeared()
+        }
     }
 
     func setActive(_ active: Bool) {
         guard active != wantsRunning else { return }
         wantsRunning = active
-        if active {
-            delivered = false
-            start()
-        } else {
-            stop()
-        }
+        sync()
     }
 
-    private func start() {
-        switch AVCaptureDevice.authorizationStatus(for: .video) {
-        case .authorized:
-            configureAndRun()
-        case .notDetermined:
-            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
-                DispatchQueue.main.async {
-                    if granted { self?.configureAndRun() }
+    private func markAppeared() {
+        guard !appeared else { return }
+        appeared = true
+        sync()
+    }
+
+    private func sync() {
+        let shouldRun = wantsRunning && appeared
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            if shouldRun {
+                if !self.armed {
+                    self.pending = nil
+                    self.acceptWork?.cancel()
+                    self.acceptWork = nil
                 }
+                self.configureAndStart()
+            } else {
+                self.stopOnQueue()
             }
-        default:
-            break
         }
     }
 
-    private func configureAndRun() {
+    private func configureAndStart() {
+        guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else { return }
         if !configured {
-            session.beginConfiguration()
-            session.sessionPreset = .high
-            guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
-                    ?? AVCaptureDevice.default(for: .video),
-                  let input = try? AVCaptureDeviceInput(device: device),
-                  session.canAddInput(input)
-            else {
-                session.commitConfiguration()
-                return
-            }
-            session.addInput(input)
-            let output = AVCaptureMetadataOutput()
-            guard session.canAddOutput(output) else {
-                session.commitConfiguration()
-                return
-            }
-            session.addOutput(output)
-            output.setMetadataObjectsDelegate(self, queue: .main)
-            output.metadataObjectTypes = [.qr]
-            session.commitConfiguration()
-            let layer = AVCaptureVideoPreviewLayer(session: session)
-            layer.videoGravity = .resizeAspectFill
-            layer.frame = view.bounds
-            view.layer.insertSublayer(layer, at: 0)
-            preview = layer
-            configured = true
+            guard setupSession() else { return }
         }
-        guard !session.isRunning else { return }
-        queue.async { [weak self] in
-            self?.session.startRunning()
+        guard let output else { return }
+        enableQR(output)
+        let ready = output.metadataObjectTypes.contains(.qr)
+        if !session.isRunning {
+            session.startRunning()
         }
+        // 冷启动时，提交配置之前写上的类型会被丢掉，会话要再启动一次才认二维码。
+        if !ready {
+            enableQR(output)
+            if session.isRunning, output.metadataObjectTypes.contains(.qr) {
+                session.stopRunning()
+                session.startRunning()
+            }
+        }
+        armed = session.isRunning
     }
 
-    private func stop() {
-        guard session.isRunning else { return }
-        queue.async { [weak self] in
-            self?.session.stopRunning()
+    private func setupSession() -> Bool {
+        session.beginConfiguration()
+        if session.canSetSessionPreset(.high) {
+            session.sessionPreset = .high
         }
+        guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+                ?? AVCaptureDevice.default(for: .video),
+              let input = try? AVCaptureDeviceInput(device: device),
+              session.canAddInput(input)
+        else {
+            session.commitConfiguration()
+            return false
+        }
+        session.addInput(input)
+        let output = AVCaptureMetadataOutput()
+        guard session.canAddOutput(output) else {
+            session.commitConfiguration()
+            return false
+        }
+        session.addOutput(output)
+        output.setMetadataObjectsDelegate(self, queue: metadataQueue)
+        self.output = output
+        session.commitConfiguration()
+        configured = true
+        DispatchQueue.main.async { [weak self] in
+            self?.installPreview()
+        }
+        return true
+    }
+
+    private func enableQR(_ output: AVCaptureMetadataOutput) {
+        guard output.availableMetadataObjectTypes.contains(.qr),
+              !output.metadataObjectTypes.contains(.qr)
+        else { return }
+        session.beginConfiguration()
+        output.metadataObjectTypes = [.qr]
+        session.commitConfiguration()
+    }
+
+    private func installPreview() {
+        guard preview == nil else { return }
+        let layer = AVCaptureVideoPreviewLayer(session: session)
+        layer.videoGravity = .resizeAspectFill
+        layer.frame = view.bounds
+        view.layer.insertSublayer(layer, at: 0)
+        preview = layer
+    }
+
+    private func stopOnQueue() {
+        armed = false
+        pending = nil
+        acceptWork?.cancel()
+        acceptWork = nil
+        guard session.isRunning else { return }
+        session.stopRunning()
     }
 
     func metadataOutput(
@@ -256,17 +325,52 @@ final class ScannerController: UIViewController, AVCaptureMetadataOutputObjectsD
         didOutput metadataObjects: [AVMetadataObject],
         from connection: AVCaptureConnection
     ) {
-        guard !delivered,
-              let code = metadataObjects.compactMap({ $0 as? AVMetadataMachineReadableCodeObject }).first?.stringValue,
+        guard let code = metadataObjects.compactMap({ $0 as? AVMetadataMachineReadableCodeObject }).first?.stringValue,
               !code.isEmpty
         else { return }
+        sessionQueue.async { [weak self] in
+            self?.note(code)
+        }
+    }
+
+    // 屏幕上的二维码第一帧经常解错。同一段内容再出现一次，或停稳一小会儿，才收下。
+    private func note(_ code: String) {
+        guard armed, !delivered, !ServerURL.candidates(from: code).isEmpty else { return }
+        if code == pending {
+            accept(code)
+            return
+        }
+        pending = code
+        acceptWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.armed, self.pending == code, !self.delivered else { return }
+            self.accept(code)
+        }
+        acceptWork = work
+        sessionQueue.asyncAfter(deadline: .now() + .milliseconds(400), execute: work)
+    }
+
+    private func accept(_ code: String) {
+        guard armed, !delivered else { return }
         delivered = true
-        onCode?(code)
+        pending = nil
+        acceptWork?.cancel()
+        acceptWork = nil
+        DispatchQueue.main.async { [weak self] in
+            self?.onCode?(code)
+        }
     }
 
     deinit {
-        if session.isRunning {
-            session.stopRunning()
+        let output = output
+        let session = session
+        metadataQueue.sync {
+            output?.setMetadataObjectsDelegate(nil, queue: nil)
+        }
+        sessionQueue.async {
+            if session.isRunning {
+                session.stopRunning()
+            }
         }
     }
 }
