@@ -25,6 +25,7 @@ struct PhotoDetailView: View {
     @State private var panOrigin: CGSize = .zero
     @State private var dragAxis = 0
     @State private var playbackAttempt = 0
+    @State private var chromeVisible = true
 
     init(photo: CloudPhoto) {
         self.photo = photo
@@ -63,6 +64,8 @@ struct PhotoDetailView: View {
                 }
                 .frame(width: geo.size.width, height: geo.size.height)
                 .offset(y: pull)
+                .opacity(chromeVisible ? 1 : 0)
+                .allowsHitTesting(chromeVisible)
             }
             .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
             .contentShape(Rectangle())
@@ -111,13 +114,8 @@ struct PhotoDetailView: View {
                 }
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if let still, item.kind == .image {
-            StillPhotoView(image: still, onDoubleTap: toggleZoom)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let still {
-            Image(uiImage: still)
-                .resizable()
-                .scaledToFit()
+            StillPhotoView(image: still, onSingleTap: toggleChrome, onDoubleTap: toggleZoom)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if failure == nil {
             ProgressView()
@@ -131,11 +129,17 @@ struct PhotoDetailView: View {
         dismiss()
     }
 
+    private func toggleChrome() {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            chromeVisible.toggle()
+        }
+    }
+
     private func viewerInput(reserveBottom: Bool, width: CGFloat) -> ViewerInput {
         ViewerInput(
             zoomed: zoomed,
             reserveBottom: reserveBottom,
-            onTap: {},
+            onTap: toggleChrome,
             onDoubleTap: toggleZoom,
             onMotionBegan: beginMotion,
             onMotion: { dx, dy, ended in

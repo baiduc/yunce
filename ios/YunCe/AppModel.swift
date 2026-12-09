@@ -83,9 +83,11 @@ final class AppModel {
     private var queue: [UUID] = []
     private var draining = false
     private var inflight: [UUID: InflightWork] = [:]
+    private var sending: Set<UUID> = []
     private var runTokens: [UUID: Int] = [:]
     private var tokenSeed = 0
     private var speedMarks: [UUID: (time: Date, bytes: Int64)] = [:]
+    private var speedTick: Task<Void, Never>?
     private var fileTasks: [String: Task<URL, Error>] = [:]
     private let backgroundGate = BackgroundGate()
     private var announcedBackground = false
@@ -170,6 +172,7 @@ final class AppModel {
         logs = []
         runTokens = [:]
         speedMarks = [:]
+        stopSpeedTick()
         cancelInflight()
         banner = nil
         generation += 1
@@ -224,16 +227,19 @@ final class AppModel {
     }
 
     var activeJob: UploadJob? {
+        if let sendingJob = uploads.first(where: { sending.contains($0.id) }) {
+            return sendingJob
+        }
         let ids = Set(inflight.keys)
         guard !ids.isEmpty else { return nil }
         return uploads.first { ids.contains($0.id) }
     }
 
     func isRunning(_ id: UUID) -> Bool {
-        inflight[id] != nil
+        sending.contains(id)
     }
 
-    var runningCount: Int { inflight.count }
+    var runningCount: Int { sending.count }
 
     func setUploadConcurrency(_ value: Int) {
         let next = min(max(value, 1), 4)
@@ -290,6 +296,7 @@ final class AppModel {
     func cancelJob(_ id: UUID, quiet: Bool = false) {
         let title = uploads.first(where: { $0.id == id })?.title ?? "照片"
         let running = inflight.removeValue(forKey: id)
+        sending.remove(id)
         uploads.removeAll { $0.id == id }
         queue.removeAll { $0 == id }
         runTokens[id] = nil
@@ -466,7 +473,7 @@ final class AppModel {
             }
             return
         }
-        while inflight.count < uploadConcurrency, !queue.isEmpty {
+        while sending.count < uploadConcurrency, !queue.isEmpty {
             let id = queue.removeFirst()
             guard uploads.contains(where: { $0.id == id && $0.error == nil }) else { continue }
             launch(id)
@@ -493,9 +500,12 @@ final class AppModel {
             gate.fire()
         }
         inflight[jobID] = InflightWork(id: jobID, task: task, gate: gate)
+        sending.insert(jobID)
+        ensureSpeedTick()
         gate.arm { [weak self] in
             Task { @MainActor in
                 guard let self else { return }
+                self.sending.remove(jobID)
                 if self.inflight[jobID]?.task == task {
                     self.inflight[jobID] = nil
                 }
@@ -565,27 +575,70 @@ final class AppModel {
 
     private func noteBytes(_ id: UUID, token: Int, sent: Int64, expected: Int64) {
         guard runTokens[id] == token, let index = uploads.firstIndex(where: { $0.id == id }) else { return }
-        let now = Date()
-        let mark = speedMarks[id]
-        let elapsed = mark.map { now.timeIntervalSince($0.time) } ?? 1
-        let finished = expected > 0 && sent >= expected
-        guard elapsed >= 0.4 || finished || mark == nil else { return }
-        var speed = uploads[index].speedText
-        var rate = uploads[index].speedBytes
-        if let mark, sent >= mark.bytes, elapsed > 0 {
-            rate = Double(sent - mark.bytes) / elapsed
-            speed = YunCeFormat.speed(rate)
-            speedMarks[id] = (now, sent)
-        } else if mark == nil {
-            speedMarks[id] = (now, sent)
+        if expected > 0 && sent >= expected {
+            beginConfirming(id, index: index, sent: sent, expected: expected)
+            return
         }
+        guard uploads[index].phase != "正在确认" else { return }
         let fraction = expected > 0 ? min(max(Double(sent) / Double(expected), 0), 1) : uploads[index].progress
         uploads[index].bytesSent = sent
         uploads[index].bytesExpected = max(expected, 0)
-        uploads[index].speedText = speed
-        uploads[index].speedBytes = rate
         uploads[index].phase = "正在上传"
         uploads[index].progress = 0.7 + 0.3 * fraction
+    }
+
+    private func ensureSpeedTick() {
+        guard speedTick == nil else { return }
+        speedTick = Task { @MainActor in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                if Task.isCancelled { return }
+                self.refreshSpeeds()
+            }
+        }
+    }
+
+    private func stopSpeedTick() {
+        speedTick?.cancel()
+        speedTick = nil
+    }
+
+    private func refreshSpeeds() {
+        guard !sending.isEmpty else {
+            stopSpeedTick()
+            return
+        }
+        let now = Date()
+        for id in sending {
+            guard let index = uploads.firstIndex(where: { $0.id == id }),
+                  uploads[index].phase == "正在上传" else { continue }
+            let sent = uploads[index].bytesSent
+            let mark = speedMarks[id] ?? (now, sent)
+            let elapsed = now.timeIntervalSince(mark.time)
+            guard elapsed >= 0.9 else { continue }
+            let rate = Double(max(0, sent - mark.bytes)) / elapsed
+            uploads[index].speedBytes = rate
+            uploads[index].speedText = YunCeFormat.speed(rate)
+            speedMarks[id] = (now, sent)
+        }
+    }
+
+    private func beginConfirming(_ id: UUID, index: Int, sent: Int64, expected: Int64) {
+        uploads[index].bytesSent = sent
+        uploads[index].bytesExpected = max(expected, 0)
+        uploads[index].progress = 1
+        uploads[index].speedText = ""
+        uploads[index].speedBytes = 0
+        speedMarks[id] = nil
+        let already = uploads[index].phase == "正在确认"
+        uploads[index].phase = "正在确认"
+        let freed = sending.remove(id) != nil
+        if !already {
+            log("\(uploads[index].title)：正在确认")
+        }
+        if freed {
+            fillSlots()
+        }
     }
 
     private func clearSpeed(_ id: UUID) {
@@ -599,6 +652,8 @@ final class AppModel {
     private func cancelInflight() {
         let works = Array(inflight.values)
         inflight.removeAll()
+        sending.removeAll()
+        stopSpeedTick()
         for work in works {
             work.task.cancel()
             work.gate.fire()
@@ -646,7 +701,7 @@ final class AppModel {
 
     private var hasPendingUpload: Bool {
         if !inflight.isEmpty || !queue.isEmpty { return true }
-        return uploads.contains { $0.error == nil && ($0.phase == "等待上传" || $0.phase == "正在上传" || $0.phase == "正在读取原文件") }
+        return uploads.contains { $0.error == nil && ($0.phase == "等待上传" || $0.phase == "正在上传" || $0.phase == "正在读取原文件" || $0.phase == "正在确认") }
     }
 
     private func beginBackgroundWindow() {
@@ -663,6 +718,7 @@ final class AppModel {
 
     private func requeue(_ id: UUID, token: Int) {
         guard runTokens[id] == token, let index = uploads.firstIndex(where: { $0.id == id }) else { return }
+        sending.remove(id)
         uploads[index].phase = "等待上传"
         uploads[index].error = nil
         uploads[index].progress = 0

@@ -550,6 +550,7 @@ final class UploadSession: NSObject, URLSessionDelegate, URLSessionTaskDelegate,
         configuration.isDiscretionary = false
         configuration.sessionSendsLaunchEvents = true
         configuration.allowsCellularAccess = true
+        configuration.httpMaximumConnectionsPerHost = 16
         return URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
     }()
 
