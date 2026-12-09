@@ -37,40 +37,49 @@ struct PhotoDetailView: View {
 
     private var zoomed: Bool { zoom > 1.04 }
 
+    private var coverOpacity: Double {
+        max(0.2, 1 - Double(pull) / 480)
+    }
+
     var body: some View {
         GeometryReader { geo in
-            let width = max(geo.size.width, 1)
-            ZStack {
-                Theme.bg.opacity(max(0.2, 1 - Double(pull) / 480)).ignoresSafeArea()
-                media(width: width)
+            let bleed = geo.safeAreaInsets
+            let fullWidth = max(geo.size.width + bleed.leading + bleed.trailing, 1)
+            let fullHeight = geo.size.height + bleed.top + bleed.bottom
+            ZStack(alignment: .topLeading) {
+                Theme.bg.opacity(coverOpacity)
+                    .frame(width: fullWidth, height: fullHeight)
+                    .offset(x: -bleed.leading, y: -bleed.top)
+                media(width: fullWidth)
                     .scaleEffect(zoom)
                     .offset(x: pan.width + slide, y: pan.height)
-                    .frame(width: geo.size.width, height: geo.size.height)
+                    .frame(width: fullWidth, height: fullHeight)
                     .clipped()
-                    .offset(y: pull)
+                    .offset(x: -bleed.leading, y: -bleed.top + pull)
                 VStack(spacing: 0) {
                     topBar
                     Spacer()
                     bottomBar
                 }
+                .frame(width: geo.size.width, height: geo.size.height)
                 .offset(y: pull)
             }
-            .frame(width: geo.size.width, height: geo.size.height)
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
             .contentShape(Rectangle())
-            .ignoresSafeArea()
             .modifier(StillInspect(
                 enabled: item.kind != .video && live == nil,
                 onMotionBegan: beginMotion,
                 onMotion: { dx, dy, ended in
-                    applyMotion(dx: dx, dy: dy, ended: ended, width: width)
+                    applyMotion(dx: dx, dy: dy, ended: ended, width: fullWidth)
                 },
                 onPinchBegan: { zoomBase = max(zoom, 1) },
                 onPinch: applyPinch,
                 onPinchEnded: settleZoom
             ))
         }
-        .background(ClearPresentationBackground())
-        .presentationBackground(.clear)
+        .background(Theme.bg.opacity(coverOpacity).ignoresSafeArea())
+        .background(UnclippedScreen())
+        .presentationBackground(Theme.bg.opacity(coverOpacity))
         .task(id: currentID) { await load() }
         .sheet(isPresented: $showInfo) {
             PhotoInfoSheet(photo: item)
@@ -90,7 +99,6 @@ struct PhotoDetailView: View {
         if let live {
             LivePhotoPlayer(livePhoto: live, input: viewerInput(reserveBottom: false, width: width))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .ignoresSafeArea()
         } else if let videoURL {
             StreamingVideoPlayer(
                 url: videoURL,
@@ -103,7 +111,6 @@ struct PhotoDetailView: View {
                 }
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .ignoresSafeArea()
         } else if let still, item.kind == .image {
             StillPhotoView(image: still, onDoubleTap: toggleZoom)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -358,9 +365,10 @@ struct PhotoDetailView: View {
         .padding(.horizontal, 18)
         .padding(.top, 18)
         .padding(.bottom, 12)
-        .background(
+        .background {
             LinearGradient(colors: [.clear, Theme.bg.opacity(0.92)], startPoint: .top, endPoint: .bottom)
-        )
+                .ignoresSafeArea(edges: .bottom)
+        }
     }
 
     private func load() async {
@@ -541,7 +549,7 @@ private struct StillInspect: ViewModifier {
     }
 }
 
-private struct ClearPresentationBackground: UIViewRepresentable {
+private struct UnclippedScreen: UIViewRepresentable {
     func makeUIView(context: Context) -> UIView {
         let view = UIView(frame: .zero)
         view.isUserInteractionEnabled = false
@@ -551,7 +559,11 @@ private struct ClearPresentationBackground: UIViewRepresentable {
 
     func updateUIView(_ uiView: UIView, context: Context) {
         DispatchQueue.main.async {
-            uiView.superview?.superview?.backgroundColor = .clear
+            var ancestor = uiView.superview
+            while let view = ancestor, view !== view.window {
+                view.clipsToBounds = false
+                ancestor = view.superview
+            }
         }
     }
 }
