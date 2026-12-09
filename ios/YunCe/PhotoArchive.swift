@@ -149,11 +149,20 @@ enum PhotoArchive {
             if let videoURL, fileSize(videoURL) <= 0 { throw ArchiveError.emptyFile }
 
             var thumbnailURL: URL?
-            progress("正在生成预览", 0.94)
-            let thumb = directory.appendingPathComponent("thumbnail.jpg")
-            if let data = try? await thumbnailData(asset) {
-                try data.write(to: thumb, options: .atomic)
-                thumbnailURL = thumb
+            let originalSize: Int64
+            switch kind {
+            case .image, .live:
+                originalSize = imageURL.map { fileSize($0) } ?? 0
+            case .video:
+                originalSize = videoURL.map { fileSize($0) } ?? 0
+            }
+            if originalSize >= 300 * 1024 {
+                progress("正在生成预览", 0.94)
+                let thumb = directory.appendingPathComponent("thumbnail.jpg")
+                if let data = try? await thumbnailData(asset) {
+                    try data.write(to: thumb, options: .atomic)
+                    thumbnailURL = thumb
+                }
             }
 
             let contentID = await contentIdentifier(image: imageURL, video: videoURL)

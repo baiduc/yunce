@@ -10,30 +10,44 @@ final class ThumbnailStore {
     private var inflight: Set<String> = []
     private var failed: Set<String> = []
 
-    func load(id: String, base: URL, client: APIClient) async {
+    func load(photo: CloudPhoto, base: URL, client: APIClient) async {
+        let id = photo.id
         guard images[id] == nil, !inflight.contains(id), !failed.contains(id) else { return }
         inflight.insert(id)
         defer { inflight.remove(id) }
-        do {
-            let url = try await client.download(
-                url: base.appending(path: "v1/photos/\(id)/thumbnail"),
-                to: MediaCache.file(id: id, name: "thumb.jpg"),
-                progress: { _ in }
-            )
-            guard let image = UIImage(contentsOfFile: url.path) else {
-                failed.insert(id)
-                return
+        if let image = await fetch(
+            base.appending(path: "v1/photos/\(id)/thumbnail"),
+            to: MediaCache.file(id: id, name: "thumb.jpg"),
+            client: client
+        ) {
+            remember(id, image)
+            return
+        }
+        if photo.hasImage,
+           let image = await fetch(
+               base.appending(path: "v1/photos/\(id)/image"),
+               to: MediaCache.file(id: id, name: MediaRole.image.filename(for: photo)),
+               client: client
+           ) {
+            remember(id, image)
+            return
+        }
+        failed.insert(id)
+    }
+
+    private func fetch(_ url: URL, to destination: URL, client: APIClient) async -> UIImage? {
+        guard let file = try? await client.download(url: url, to: destination, progress: { _ in }) else { return nil }
+        return UIImage(contentsOfFile: file.path)
+    }
+
+    private func remember(_ id: String, _ image: UIImage) {
+        images[id] = image
+        order.append(id)
+        if order.count > 360 {
+            for key in order.prefix(120) {
+                images.removeValue(forKey: key)
             }
-            images[id] = image
-            order.append(id)
-            if order.count > 360 {
-                for key in order.prefix(120) {
-                    images.removeValue(forKey: key)
-                }
-                order.removeFirst(120)
-            }
-        } catch {
-            failed.insert(id)
+            order.removeFirst(120)
         }
     }
 
@@ -221,8 +235,9 @@ final class AppModel {
 
     func loadThumb(_ id: String) {
         guard let context = sessionContext() else { return }
+        guard let photo = photos.first(where: { $0.id == id }) else { return }
         Task {
-            await thumbnails.load(id: id, base: context, client: client)
+            await thumbnails.load(photo: photo, base: context, client: client)
         }
     }
 

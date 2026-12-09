@@ -60,6 +60,91 @@ iPhone App 只能在 macOS 上编译。没有 Mac 时，用 GitHub 提供的云�
 
 用 Xcode 15 或更新版本打开 `ios/YunCe.xcodeproj`。在 Signing & Capabilities 里选择你的 Apple ID，连上 iPhone 后直接运行。然后按上面的方式上传一张实况图，在 App 里按住播放，再保存回系统相册，确认「照片」里有实况标记。
 
+## 目录
+
+仓库分两块：`server/` 是跑在电脑上的相册服务，`ios/` 是装在 iPhone 上的 App。照片不进仓库，只出现在运行后的 `server/data/`。
+
+```
+YunCe/
+├── README.md
+├── .gitignore
+├── .github/workflows/ios-ipa.yml
+├── server/
+│   ├── app.py
+│   ├── requirements.txt
+│   ├── run.cmd
+│   ├── run.ps1
+│   ├── run.sh
+│   ├── smoke_test.py
+│   └── data/                         运行后生成，已在 .gitignore 里
+│       ├── yunce.db
+│       └── blobs/local/{照片 id}/
+│           ├── image.*
+│           ├── video.*
+│           └── thumb.jpg
+└── ios/
+    ├── YunCe.xcodeproj/
+    └── YunCe/
+        ├── YunCeApp.swift
+        ├── RootView.swift
+        ├── AppModel.swift
+        ├── APIClient.swift
+        ├── Models.swift
+        ├── PhotoArchive.swift
+        ├── AuthView.swift
+        ├── LibraryView.swift
+        ├── PhotoDetailView.swift
+        ├── LivePhotoView.swift
+        ├── UploadQueueView.swift
+        ├── SettingsView.swift
+        ├── Theme.swift
+        ├── Info.plist
+        └── Assets.xcassets/
+```
+
+### 仓库根目录
+
+| 文件 | 作用 |
+| --- | --- |
+| `README.md` | 这份说明 |
+| `.gitignore` | 排除 Python 虚拟环境、`server/data/`、编译缓存和 Xcode 用户数据 |
+| `.github/workflows/ios-ipa.yml` | 在 GitHub 的云端 Mac 上编出未签名的 `YunCe-unsigned.ipa`，供没有 Mac 时用 Sideloadly 安装 |
+
+### 服务器 `server/`
+
+| 文件 | 作用 |
+| --- | --- |
+| `app.py` | 相册服务。提供二维码页和 `/v1` 接口，把原文件写入磁盘，用 SQLite 记下每张照片。不做转码 |
+| `requirements.txt` | Python 依赖：FastAPI、uvicorn、上传解析、HTTP 测试客户端、二维码 |
+| `run.cmd` | Windows 命令行启动。没有虚拟环境时会创建，装好依赖再运行 `app.py` |
+| `run.ps1` | 同上，给 PowerShell 用 |
+| `run.sh` | 同上，给 macOS 和 Linux 用 |
+| `smoke_test.py` | 在临时目录里把健康检查、二维码页、上传和列表走一遍。在 `server/` 下执行 `python smoke_test.py` |
+| `data/yunce.db` | 照片记录。删掉整个 `data/` 就清空云册 |
+| `data/blobs/local/{id}/` | 这一张的原文件。`image.*` 是静图，`video.*` 是配套视频或普通视频，`thumb.jpg` 是网格预览 |
+
+### iPhone App `ios/`
+
+用 Xcode 打开 `ios/YunCe.xcodeproj`。`project.pbxproj` 列出源文件和编译设置，`xcshareddata/xcschemes/YunCe.xcscheme` 是运行方案。
+
+| 文件 | 作用 |
+| --- | --- |
+| `YunCeApp.swift` | App 入口。创建 `AppModel`，并接上后台上传会话，避免切到后台时系统把还没传完的任务丢掉 |
+| `RootView.swift` | 按阶段切换界面：启动、扫码连接、相册。`BootView` 是启动时的「云册」画面 |
+| `AppModel.swift` | 整本相册的状态：已连接的电脑、照片列表、上传队列、缩略图，以及保存回系统相册 |
+| `APIClient.swift` | 和电脑通信。探测二维码里的地址、拉列表、上传、下载。已看过的原文件缓存在手机本地 |
+| `Models.swift` | 照片类型（静图、实况图、视频）、云端记录、分页、上传任务，以及服务器地址的解析 |
+| `PhotoArchive.swift` | 和系统相册打交道。上传时用 `PHAssetResource` 原样导出静图和配套视频；保存时再成对写回。同时读出拍摄位置 |
+| `AuthView.swift` | 连接电脑的界面。`ConnectView` 说明怎么扫码，`QRScanner` 打开相机读电脑页面上的二维码 |
+| `LibraryView.swift` | 相册网格。可按全部、实况、照片、视频筛选，并从系统相册挑出要上传的内容 |
+| `PhotoDetailView.swift` | 单张查看。可以看信息、删除，或保存回系统相册 |
+| `LivePhotoView.swift` | 播放。实况图按住时用 `PHLivePhoto` 合成；普通照片和视频走各自的视图 |
+| `UploadQueueView.swift` | 上传进度、失败后的重试，以及这次上传的记录 |
+| `SettingsView.swift` | 当前电脑地址、同时上传几张、清掉手机上的缓存 |
+| `Theme.swift` | 颜色、实况标记和按钮样式 |
+| `Info.plist` | 显示名「云册」。向系统说明为何要读相册、写回相册、用相机扫码，以及访问局域网 |
+| `Assets.xcassets/` | 图标、强调色、启动背景色 |
+
 ## 接口
 
 | 方法 | 路径 | 作用 |
