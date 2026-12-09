@@ -217,6 +217,27 @@ def parse_taken_at(value: str | None) -> str | None:
     return iso(parsed)
 
 
+def content_digest(kind: str, image: bytes = b"", video: bytes = b"") -> str:
+    hasher = hashlib.sha256()
+    hasher.update(kind.encode())
+    hasher.update(b"\0")
+    hasher.update(image)
+    hasher.update(b"\0")
+    hasher.update(video)
+    return hasher.hexdigest()
+
+
+def remember_coordinates(row: sqlite3.Row | None, latitude: float | None, longitude: float | None):
+    if row is None or row["latitude"] is not None or latitude is None:
+        return row
+    db().execute(
+        "UPDATE photos SET latitude = ?, longitude = ? WHERE id = ?",
+        (latitude, longitude, row["id"]),
+    )
+    db().commit()
+    return db().execute("SELECT * FROM photos WHERE id = ?", (row["id"],)).fetchone()
+
+
 def parse_coordinates(
     latitude: float | None, longitude: float | None
 ) -> tuple[float | None, float | None]:
@@ -609,6 +630,29 @@ def list_photos(
     )
 
 
+class DigestQuery(BaseModel):
+    sha256: str
+    latitude: float | None = None
+    longitude: float | None = None
+
+
+@app.post("/v1/photos/digest", response_model=PhotoOut)
+def find_digest(body: DigestQuery):
+    digest = body.sha256.strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise HTTPException(400, "指纹不正确")
+    latitude, longitude = parse_coordinates(body.latitude, body.longitude)
+    with db_lock:
+        existing = db().execute(
+            "SELECT * FROM photos WHERE user_id = ? AND sha256 = ?",
+            (LOCAL_USER_ID, digest),
+        ).fetchone()
+        if existing is None:
+            raise HTTPException(404, "云册里还没有这份文件")
+        existing = remember_coordinates(existing, latitude, longitude)
+    return photo_out(existing, deduped=True)
+
+
 @app.post("/v1/photos", response_model=PhotoOut)
 async def create_photo(
     response: Response,
@@ -737,16 +781,7 @@ async def create_photo(
                     "SELECT * FROM photos WHERE user_id = ? AND sha256 = ?",
                     (LOCAL_USER_ID, digest),
                 ).fetchone()
-                if existing is not None and existing["latitude"] is None and latitude is not None:
-                    db().execute(
-                        "UPDATE photos SET latitude = ?, longitude = ? WHERE id = ?",
-                        (latitude, longitude, existing["id"]),
-                    )
-                    db().commit()
-                    existing = db().execute(
-                        "SELECT * FROM photos WHERE id = ?",
-                        (existing["id"],),
-                    ).fetchone()
+                existing = remember_coordinates(existing, latitude, longitude)
             if existing is None:
                 raise
             response.status_code = 200

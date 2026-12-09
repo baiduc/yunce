@@ -77,6 +77,16 @@ def main() -> None:
             assert image.json()["longitude"] is None
             assert not (Path(temp) / "evil.jpg").exists()
 
+            known = yunce.content_digest("image", JPEG)
+            found = client.post("/v1/photos/digest", json={"sha256": known})
+            assert found.status_code == 200, found.text
+            assert found.json()["deduped"] is True
+            assert found.json()["id"] == image_id
+            missing = client.post("/v1/photos/digest", json={"sha256": "a" * 64})
+            assert missing.status_code == 404, missing.text
+            bad = client.post("/v1/photos/digest", json={"sha256": "nope"})
+            assert bad.status_code == 400, bad.text
+
             again = client.post(
                 "/v1/photos",
                 data={"kind": "image", "width": "12", "height": "8", "image_filename": "evil.jpg"},

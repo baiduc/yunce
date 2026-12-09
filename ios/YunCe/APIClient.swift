@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 enum APIError: LocalizedError {
@@ -214,6 +215,28 @@ enum MultipartBody {
     }
 }
 
+enum ContentDigest {
+    static func hex(kind: PhotoKind, image: URL?, video: URL?) throws -> String {
+        var hasher = SHA256()
+        hasher.update(data: Data(kind.rawValue.utf8))
+        hasher.update(data: Data([0]))
+        if let image { try consume(image, into: &hasher) }
+        hasher.update(data: Data([0]))
+        if let video { try consume(video, into: &hasher) }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func consume(_ url: URL, into hasher: inout SHA256) throws {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        while true {
+            let chunk = try handle.read(upToCount: 1024 * 1024) ?? Data()
+            if chunk.isEmpty { break }
+            hasher.update(data: chunk)
+        }
+    }
+}
+
 final class APIClient {
     private let jsonSession: URLSession
     private let probeSession: URLSession
@@ -286,6 +309,26 @@ final class APIClient {
     func delete(photoID: String, base: URL) async throws {
         let request = makeRequest(base: base, path: "v1/photos/\(photoID)", method: "DELETE", query: [])
         _ = try await data(for: request)
+    }
+
+    func storedCopy(of bundle: ExportBundle, base: URL) async throws -> CloudPhoto? {
+        let digest = try await Task.detached(priority: .userInitiated) {
+            try ContentDigest.hex(kind: bundle.kind, image: bundle.imageURL, video: bundle.videoURL)
+        }.value
+        var request = makeRequest(base: base, path: "v1/photos/digest", method: "POST", query: [])
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        var object: [String: Any] = ["sha256": digest]
+        if let latitude = bundle.latitude, let longitude = bundle.longitude {
+            object["latitude"] = latitude
+            object["longitude"] = longitude
+        }
+        request.httpBody = try JSONSerialization.data(withJSONObject: object)
+        let (status, payload) = try await send(request)
+        if status == 404 { return nil }
+        guard (200...299).contains(status) else {
+            throw APIError.server(status: status, message: APIError.explain(data: payload, status: status))
+        }
+        return try Self.decode(CloudPhoto.self, from: payload)
     }
 
     func upload(bundle: ExportBundle, base: URL, progress: @escaping (Int64, Int64) -> Void) async throws -> CloudPhoto {

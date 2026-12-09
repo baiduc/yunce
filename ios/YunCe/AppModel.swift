@@ -540,12 +540,21 @@ final class AppModel {
             try Task.checkCancellation()
             guard runTokens[jobID] == token else { return }
             guard phase == .library else { return }
-            speedMarks[jobID] = (Date(), 0)
-            updateUpload(jobID, token: token, phase: "正在上传", progress: 0.7)
-            handedOff = true
-            let photo = try await client.upload(bundle: exported, base: context) { sent, expected in
-                Task { @MainActor in
-                    self.noteBytes(jobID, token: token, sent: sent, expected: expected)
+            updateUpload(jobID, token: token, phase: "正在核对", progress: 0.7)
+            let photo: CloudPhoto
+            if let existing = try await client.storedCopy(of: exported, base: context) {
+                photo = existing
+            } else {
+                try Task.checkCancellation()
+                guard runTokens[jobID] == token else { return }
+                guard phase == .library else { return }
+                speedMarks[jobID] = (Date(), 0)
+                updateUpload(jobID, token: token, phase: "正在上传", progress: 0.7)
+                handedOff = true
+                photo = try await client.upload(bundle: exported, base: context) { sent, expected in
+                    Task { @MainActor in
+                        self.noteBytes(jobID, token: token, sent: sent, expected: expected)
+                    }
                 }
             }
             try Task.checkCancellation()
@@ -705,7 +714,7 @@ final class AppModel {
 
     private var hasPendingUpload: Bool {
         if !inflight.isEmpty || !queue.isEmpty { return true }
-        return uploads.contains { $0.error == nil && ($0.phase == "等待上传" || $0.phase == "正在上传" || $0.phase == "正在读取原文件" || $0.phase == "正在确认") }
+        return uploads.contains { $0.error == nil && ($0.phase == "等待上传" || $0.phase == "正在上传" || $0.phase == "正在读取原文件" || $0.phase == "正在核对" || $0.phase == "正在确认") }
     }
 
     private func beginBackgroundWindow() {
