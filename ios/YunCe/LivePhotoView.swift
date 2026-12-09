@@ -203,6 +203,7 @@ struct StillPhotoView: View {
         Image(uiImage: image)
             .resizable()
             .scaledToFit()
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onTapGesture(count: 2) {
                 singleTap?.cancel()
                 onDoubleTap()

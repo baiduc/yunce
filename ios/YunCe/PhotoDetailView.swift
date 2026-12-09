@@ -17,7 +17,6 @@ struct PhotoDetailView: View {
     @State private var saving = false
     @State private var showInfo = false
     @State private var confirmDelete = false
-    @State private var showsChrome = false
     @State private var pull: CGFloat = 0
     @State private var slide: CGFloat = 0
     @State private var zoom: CGFloat = 1
@@ -25,7 +24,6 @@ struct PhotoDetailView: View {
     @State private var pan: CGSize = .zero
     @State private var panOrigin: CGSize = .zero
     @State private var dragAxis = 0
-    @State private var ignoreTap = false
     @State private var playbackAttempt = 0
 
     init(photo: CloudPhoto) {
@@ -50,24 +48,12 @@ struct PhotoDetailView: View {
                     .frame(width: geo.size.width, height: geo.size.height)
                     .clipped()
                     .offset(y: pull)
-                if showsChrome {
-                    VStack(spacing: 0) {
-                        topBar
-                        Spacer()
-                        bottomBar
-                    }
-                    .offset(y: pull)
-                    .transition(.opacity)
-                } else if failure == nil, !status.isEmpty {
-                    VStack {
-                        Spacer()
-                        ProgressView(value: progress)
-                            .tint(Theme.ink)
-                            .padding(.horizontal, 32)
-                            .padding(.bottom, 28)
-                    }
-                    .offset(y: pull)
+                VStack(spacing: 0) {
+                    topBar
+                    Spacer()
+                    bottomBar
                 }
+                .offset(y: pull)
             }
             .frame(width: geo.size.width, height: geo.size.height)
             .contentShape(Rectangle())
@@ -103,6 +89,7 @@ struct PhotoDetailView: View {
     private func media(width: CGFloat) -> some View {
         if let live {
             LivePhotoPlayer(livePhoto: live, input: viewerInput(reserveBottom: false, width: width))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .ignoresSafeArea()
         } else if let videoURL {
             StreamingVideoPlayer(
@@ -113,29 +100,23 @@ struct PhotoDetailView: View {
                 onFailure: { message in
                     failure = message
                     status = ""
-                    withAnimation(.easeInOut(duration: 0.2)) { showsChrome = true }
                 }
             )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .ignoresSafeArea()
         } else if let still, item.kind == .image {
-            StillPhotoView(image: still, onSingleTap: toggleChrome, onDoubleTap: toggleZoom)
+            StillPhotoView(image: still, onDoubleTap: toggleZoom)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let still {
             Image(uiImage: still)
                 .resizable()
                 .scaledToFit()
-                .onTapGesture(perform: toggleChrome)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if failure == nil {
             ProgressView()
                 .tint(Theme.ink)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .contentShape(Rectangle())
-                .onTapGesture(perform: toggleChrome)
         }
-    }
-
-    private func toggleChrome() {
-        guard !ignoreTap, pull < 8 else { return }
-        withAnimation(.easeInOut(duration: 0.2)) { showsChrome.toggle() }
     }
 
     private func closeByPull() {
@@ -147,7 +128,7 @@ struct PhotoDetailView: View {
         ViewerInput(
             zoomed: zoomed,
             reserveBottom: reserveBottom,
-            onTap: toggleChrome,
+            onTap: {},
             onDoubleTap: toggleZoom,
             onMotionBegan: beginMotion,
             onMotion: { dx, dy, ended in
@@ -185,7 +166,6 @@ struct PhotoDetailView: View {
     }
 
     private func toggleZoom() {
-        ignoreTap = true
         withAnimation(.spring(duration: 0.25)) {
             if zoomed {
                 zoom = 1
@@ -197,10 +177,6 @@ struct PhotoDetailView: View {
                 zoomBase = 2.8
             }
         }
-        Task {
-            try? await Task.sleep(for: .milliseconds(280))
-            ignoreTap = false
-        }
     }
 
     private func applyMotion(dx: CGFloat, dy: CGFloat, ended: Bool, width: CGFloat) {
@@ -209,17 +185,12 @@ struct PhotoDetailView: View {
             pan = clamped(proposed, width: width)
             if ended {
                 panOrigin = pan
-                if hypot(dx, dy) > 8 {
-                    ignoreTap = true
-                    releaseTap()
-                }
             }
             return
         }
         if !ended {
             if dragAxis == 0, abs(dx) > 12 || abs(dy) > 12 {
                 dragAxis = abs(dx) > abs(dy) ? 1 : 2
-                ignoreTap = true
             }
             if dragAxis == 1 {
                 pull = 0
@@ -239,20 +210,11 @@ struct PhotoDetailView: View {
         }
         if axis == 1, abs(dx) > 64, abs(dx) > abs(dy) {
             turnPage(dx < 0 ? 1 : -1, width: width)
-            releaseTap()
             return
         }
         withAnimation(.spring(duration: 0.28)) {
             pull = 0
             slide = 0
-        }
-        releaseTap()
-    }
-
-    private func releaseTap() {
-        Task {
-            try? await Task.sleep(for: .milliseconds(280))
-            ignoreTap = false
         }
     }
 
@@ -319,16 +281,7 @@ struct PhotoDetailView: View {
                 .background(Theme.bg.opacity(0.72), in: Capsule())
             }
             Spacer()
-            Button {
-                showInfo = true
-            } label: {
-                Image(systemName: "info.circle")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(Theme.ink)
-                    .frame(width: 36, height: 36)
-                    .background(Theme.bg.opacity(0.72), in: Circle())
-            }
-            .accessibilityLabel("信息")
+            Color.clear.frame(width: 36, height: 36)
         }
         .padding(.horizontal, 16)
         .padding(.top, 8)
@@ -360,7 +313,7 @@ struct PhotoDetailView: View {
                     .foregroundStyle(Theme.muted)
             }
 
-            HStack(spacing: 12) {
+            HStack(spacing: 0) {
                 Spacer(minLength: 0)
                 Button(action: { Task { await save() } }) {
                     Group {
@@ -377,7 +330,7 @@ struct PhotoDetailView: View {
                 }
                 .disabled(saving)
                 .accessibilityLabel("保存到相册")
-
+                Spacer(minLength: 0)
                 Button {
                     confirmDelete = true
                 } label: {
@@ -388,6 +341,18 @@ struct PhotoDetailView: View {
                         .background(Theme.elevated, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
                 .accessibilityLabel("删除")
+                Spacer(minLength: 0)
+                Button {
+                    showInfo = true
+                } label: {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(Theme.ink)
+                        .frame(width: 52, height: 52)
+                        .background(Theme.elevated, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+                .accessibilityLabel("详情")
+                Spacer(minLength: 0)
             }
         }
         .padding(.horizontal, 18)
@@ -419,7 +384,6 @@ struct PhotoDetailView: View {
             case .video:
                 guard let url = model.remoteURL(subject, role: .video) else {
                     failure = "还没有连上电脑"
-                    showsChrome = true
                     return
                 }
                 model.loadThumb(subject.id)
@@ -444,7 +408,6 @@ struct PhotoDetailView: View {
         } catch {
             failure = error.localizedDescription
             status = ""
-            showsChrome = true
         }
     }
 
@@ -466,7 +429,6 @@ struct PhotoDetailView: View {
         } catch {
             status = ""
             failure = error.localizedDescription
-            showsChrome = true
         }
     }
 
