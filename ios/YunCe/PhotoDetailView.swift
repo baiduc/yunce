@@ -569,7 +569,7 @@ private struct PhotoInfoSheet: View {
                     .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 4, trailing: 16))
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: 2) {
                         Text("位置")
                             .font(.caption)
                             .foregroundStyle(Theme.muted)
@@ -581,17 +581,23 @@ private struct PhotoInfoSheet: View {
                                 .foregroundStyle(Theme.muted)
                         }
                     }
-                    .listRowBackground(Theme.elevated)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .modifier(InfoRow())
                 }
                 info("类型", photo.kind.title)
                 if photo.width > 0 && photo.height > 0 {
-                    info("尺寸", "\(photo.width) × \(photo.height)")
+                    HStack(alignment: .top, spacing: 16) {
+                        info("尺寸", "\(photo.width) × \(photo.height)", inline: true)
+                        info("大小", photo.byteSize.fileSizeText, inline: true)
+                    }
+                    .modifier(InfoRow())
+                } else {
+                    info("大小", photo.byteSize.fileSizeText)
                 }
                 if let duration = photo.duration, duration > 0 {
                     info("时长", YunCeFormat.duration(duration))
                 }
-                info("时间", YunCeFormat.fullDate(photo.displayDate))
-                info("大小", photo.byteSize.fileSizeText)
+                info("时间", YunCeFormat.fullDate(photo.displayDate, weekday: true))
                 if let name = photo.imageFilename {
                     info("静图", name)
                 }
@@ -599,6 +605,7 @@ private struct PhotoInfoSheet: View {
                     info(photo.kind == .live ? "实况视频" : "视频", name)
                 }
             }
+            .environment(\.defaultMinListRowHeight, 0)
             .scrollContentBackground(.hidden)
             .background(Theme.bg)
             .navigationTitle("信息")
@@ -655,15 +662,31 @@ private struct PhotoInfoSheet: View {
         return "\(latitude)，\(longitude)"
     }
 
-    private func info(_ title: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+    private func info(_ title: String, _ value: String, inline: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
             Text(title)
                 .font(.caption)
                 .foregroundStyle(Theme.muted)
             Text(value)
                 .foregroundStyle(Theme.ink)
+                .lineLimit(inline ? 1 : nil)
         }
-        .listRowBackground(Theme.elevated)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .modifier(InfoRow(enabled: !inline))
+    }
+}
+
+private struct InfoRow: ViewModifier {
+    var enabled = true
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content
+                .listRowBackground(Theme.elevated)
+                .listRowInsets(EdgeInsets(top: 7, leading: 16, bottom: 7, trailing: 16))
+        } else {
+            content
+        }
     }
 }
 

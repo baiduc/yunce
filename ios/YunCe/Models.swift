@@ -154,10 +154,10 @@ enum YunCeFormat {
         return formatter.string(from: date)
     }
 
-    static func fullDate(_ date: Date) -> String {
+    static func fullDate(_ date: Date, weekday: Bool = false) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "zh_CN")
-        formatter.dateFormat = "yyyy年M月d日 HH:mm"
+        formatter.dateFormat = weekday ? "yyyy年M月d日 EEEE HH:mm" : "yyyy年M月d日 HH:mm"
         return formatter.string(from: date)
     }
 
