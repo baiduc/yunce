@@ -161,6 +161,29 @@ enum YunCeFormat {
         return formatter.string(from: date)
     }
 
+    static func viewerDate(_ date: Date, now: Date = Date()) -> (title: String, time: String) {
+        let calendar = Calendar.current
+        let title: String
+        if calendar.isDateInToday(date) {
+            title = "今天"
+        } else if calendar.isDateInYesterday(date) {
+            title = "昨天"
+        } else {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "zh_CN")
+            if calendar.component(.year, from: date) == calendar.component(.year, from: now) {
+                formatter.setLocalizedDateFormatFromTemplate("MMMd")
+            } else {
+                formatter.setLocalizedDateFormatFromTemplate("yMMMd")
+            }
+            title = formatter.string(from: date)
+        }
+        let timeFormatter = DateFormatter()
+        timeFormatter.locale = Locale(identifier: "zh_CN")
+        timeFormatter.setLocalizedDateFormatFromTemplate("jm")
+        return (title, timeFormatter.string(from: date))
+    }
+
     static func duration(_ seconds: Double) -> String {
         if seconds < 60 {
             return String(format: "%.1f 秒", seconds)

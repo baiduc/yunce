@@ -293,34 +293,57 @@ struct PhotoDetailView: View {
     }
 
     private var topBar: some View {
-        HStack {
-            Button {
-                dismiss()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundStyle(Theme.ink)
-                    .frame(width: 36, height: 36)
-                    .background(Theme.bg.opacity(0.72), in: Circle())
-            }
-            .accessibilityLabel("关闭")
-            Spacer()
-            if item.kind == .live {
-                HStack(spacing: 6) {
-                    Image(systemName: "livephoto")
-                    Text("实况")
+        ZStack {
+            viewerTitle
+            HStack {
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(Theme.ink)
+                        .frame(width: 36, height: 36)
+                        .background(Theme.bg.opacity(0.72), in: Circle())
                 }
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(Theme.ink)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(Theme.bg.opacity(0.72), in: Capsule())
+                .accessibilityLabel("关闭")
+                Spacer()
+                if item.kind == .live {
+                    HStack(spacing: 6) {
+                        Image(systemName: "livephoto")
+                        Text("实况")
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.ink)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Theme.bg.opacity(0.72), in: Capsule())
+                } else {
+                    Color.clear.frame(width: 36, height: 36)
+                }
             }
-            Spacer()
-            Color.clear.frame(width: 36, height: 36)
         }
         .padding(.horizontal, 16)
         .padding(.top, 8)
+    }
+
+    private var viewerTitle: some View {
+        let parts = YunCeFormat.viewerDate(item.displayDate)
+        return VStack(spacing: 0) {
+            Text(parts.title)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(Theme.ink)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            Text(parts.time)
+                .font(.system(size: 12))
+                .foregroundStyle(Theme.muted)
+                .monospacedDigit()
+                .lineLimit(1)
+        }
+        .shadow(color: .black.opacity(0.22), radius: 2, y: 1)
+        .padding(.horizontal, 88)
+        .allowsHitTesting(false)
+        .accessibilityElement(children: .combine)
     }
 
     private var bottomBar: some View {
