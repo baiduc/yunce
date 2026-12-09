@@ -3,10 +3,16 @@ import SwiftUI
 
 struct ConnectView: View {
     @Environment(AppModel.self) private var model
+    @FocusState private var addressFocused: Bool
+    @State private var address = ""
     @State private var scanning = false
     @State private var scannedCode: String?
     @State private var error: String?
     @State private var cameraDenied = false
+
+    private var canConnect: Bool {
+        !address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -15,7 +21,7 @@ struct ConnectView: View {
                 Text("云册")
                     .font(.system(size: 34, weight: .semibold, design: .serif))
                     .foregroundStyle(Theme.ink)
-                Text("扫描电脑浏览器里云册页面上的二维码。电脑有多个地址时，手机会逐个试，连上能用的那个。")
+                Text("可以扫电脑浏览器里云册页面上的二维码，也可以输入页面上列出的地址。电脑有多个地址时，手机会逐个试，连上能用的那个。")
                     .font(.subheadline)
                     .foregroundStyle(Theme.muted)
                     .fixedSize(horizontal: false, vertical: true)
@@ -54,17 +60,7 @@ struct ConnectView: View {
 
     private var homeActions: some View {
         VStack(alignment: .leading, spacing: 14) {
-            if cameraDenied {
-                Text("需要相机权限才能扫二维码。")
-                    .font(.subheadline)
-                    .foregroundStyle(Theme.ink)
-                Button("去设置打开相机") {
-                    if let url = URL(string: UIApplication.openSettingsURLString) {
-                        UIApplication.shared.open(url)
-                    }
-                }
-                .buttonStyle(LiveButtonStyle())
-            } else if let linking = model.linking {
+            if let linking = model.linking {
                 ProgressView().tint(Theme.live)
                 Text("正在尝试")
                     .font(.caption.weight(.semibold))
@@ -80,12 +76,45 @@ struct ConnectView: View {
                         .foregroundStyle(Theme.danger)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                Button(error == nil ? "扫码" : "重新扫码") {
-                    startScan()
+                TextField("电脑地址", text: $address, prompt: Text("192.168.1.8:8787"))
+                    .focused($addressFocused)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .textContentType(.URL)
+                    .submitLabel(.go)
+                    .onSubmit(submitAddress)
+                    .modifier(YunCeField())
+                Button("连接") {
+                    submitAddress()
                 }
-                .buttonStyle(LiveButtonStyle())
+                .buttonStyle(LiveButtonStyle(enabled: canConnect))
+                .disabled(!canConnect)
+                if cameraDenied {
+                    Text("需要相机权限才能扫二维码。")
+                        .font(.subheadline)
+                        .foregroundStyle(Theme.ink)
+                    Button("去设置打开相机") {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(url)
+                        }
+                    }
+                    .buttonStyle(LiveButtonStyle())
+                } else {
+                    Button(error == nil ? "扫码" : "重新扫码") {
+                        startScan()
+                    }
+                    .buttonStyle(LiveButtonStyle())
+                }
             }
         }
+    }
+
+    private func submitAddress() {
+        let text = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, model.linking == nil else { return }
+        addressFocused = false
+        Task { error = await model.connect(code: text) }
     }
 
     private func startScan() {

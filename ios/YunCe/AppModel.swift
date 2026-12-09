@@ -155,7 +155,7 @@ final class AppModel {
         guard !connecting else { return nil }
         let urls = ServerURL.candidates(from: code)
         guard !urls.isEmpty else {
-            return "这不是云册的二维码。请扫描电脑浏览器里云册页面上的码。"
+            return "请扫描电脑页面上的二维码，或输入页面上的地址。"
         }
         connecting = true
         defer { connecting = false }

@@ -14,7 +14,7 @@ struct SettingsView: View {
                             .font(.subheadline)
                             .foregroundStyle(Theme.ink)
                             .textSelection(.enabled)
-                        Text("换电脑或换了网络时，重新扫描页面上的二维码。")
+                        Text("换电脑或换了网络时，重新扫描页面上的二维码，或在连接页输入地址。")
                             .font(.footnote)
                             .foregroundStyle(Theme.muted)
                         Button("重新扫码") {
