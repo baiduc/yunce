@@ -7,19 +7,30 @@ import com.yunce.photo.model.PhotoPage
 import com.yunce.photo.model.YunCeFormat
 import com.yunce.photo.model.parseCloudPhoto
 import com.yunce.photo.model.parsePhotoPage
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import okio.BufferedSink
 import okio.source
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
+import java.net.Proxy
+import java.net.ProxySelector
+import java.net.SocketAddress
+import java.net.URI
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.cancellation.CancellationException
 
 class MediaCache(private val root: File) {
@@ -62,8 +73,41 @@ object ContentDigest {
     }
 }
 
+private fun OkHttpClient.Builder.directOnLan(): OkHttpClient.Builder = proxySelector(LanProxy)
+
+private object LanProxy : ProxySelector() {
+    override fun select(uri: URI?): List<Proxy> {
+        if (isLanHost(uri?.host.orEmpty())) return listOf(Proxy.NO_PROXY)
+        return try {
+            getDefault()?.select(uri) ?: listOf(Proxy.NO_PROXY)
+        } catch (_: Exception) {
+            listOf(Proxy.NO_PROXY)
+        }
+    }
+
+    override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: IOException?) {
+        getDefault()?.connectFailed(uri, sa, ioe)
+    }
+}
+
+private fun isLanHost(host: String): Boolean {
+    val name = host.trim().removePrefix("[").substringBefore("]").substringBefore("%")
+    if (name.equals("localhost", ignoreCase = true)) return true
+    val parts = name.split(".")
+    if (parts.size != 4) return false
+    val numbers = parts.map { it.toIntOrNull() ?: return false }
+    val first = numbers[0]
+    val second = numbers[1]
+    if (first == 10 || first == 127) return true
+    if (first == 192 && second == 168) return true
+    if (first == 172 && second in 16..31) return true
+    if (first == 169 && second == 254) return true
+    return false
+}
+
 class ApiClient {
     private val jsonClient = OkHttpClient.Builder()
+        .directOnLan()
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(60, TimeUnit.SECONDS)
@@ -71,6 +115,7 @@ class ApiClient {
         .build()
 
     private val probeClient = OkHttpClient.Builder()
+        .directOnLan()
         .connectTimeout(2500, TimeUnit.MILLISECONDS)
         .readTimeout(2500, TimeUnit.MILLISECONDS)
         .writeTimeout(2500, TimeUnit.MILLISECONDS)
@@ -79,6 +124,7 @@ class ApiClient {
         .build()
 
     private val transferClient = OkHttpClient.Builder()
+        .directOnLan()
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(5, TimeUnit.MINUTES)
         .writeTimeout(5, TimeUnit.MINUTES)
@@ -86,15 +132,16 @@ class ApiClient {
         .retryOnConnectionFailure(false)
         .build()
 
-    fun probe(base: String): Boolean {
-        val first = probeOnce(base)
-        if (first == ProbeResult.Ok || first == ProbeResult.Rejected) return first == ProbeResult.Ok
+    fun firstReachable(urls: List<String>): String? {
+        if (urls.isEmpty()) return null
+        val first = probeRound(urls)
+        if (first.winner != null || !first.retry) return first.winner
         try {
             Thread.sleep(350)
         } catch (_: InterruptedException) {
-            return false
+            return null
         }
-        return probeOnce(base) == ProbeResult.Ok
+        return probeRound(urls).winner
     }
 
     fun listPhotos(base: String, kind: String?, before: String?): PhotoPage = attempt {
@@ -204,33 +251,76 @@ class ApiClient {
         }
     }
 
-    private enum class ProbeResult { Ok, Rejected, Transient }
+    private class Round(val winner: String?, val retry: Boolean)
 
-    private fun probeOnce(base: String): ProbeResult {
-        val request = Request.Builder()
+    private fun probeRound(urls: List<String>): Round {
+        val winner = AtomicReference<String?>(null)
+        val retry = AtomicBoolean(false)
+        val pending = CountDownLatch(urls.size)
+        val done = CountDownLatch(1)
+        fun finish() {
+            pending.countDown()
+            if (winner.get() != null || pending.count == 0L) done.countDown()
+        }
+        val calls = urls.mapNotNull { url ->
+            val request = try {
+                healthRequest(url)
+            } catch (_: Exception) {
+                finish()
+                return@mapNotNull null
+            }
+            val call = probeClient.newCall(request)
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (!call.isCanceled() && !rejected(e)) retry.set(true)
+                    finish()
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    try {
+                        response.use {
+                            if (healthy(it)) winner.compareAndSet(null, url)
+                        }
+                    } catch (_: Exception) {
+                        if (!call.isCanceled()) retry.set(true)
+                    } finally {
+                        finish()
+                    }
+                }
+            })
+            call
+        }
+        val finished = try {
+            done.await(3200, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            false
+        }
+        calls.forEach { it.cancel() }
+        val found = winner.get()
+        if (found != null) return Round(found, false)
+        if (!finished) retry.set(true)
+        return Round(null, retry.get())
+    }
+
+    private fun healthRequest(base: String): Request {
+        return Request.Builder()
             .url(httpUrl(base, "v1/health"))
             .get()
             .header("Accept", "application/json")
             .build()
-        return try {
-            probeClient.newCall(request).execute().use { response ->
-                if (response.code !in 200..299) return ProbeResult.Rejected
-                val objectJson = JSONObject(response.body?.string().orEmpty())
-                val matched = objectJson.optBoolean("ok") && objectJson.optString("service") == "yunce"
-                if (matched) ProbeResult.Ok else ProbeResult.Rejected
-            }
-        } catch (error: Exception) {
-            if (error is CancellationException) return ProbeResult.Rejected
-            val text = error.message.orEmpty()
-            if (text.contains("ECONNREFUSED", ignoreCase = true) ||
-                text.contains("CLEARTEXT", ignoreCase = true) ||
-                text.contains("Failed to connect", ignoreCase = true)
-            ) {
-                ProbeResult.Rejected
-            } else {
-                ProbeResult.Transient
-            }
-        }
+    }
+
+    private fun healthy(response: Response): Boolean {
+        if (response.code !in 200..299) return false
+        val objectJson = JSONObject(response.body?.string().orEmpty())
+        return objectJson.optBoolean("ok") && objectJson.optString("service") == "yunce"
+    }
+
+    private fun rejected(error: IOException): Boolean {
+        val text = error.message.orEmpty()
+        return text.contains("ECONNREFUSED", ignoreCase = true) ||
+            text.contains("CLEARTEXT", ignoreCase = true) ||
+            text.contains("Failed to connect", ignoreCase = true)
     }
 
     private fun data(request: Request, client: OkHttpClient): String {

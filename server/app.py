@@ -460,6 +460,13 @@ def ipv4_addresses() -> list[str]:
         except (OSError, AttributeError):
             pass
     usable = [ip for ip in found if usable_ipv4(ip)]
+    # 虚拟网卡（如 VMware 的 192.168.67.1）和电脑上网用的网卡不在同一网段，
+    # 手机扫到之后会一直连这个到不了的地址。只保留和默认路由同一网段的地址。
+    if preferred:
+        prefix = preferred.split(".")[:3]
+        on_lan = [ip for ip in usable if ip.split(".")[:3] == prefix]
+        if on_lan:
+            usable = on_lan
 
     def rank(ip: str) -> tuple[int, str]:
         first, second, *_ = (int(part) for part in ip.split("."))

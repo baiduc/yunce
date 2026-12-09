@@ -68,7 +68,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -103,6 +102,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
     val item = model.photos.firstOrNull { it.id == currentId } ?: initial
     var still by remember { mutableStateOf<ImageBitmap?>(null) }
     var remoteVideo by remember { mutableStateOf<String?>(null) }
+    var liveVideo by remember { mutableStateOf<String?>(null) }
     var progress by remember { mutableFloatStateOf(0f) }
     var status by remember { mutableStateOf("") }
     var failure by remember { mutableStateOf<String?>(null) }
@@ -116,7 +116,6 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
     var slide by remember { mutableFloatStateOf(0f) }
     var pull by remember { mutableFloatStateOf(0f) }
     var holding by remember { mutableStateOf(false) }
-    var hinting by remember { mutableStateOf(false) }
     var playing by remember { mutableStateOf(false) }
     var buffering by remember { mutableStateOf(false) }
     var started by remember { mutableStateOf(false) }
@@ -130,7 +129,6 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
             .build()
         ExoPlayer.Builder(context).setLoadControl(control).build()
     }
-    val holdingNow = rememberUpdatedState(holding)
     DisposableEffect(Unit) {
         onDispose { player.release() }
     }
@@ -148,8 +146,8 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
         notice = null
         still = null
         remoteVideo = null
+        liveVideo = null
         holding = false
-        hinting = false
         playing = false
         started = false
         player.stop()
@@ -173,7 +171,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                     if (currentId != subject.id) return@LaunchedEffect
                     still = withContext(Dispatchers.IO) { decodePreview(image, 1800)?.asImageBitmap() }
                     if (currentId != subject.id) return@LaunchedEffect
-                    remoteVideo = model.remoteUrl(subject, MediaRole.Video)
+                    liveVideo = model.remoteUrl(subject, MediaRole.Video)
                 }
             }
             status = ""
@@ -184,26 +182,18 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
         }
     }
 
-    LaunchedEffect(remoteVideo, item.kind) {
+    LaunchedEffect(remoteVideo) {
         val url = remoteVideo ?: return@LaunchedEffect
-        val live = item.kind == PhotoKind.Live
         player.setMediaItem(MediaItem.fromUri(url))
         player.prepare()
-        player.playWhenReady = !live
-        if (!live) return@LaunchedEffect
-        while (player.playbackState == Player.STATE_IDLE || player.playbackState == Player.STATE_BUFFERING) {
-            if (player.playerError != null) return@LaunchedEffect
-            delay(40)
-        }
-        if (player.playbackState != Player.STATE_READY) return@LaunchedEffect
-        hinting = true
-        player.play()
-        delay(700)
-        hinting = false
-        if (!holdingNow.value) {
-            player.pause()
-            player.seekTo(0)
-        }
+        player.playWhenReady = true
+    }
+
+    LaunchedEffect(liveVideo) {
+        val url = liveVideo ?: return@LaunchedEffect
+        player.setMediaItem(MediaItem.fromUri(url))
+        player.prepare()
+        player.playWhenReady = false
     }
 
     LaunchedEffect(player, remoteVideo) {
@@ -222,7 +212,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
 
     fun hold(active: Boolean) {
         holding = active
-        if (item.kind != PhotoKind.Live || remoteVideo == null) return
+        if (liveVideo == null) return
         if (active) {
             player.seekTo(0)
             player.play()
@@ -338,7 +328,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
             },
     ) {
         val showVideo = item.kind == PhotoKind.Video && remoteVideo != null ||
-            item.kind == PhotoKind.Live && (holding || hinting)
+            item.kind == PhotoKind.Live && holding
         Box(
             Modifier
                 .fillMaxSize()
@@ -385,7 +375,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                     Icon(Icons.Filled.PlayArrow, contentDescription = "播放", tint = colors.ink)
                 }
             }
-        } else if (buffering && (item.kind == PhotoKind.Video || holding || hinting)) {
+        } else if (buffering && (item.kind == PhotoKind.Video || holding)) {
             CircularProgressIndicator(Modifier.align(Alignment.Center).size(36.dp), color = colors.ink)
         }
         if (chrome) {

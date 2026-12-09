@@ -182,22 +182,23 @@ class AppModel(private val app: Application) {
         val urls = ServerUrl.candidates(code)
         if (urls.isEmpty()) return "请扫描电脑页面上的二维码，或输入页面上的地址。"
         connecting = true
+        linking = urls.joinToString("\n")
         try {
-            for (url in urls) {
-                linking = url
-                val ok = withContext(Dispatchers.IO) { client.probe(url) }
-                if (ok) {
-                    serverURL = url
-                    app.yunceStore.edit { it[serverKey] = url }
-                    linking = null
-                    phase = Phase.Library
-                    reload()
-                    return null
-                }
+            val winner = withContext(Dispatchers.IO) { client.firstReachable(urls) }
+            if (winner == null) {
+                return "试过 ${urls.size} 个地址，都连不上。确认电脑上的云册已启动，手机和电脑在同一个 Wi-Fi。"
             }
-            linking = null
+            serverURL = winner
+            app.yunceStore.edit { it[serverKey] = winner }
+            phase = Phase.Library
+            reload()
+            return null
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
             return "试过 ${urls.size} 个地址，都连不上。确认电脑上的云册已启动，手机和电脑在同一个 Wi-Fi。"
         } finally {
+            linking = null
             connecting = false
         }
     }

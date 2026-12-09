@@ -661,10 +661,8 @@ struct LiveStreamPlayer: UIViewRepresentable {
         var parent: LiveStreamPlayer
         private var loaded: URL?
         private var statusObs: NSKeyValueObservation?
-        private var controlObs: NSKeyValueObservation?
         private var posterView: UIImageView?
         private var pressing = false
-        private var hinted = false
         private var startPoint: CGPoint = .zero
         private var lastTap: TimeInterval = 0
         private weak var surface: PlayerSurface?
@@ -683,9 +681,9 @@ struct LiveStreamPlayer: UIViewRepresentable {
             }
             releasePlayer()
             loaded = parent.url
-            hinted = false
             pressing = false
             refreshStill()
+            view.playerLayer.opacity = 0
             let asset = AVURLAsset(url: parent.url)
             let item = AVPlayerItem(asset: asset)
             item.preferredForwardBufferDuration = 1
@@ -694,19 +692,9 @@ struct LiveStreamPlayer: UIViewRepresentable {
             self.player = player
             view.playerLayer.player = player
             statusObs = item.observe(\.status, options: [.new]) { [weak self] item, _ in
-                if item.status == .readyToPlay {
-                    Task { @MainActor in self?.hint() }
-                    return
-                }
                 guard item.status == .failed else { return }
                 let message = item.error?.localizedDescription ?? "实况视频打不开"
                 Task { @MainActor in self?.parent.onFailure(message) }
-            }
-            controlObs = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
-                let playing = player.timeControlStatus == .playing
-                Task { @MainActor in
-                    self?.posterView?.isHidden = playing
-                }
             }
         }
 
@@ -724,21 +712,11 @@ struct LiveStreamPlayer: UIViewRepresentable {
             }
         }
 
-        private func hint() {
-            guard !hinted, let player else { return }
-            hinted = true
-            player.play()
-            Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(700))
-                guard !self.pressing else { return }
-                self.settle()
-            }
-        }
-
         private func settle() {
+            posterView?.isHidden = false
+            surface?.playerLayer.opacity = 0
             player?.pause()
             player?.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
-            posterView?.isHidden = false
         }
 
         func invalidate() {
@@ -747,9 +725,7 @@ struct LiveStreamPlayer: UIViewRepresentable {
 
         private func releasePlayer() {
             statusObs?.invalidate()
-            controlObs?.invalidate()
             statusObs = nil
-            controlObs = nil
             player?.pause()
             surface?.playerLayer.player = nil
             player = nil
@@ -782,6 +758,8 @@ struct LiveStreamPlayer: UIViewRepresentable {
             switch press.state {
             case .began:
                 pressing = true
+                posterView?.isHidden = true
+                surface?.playerLayer.opacity = 1
                 player?.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
                 player?.play()
             case .ended, .cancelled, .failed:
