@@ -1,5 +1,4 @@
 import AVFoundation
-import AVKit
 import Photos
 import PhotosUI
 import SwiftUI
@@ -31,11 +30,7 @@ struct LivePhotoPlayer: UIViewRepresentable {
         view.clipsToBounds = true
         view.delegate = context.coordinator
         view.playbackGestureRecognizer.isEnabled = true
-        let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.doubleTapped))
-        doubleTap.numberOfTapsRequired = 2
-        view.addGestureRecognizer(doubleTap)
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tapped))
-        tap.require(toFail: doubleTap)
         view.addGestureRecognizer(tap)
         let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.panned(_:)))
         pan.delegate = context.coordinator
@@ -64,6 +59,7 @@ struct LivePhotoPlayer: UIViewRepresentable {
         private var playing = false
         private var suppressNextTap = false
         private var startPoint: CGPoint = .zero
+        private var lastTap: TimeInterval = 0
 
         func livePhotoView(_ livePhotoView: PHLivePhotoView, willBeginPlaybackWith playbackStyle: PHLivePhotoViewPlaybackStyle) {
             guard playbackStyle == .full else { return }
@@ -82,11 +78,14 @@ struct LivePhotoPlayer: UIViewRepresentable {
                 return
             }
             guard !playing else { return }
+            let now = CACurrentMediaTime()
+            if now - lastTap < 0.3 {
+                lastTap = 0
+                input.onDoubleTap()
+                return
+            }
+            lastTap = now
             input.onTap()
-        }
-
-        @objc func doubleTapped() {
-            input.onDoubleTap()
         }
 
         @objc func pinched(_ pinch: UIPinchGestureRecognizer) {
@@ -197,56 +196,121 @@ struct StillPhotoView: View {
     var image: UIImage
     var onSingleTap: () -> Void = {}
     var onDoubleTap: () -> Void = {}
-    @State private var singleTap: Task<Void, Never>?
+    @State private var lastTap: Date?
 
     var body: some View {
         Image(uiImage: image)
             .resizable()
             .scaledToFit()
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .onTapGesture(count: 2) {
-                singleTap?.cancel()
-                onDoubleTap()
-            }
-            .onTapGesture(count: 1) {
-                singleTap?.cancel()
-                singleTap = Task {
-                    try? await Task.sleep(for: .milliseconds(260))
-                    guard !Task.isCancelled else { return }
-                    onSingleTap()
+            .onTapGesture {
+                let now = Date()
+                if let lastTap, now.timeIntervalSince(lastTap) < 0.3 {
+                    self.lastTap = nil
+                    onDoubleTap()
+                    return
                 }
+                lastTap = now
+                onSingleTap()
             }
     }
 }
 
-struct StreamingVideoPlayer: UIViewControllerRepresentable {
+@Observable
+final class VideoPlayback {
+    var playing = false
+    var started = false
+    var current: Double = 0
+    var duration: Double = 0
+    private(set) var scrubbing = false
+    private var onBegin: () -> Void = {}
+    private var onSeek: (Double) -> Void = { _ in }
+    private var onSetPlaying: (Bool) -> Void = { _ in }
+
+    func bind(begin: @escaping () -> Void, seek: @escaping (Double) -> Void, setPlaying: @escaping (Bool) -> Void) {
+        onBegin = begin
+        onSeek = seek
+        onSetPlaying = setPlaying
+    }
+
+    func unbind() {
+        onBegin = {}
+        onSeek = { _ in }
+        onSetPlaying = { _ in }
+    }
+
+    func reset() {
+        playing = false
+        started = false
+        current = 0
+        duration = 0
+        scrubbing = false
+    }
+
+    func toggle() {
+        onSetPlaying(!playing)
+    }
+
+    func play() {
+        onSetPlaying(true)
+    }
+
+    func beginScrub() {
+        scrubbing = true
+        onBegin()
+    }
+
+    func scrub(to time: Double) {
+        guard scrubbing else { return }
+        current = time
+    }
+
+    func endScrub() {
+        onSeek(current)
+    }
+
+    func finishScrub() {
+        scrubbing = false
+    }
+
+    func apply(playing: Bool, time: Double, duration: Double) {
+        if duration.isFinite, duration > 0 {
+            self.duration = duration
+        }
+        guard !scrubbing else { return }
+        self.playing = playing
+        if playing { started = true }
+        guard time.isFinite else { return }
+        let upper = self.duration > 0 ? self.duration : time
+        current = min(max(time, 0), upper)
+    }
+}
+
+struct StreamingVideoPlayer: UIViewRepresentable {
     var url: URL
     var attempt: Int
     var poster: UIImage?
     var input: ViewerInput
+    var playback: VideoPlayback
     var onFailure: (String) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
     }
 
-    func makeUIViewController(context: Context) -> YunCePlayerController {
-        let controller = YunCePlayerController()
-        controller.showsPlaybackControls = true
-        controller.videoGravity = .resizeAspect
-        controller.allowsPictureInPicturePlayback = false
-        controller.updatesNowPlayingInfoCenter = false
-        context.coordinator.attach(to: controller)
-        return controller
+    func makeUIView(context: Context) -> PlayerSurface {
+        let view = PlayerSurface()
+        context.coordinator.attach(to: view)
+        return view
     }
 
-    func updateUIViewController(_ controller: YunCePlayerController, context: Context) {
+    func updateUIView(_ view: PlayerSurface, context: Context) {
         context.coordinator.parent = self
-        context.coordinator.attach(to: controller)
+        context.coordinator.attach(to: view)
     }
 
-    static func dismantleUIViewController(_ controller: YunCePlayerController, coordinator: Coordinator) {
-        controller.player?.pause()
+    static func dismantleUIView(_ view: PlayerSurface, coordinator: Coordinator) {
+        view.playerLayer.player?.pause()
         coordinator.invalidate()
     }
 
@@ -255,36 +319,43 @@ struct StreamingVideoPlayer: UIViewControllerRepresentable {
         private var loaded: URL?
         private var loadedAttempt = -1
         private var statusObs: NSKeyValueObservation?
-        private var timeObs: NSKeyValueObservation?
+        private var controlObs: NSKeyValueObservation?
+        private var tick: Any?
         private var posterView: UIImageView?
         private var startPoint: CGPoint = .zero
         private var reportedFailure = false
         private var hasStarted = false
         private var userPaused = false
+        private var holding = false
+        private var resumeAfterScrub = false
+        private var seekGeneration = 0
+        private var lastTap: TimeInterval = 0
+        private weak var surface: PlayerSurface?
         private weak var player: AVPlayer?
 
         init(_ parent: StreamingVideoPlayer) {
             self.parent = parent
         }
 
-        func attach(to controller: YunCePlayerController) {
-            installGestures(on: controller)
-            controller.onAppear = { [weak self] in
-                self?.requestAutoPlay()
-            }
+        func attach(to view: PlayerSurface) {
+            surface = view
+            installGestures(on: view)
+            bindPlayback()
             guard loaded != parent.url || loadedAttempt != parent.attempt else {
-                if posterView == nil {
-                    installPoster(parent.poster, on: controller)
-                } else if let poster = parent.poster {
-                    posterView?.image = poster
+                updatePoster(parent.poster, on: view, reset: false)
+                if player?.timeControlStatus != .playing {
+                    requestAutoPlay()
                 }
                 return
             }
+            releasePlayer()
             loaded = parent.url
             loadedAttempt = parent.attempt
             reportedFailure = false
             hasStarted = false
             userPaused = false
+            holding = false
+            resumeAfterScrub = false
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
             try? AVAudioSession.sharedInstance().setActive(true)
             let asset = AVURLAsset(url: parent.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
@@ -293,8 +364,8 @@ struct StreamingVideoPlayer: UIViewControllerRepresentable {
             let player = AVPlayer(playerItem: item)
             player.automaticallyWaitsToMinimizeStalling = false
             self.player = player
-            controller.player = player
-            installPoster(parent.poster, on: controller)
+            view.playerLayer.player = player
+            updatePoster(parent.poster, on: view, reset: true)
             statusObs = item.observe(\.status, options: [.new]) { [weak self] item, _ in
                 if item.status == .readyToPlay {
                     Task { @MainActor in self?.requestAutoPlay() }
@@ -308,19 +379,101 @@ struct StreamingVideoPlayer: UIViewControllerRepresentable {
                     self.parent.onFailure(message)
                 }
             }
-            timeObs = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
-                let status = player.timeControlStatus
+            controlObs = player.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
                 Task { @MainActor in
-                    guard let self else { return }
-                    if status == .playing {
-                        self.hasStarted = true
-                        self.posterView?.isHidden = true
-                    } else if status == .paused, self.hasStarted {
-                        self.userPaused = true
-                    }
+                    self?.noteControl()
                 }
             }
+            let interval = CMTime(seconds: 0.2, preferredTimescale: 600)
+            tick = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] _ in
+                self?.publish()
+            }
             requestAutoPlay()
+        }
+
+        private func bindPlayback() {
+            parent.playback.bind(
+                begin: { [weak self] in self?.beginScrub() },
+                seek: { [weak self] time in self?.seek(to: time) },
+                setPlaying: { [weak self] play in self?.setPlaying(play) }
+            )
+        }
+
+        private func beginScrub() {
+            seekGeneration += 1
+            if !holding {
+                resumeAfterScrub = player?.timeControlStatus == .playing
+            }
+            holding = true
+            player?.pause()
+        }
+
+        private func seek(to seconds: Double) {
+            seekGeneration += 1
+            let generation = seekGeneration
+            guard let player else {
+                holding = false
+                parent.playback.finishScrub()
+                return
+            }
+            let time = CMTime(seconds: max(seconds, 0), preferredTimescale: 600)
+            player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, self.seekGeneration == generation else { return }
+                    let resume = self.resumeAfterScrub
+                    self.resumeAfterScrub = false
+                    self.holding = false
+                    self.parent.playback.finishScrub()
+                    if resume {
+                        self.userPaused = false
+                        self.player?.playImmediately(atRate: 1)
+                    } else {
+                        self.userPaused = true
+                    }
+                    self.publish()
+                }
+            }
+        }
+
+        private func setPlaying(_ play: Bool) {
+            guard let player else { return }
+            if play {
+                userPaused = false
+                holding = false
+                let now = player.currentTime().seconds
+                let dur = player.currentItem?.duration.seconds ?? .nan
+                if now.isFinite, dur.isFinite, dur > 0, now >= dur - 0.15 {
+                    player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak player] _ in
+                        player?.playImmediately(atRate: 1)
+                    }
+                } else {
+                    player.playImmediately(atRate: 1)
+                }
+            } else {
+                userPaused = true
+                player.pause()
+            }
+        }
+
+        private func noteControl() {
+            guard let player else { return }
+            let status = player.timeControlStatus
+            if status == .playing {
+                hasStarted = true
+                posterView?.isHidden = true
+            } else if status == .paused, hasStarted, !holding {
+                userPaused = true
+            }
+            publish()
+        }
+
+        private func publish() {
+            guard let player else { return }
+            parent.playback.apply(
+                playing: player.timeControlStatus == .playing,
+                time: player.currentTime().seconds,
+                duration: player.currentItem?.duration.seconds ?? .nan
+            )
         }
 
         private func requestAutoPlay() {
@@ -329,53 +482,70 @@ struct StreamingVideoPlayer: UIViewControllerRepresentable {
         }
 
         func invalidate() {
+            releasePlayer()
+            parent.playback.unbind()
+        }
+
+        private func releasePlayer() {
             statusObs?.invalidate()
-            timeObs?.invalidate()
+            controlObs?.invalidate()
             statusObs = nil
-            timeObs = nil
+            controlObs = nil
+            if let tick, let player {
+                player.removeTimeObserver(tick)
+            }
+            tick = nil
+            player?.pause()
+            surface?.playerLayer.player = nil
+            player = nil
         }
 
-        private func installPoster(_ image: UIImage?, on controller: YunCePlayerController) {
-            posterView?.removeFromSuperview()
-            guard let image, let host = controller.contentOverlayView else { return }
-            let view = UIImageView(image: image)
-            view.contentMode = .scaleAspectFit
-            view.frame = host.bounds
-            view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            host.addSubview(view)
-            posterView = view
+        private func updatePoster(_ image: UIImage?, on view: PlayerSurface, reset: Bool) {
+            if reset {
+                posterView?.removeFromSuperview()
+                posterView = nil
+            }
+            if posterView == nil {
+                guard let image else { return }
+                let imageView = UIImageView(image: image)
+                imageView.contentMode = .scaleAspectFit
+                imageView.frame = view.bounds
+                imageView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                view.addSubview(imageView)
+                posterView = imageView
+            } else if let image {
+                posterView?.image = image
+            }
+            posterView?.isHidden = hasStarted
         }
 
-        private func installGestures(on controller: YunCePlayerController) {
-            guard !(controller.view.gestureRecognizers ?? []).contains(where: { $0.name == "yunce.pull" }) else { return }
+        private func installGestures(on view: PlayerSurface) {
+            guard !(view.gestureRecognizers ?? []).contains(where: { $0.name == "yunce.pull" }) else { return }
             let pan = UIPanGestureRecognizer(target: self, action: #selector(panned(_:)))
             pan.name = "yunce.pull"
             pan.delegate = self
             pan.cancelsTouchesInView = false
-            controller.view.addGestureRecognizer(pan)
+            view.addGestureRecognizer(pan)
             let pinch = UIPinchGestureRecognizer(target: self, action: #selector(pinched(_:)))
             pinch.name = "yunce.pinch"
             pinch.delegate = self
-            controller.view.addGestureRecognizer(pinch)
-            let doubleTap = UITapGestureRecognizer(target: self, action: #selector(doubleTapped))
-            doubleTap.numberOfTapsRequired = 2
-            doubleTap.name = "yunce.double"
-            doubleTap.cancelsTouchesInView = false
-            controller.view.addGestureRecognizer(doubleTap)
+            view.addGestureRecognizer(pinch)
             let tap = UITapGestureRecognizer(target: self, action: #selector(tapped))
             tap.name = "yunce.tap"
             tap.cancelsTouchesInView = false
             tap.delegate = self
-            tap.require(toFail: doubleTap)
-            controller.view.addGestureRecognizer(tap)
+            view.addGestureRecognizer(tap)
         }
 
         @objc private func tapped() {
+            let now = CACurrentMediaTime()
+            if now - lastTap < 0.3 {
+                lastTap = 0
+                parent.input.onDoubleTap()
+                return
+            }
+            lastTap = now
             parent.input.onTap()
-        }
-
-        @objc private func doubleTapped() {
-            parent.input.onDoubleTap()
         }
 
         @objc private func pinched(_ pinch: UIPinchGestureRecognizer) {
@@ -424,11 +594,28 @@ struct StreamingVideoPlayer: UIViewControllerRepresentable {
     }
 }
 
-final class YunCePlayerController: AVPlayerViewController {
-    var onAppear: (() -> Void)?
+final class PlayerSurface: UIView {
+    override static var layerClass: AnyClass { AVPlayerLayer.self }
 
-    override func viewDidAppear(_ animated: Bool) {
-        super.viewDidAppear(animated)
-        onAppear?()
+    var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        playerLayer.backgroundColor = UIColor.clear.cgColor
+        playerLayer.videoGravity = .resizeAspect
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        for subview in subviews {
+            subview.frame = bounds
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
     }
 }

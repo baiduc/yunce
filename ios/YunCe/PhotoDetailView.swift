@@ -26,6 +26,7 @@ struct PhotoDetailView: View {
     @State private var dragAxis = 0
     @State private var playbackAttempt = 0
     @State private var chromeVisible = true
+    @State private var playback = VideoPlayback()
 
     init(photo: CloudPhoto) {
         self.photo = photo
@@ -79,6 +80,21 @@ struct PhotoDetailView: View {
                 onPinch: applyPinch,
                 onPinchEnded: settleZoom
             ))
+            .overlay {
+                if showCenterPlay {
+                    Button {
+                        playback.play()
+                    } label: {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 22, weight: .bold))
+                            .foregroundStyle(Theme.ink)
+                            .offset(x: 2)
+                            .frame(width: 68, height: 68)
+                            .background(Theme.bg.opacity(0.72), in: Circle())
+                    }
+                    .accessibilityLabel("播放")
+                }
+            }
         }
         .background(Theme.bg.opacity(coverOpacity).ignoresSafeArea())
         .background(UnclippedScreen())
@@ -107,7 +123,8 @@ struct PhotoDetailView: View {
                 url: videoURL,
                 attempt: playbackAttempt,
                 poster: model.thumbnails.images[item.id],
-                input: viewerInput(reserveBottom: true, width: width),
+                input: viewerInput(reserveBottom: false, width: width),
+                playback: playback,
                 onFailure: { message in
                     failure = message
                     status = ""
@@ -130,7 +147,7 @@ struct PhotoDetailView: View {
     }
 
     private func toggleChrome() {
-        withAnimation(.easeInOut(duration: 0.2)) {
+        withAnimation(.easeOut(duration: 0.12)) {
             chromeVisible.toggle()
         }
     }
@@ -324,6 +341,10 @@ struct PhotoDetailView: View {
                     .foregroundStyle(Theme.muted)
             }
 
+            if item.kind == .video, videoURL != nil, failure == nil, status.isEmpty {
+                videoTransport
+            }
+
             HStack(spacing: 0) {
                 Spacer(minLength: 0)
                 Button(action: { Task { await save() } }) {
@@ -375,9 +396,67 @@ struct PhotoDetailView: View {
         }
     }
 
+    private var showCenterPlay: Bool {
+        item.kind == .video && videoURL != nil && failure == nil && playback.started && !playback.playing
+    }
+
+    private var videoTransport: some View {
+        let span = max(playback.duration, 0.01)
+        return HStack(spacing: 10) {
+            Button {
+                playback.toggle()
+            } label: {
+                Image(systemName: playback.playing ? "pause.fill" : "play.fill")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(Theme.ink)
+                    .offset(x: playback.playing ? 0 : 1)
+                    .frame(width: 36, height: 36)
+                    .background(Theme.elevated, in: Circle())
+            }
+            .accessibilityLabel(playback.playing ? "暂停" : "播放")
+            Text(clock(playback.current))
+                .font(.caption.weight(.medium).monospacedDigit())
+                .foregroundStyle(Theme.muted)
+                .frame(minWidth: 36, alignment: .trailing)
+            Slider(
+                value: Binding(
+                    get: { min(max(playback.current, 0), span) },
+                    set: { playback.scrub(to: $0) }
+                ),
+                in: 0...span,
+                onEditingChanged: { editing in
+                    if editing {
+                        playback.beginScrub()
+                    } else {
+                        playback.endScrub()
+                    }
+                }
+            )
+            .disabled(playback.duration <= 0)
+            .tint(Theme.ink)
+            Text(clock(playback.duration))
+                .font(.caption.weight(.medium).monospacedDigit())
+                .foregroundStyle(Theme.muted)
+                .frame(minWidth: 36, alignment: .leading)
+        }
+    }
+
+    private func clock(_ seconds: Double) -> String {
+        guard seconds.isFinite, seconds > 0 else { return "0:00" }
+        let total = Int(seconds.rounded(.down))
+        let hours = total / 3600
+        let minutes = (total % 3600) / 60
+        let secs = total % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, minutes, secs)
+        }
+        return String(format: "%d:%02d", minutes, secs)
+    }
+
     private func load() async {
         failure = nil
         notice = nil
+        playback.reset()
         let subject = item
         still = nil
         live = nil
