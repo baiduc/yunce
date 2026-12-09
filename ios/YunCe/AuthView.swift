@@ -21,7 +21,7 @@ struct ConnectView: View {
                 Text("云册")
                     .font(.system(size: 34, weight: .semibold, design: .serif))
                     .foregroundStyle(Theme.ink)
-                Text("可以扫电脑浏览器里云册页面上的二维码，也可以输入页面上列出的地址。电脑有多个地址时，手机会逐个试，连上能用的那个。")
+                Text("可以扫页面上的二维码，也可以直接填写地址。局域网和公网用同一种方式连接，手机会用第一个能连上的。")
                     .font(.subheadline)
                     .foregroundStyle(Theme.muted)
                     .fixedSize(horizontal: false, vertical: true)

@@ -1,0 +1,384 @@
+package com.yunce.photo.model
+
+import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+enum class PhotoKind(val wire: String, val title: String) {
+    Image("image", "照片"),
+    Live("live", "实况图"),
+    Video("video", "视频");
+
+    companion object {
+        fun from(wire: String): PhotoKind = entries.firstOrNull { it.wire == wire } ?: Image
+    }
+}
+
+enum class LibraryFilter(val title: String, val kindQuery: String?) {
+    All("全部", null),
+    Live("实况", "live"),
+    Image("照片", "image"),
+    Video("视频", "video"),
+}
+
+enum class MediaRole(val path: String) {
+    Thumbnail("thumbnail"),
+    Image("image"),
+    Video("video");
+
+    fun filename(photo: CloudPhoto): String = when (this) {
+        Thumbnail -> "thumb.jpg"
+        Image -> "image." + fileExt(photo.imageFilename, "jpg")
+        Video -> "video." + fileExt(photo.videoFilename, "mov")
+    }
+}
+
+fun fileExt(filename: String?, fallback: String): String {
+    val value = filename?.substringAfterLast('.', "")?.lowercase(Locale.US) ?: return fallback
+    if (!extPattern.matches(value)) return fallback
+    return value
+}
+
+private val extPattern = Regex("^[a-z0-9]{1,8}$")
+
+data class CloudPhoto(
+    val id: String,
+    val kind: PhotoKind,
+    val width: Int,
+    val height: Int,
+    val duration: Double?,
+    val takenAt: Long?,
+    val createdAt: Long,
+    val byteSize: Long,
+    val imageFilename: String?,
+    val videoFilename: String?,
+    val imageType: String?,
+    val videoType: String?,
+    val hasImage: Boolean,
+    val hasVideo: Boolean,
+    val contentId: String?,
+    val deduped: Boolean,
+    val latitude: Double?,
+    val longitude: Double?,
+) {
+    val displayDate: Long get() = takenAt ?: createdAt
+}
+
+data class PhotoPage(
+    val items: List<CloudPhoto>,
+    val total: Int,
+    val liveCount: Int,
+    val nextBefore: String?,
+)
+
+data class PhotoSection(
+    val day: Long,
+    val photos: List<CloudPhoto>,
+) {
+    val title: String get() = YunCeFormat.dayTitle(day)
+}
+
+data class UploadJob(
+    val id: String,
+    val localIdentifier: String,
+    val title: String,
+    val phase: String,
+    val progress: Double,
+    val error: String? = null,
+    val speedText: String = "",
+    val speedBytes: Double = 0.0,
+    val bytesSent: Long = 0,
+    val bytesExpected: Long = 0,
+)
+
+data class UploadLogLine(
+    val id: String,
+    val time: Long,
+    val message: String,
+)
+
+data class ExportBundle(
+    val directory: java.io.File,
+    val kind: PhotoKind,
+    val image: java.io.File?,
+    val video: java.io.File?,
+    val thumbnail: java.io.File?,
+    val imageFilename: String?,
+    val videoFilename: String?,
+    val imageType: String?,
+    val videoType: String?,
+    val width: Int,
+    val height: Int,
+    val duration: Double?,
+    val takenAt: Long?,
+    val contentId: String?,
+    val latitude: Double?,
+    val longitude: Double?,
+)
+
+object ServerUrl {
+    fun normalize(raw: String): String? {
+        var text = raw.trim()
+        if (text.isEmpty()) return null
+        if (!text.contains("://")) text = "http://$text"
+        val url = text.toHttpUrlOrNull() ?: return null
+        val scheme = url.scheme.lowercase(Locale.US)
+        if (scheme != "http" && scheme != "https") return null
+        if (url.host.isEmpty()) return null
+        return url.toString().trimEnd('/')
+    }
+
+    fun canonical(raw: String): String? = normalize(raw)
+
+    fun candidates(raw: String): List<String> {
+        val text = raw.trim()
+        if (text.isEmpty()) return emptyList()
+        val found = mutableListOf<String>()
+        val json = runCatching { JSONObject(text) }.getOrNull()
+        val urls = json?.optJSONArray("urls")
+        if (json != null && urls != null) {
+            for (index in 0 until urls.length()) {
+                val item = urls.optString(index)
+                if (item.isNotEmpty()) found += item
+            }
+        } else {
+            found += text.split(Regex("[\\s,，]+")).filter { it.isNotBlank() }
+        }
+        val seen = LinkedHashSet<String>()
+        for (item in found) {
+            val canonical = canonical(item) ?: continue
+            seen += canonical
+        }
+        return seen.toList()
+    }
+}
+
+private fun String.toHttpUrlOrNull() = okhttp3.HttpUrl.Companion.toHttpUrlOrNull(this)
+
+object YunCeFormat {
+    fun dayTitle(date: Long, now: Long = System.currentTimeMillis()): String {
+        if (startOfDay(date) == startOfDay(now)) return "今天"
+        val yesterday = Calendar.getInstance().apply { timeInMillis = now; add(Calendar.DATE, -1) }.timeInMillis
+        if (startOfDay(date) == startOfDay(yesterday)) return "昨天"
+        val pattern = if (yearOf(date) == yearOf(now)) "M月d日 EEEE" else "y年M月d日"
+        return SimpleDateFormat(pattern, Locale.CHINA).format(Date(date))
+    }
+
+    fun fullDate(date: Long, weekday: Boolean = false): String {
+        val pattern = if (weekday) "yyyy年M月d日 EEEE HH:mm" else "yyyy年M月d日 HH:mm"
+        return SimpleDateFormat(pattern, Locale.CHINA).format(Date(date))
+    }
+
+    fun duration(seconds: Double): String {
+        if (seconds < 60) return String.format(Locale.CHINA, "%.1f 秒", seconds)
+        val whole = seconds.roundToInt()
+        return String.format(Locale.US, "%d:%02d", whole / 60, whole % 60)
+    }
+
+    fun clock(date: Long): String {
+        val formatter = SimpleDateFormat("HH:mm:ss", Locale.US)
+        return formatter.format(Date(date))
+    }
+
+    fun videoClock(seconds: Double): String {
+        if (!seconds.isFinite() || seconds <= 0) return "0:00"
+        val total = seconds.toInt()
+        val hours = total / 3600
+        val minutes = (total % 3600) / 60
+        val secs = total % 60
+        return if (hours > 0) {
+            String.format(Locale.US, "%d:%02d:%02d", hours, minutes, secs)
+        } else {
+            String.format(Locale.US, "%d:%02d", minutes, secs)
+        }
+    }
+
+    fun speed(bytesPerSecond: Double): String {
+        if (!bytesPerSecond.isFinite() || bytesPerSecond <= 1) return "0 KB/秒"
+        return fileSize(bytesPerSecond.roundToInt().toLong()) + "/秒"
+    }
+
+    fun iso8601(date: Long): String {
+        val formatter = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
+        formatter.timeZone = TimeZone.getTimeZone("UTC")
+        return formatter.format(Date(date))
+    }
+
+    fun fileSize(bytes: Long): String {
+        val units = arrayOf("B", "KB", "MB", "GB", "TB")
+        var value = abs(bytes).toDouble()
+        var index = 0
+        while (value >= 1000 && index < units.lastIndex) {
+            value /= 1000.0
+            index += 1
+        }
+        if (index == 0) return "${abs(bytes)} B"
+        val number = if (value >= 10) {
+            String.format(Locale.US, "%.0f", value)
+        } else {
+            String.format(Locale.US, "%.1f", value)
+        }
+        return "$number ${units[index]}"
+    }
+
+    fun coordinateText(latitude: Double, longitude: Double): String {
+        val lat = if (latitude >= 0) {
+            String.format(Locale.US, "北纬 %.5f", latitude)
+        } else {
+            String.format(Locale.US, "南纬 %.5f", -latitude)
+        }
+        val lon = if (longitude >= 0) {
+            String.format(Locale.US, "东经 %.5f", longitude)
+        } else {
+            String.format(Locale.US, "西经 %.5f", -longitude)
+        }
+        return "$lat，$lon"
+    }
+}
+
+fun startOfDay(time: Long): Long {
+    val calendar = Calendar.getInstance()
+    calendar.timeInMillis = time
+    calendar.set(Calendar.HOUR_OF_DAY, 0)
+    calendar.set(Calendar.MINUTE, 0)
+    calendar.set(Calendar.SECOND, 0)
+    calendar.set(Calendar.MILLISECOND, 0)
+    return calendar.timeInMillis
+}
+
+private fun yearOf(time: Long): Int {
+    val calendar = Calendar.getInstance()
+    calendar.timeInMillis = time
+    return calendar.get(Calendar.YEAR)
+}
+
+fun List<CloudPhoto>.groupedByDay(): List<PhotoSection> {
+    val sections = mutableListOf<PhotoSection>()
+    var day = Long.MIN_VALUE
+    var bucket = mutableListOf<CloudPhoto>()
+    for (photo in this) {
+        val photoDay = startOfDay(photo.displayDate)
+        if (bucket.isNotEmpty() && photoDay == day) {
+            bucket.add(photo)
+        } else {
+            if (bucket.isNotEmpty()) sections.add(PhotoSection(day, bucket))
+            day = photoDay
+            bucket = mutableListOf(photo)
+        }
+    }
+    if (bucket.isNotEmpty()) sections.add(PhotoSection(day, bucket))
+    return sections
+}
+
+fun parseCloudPhoto(objectJson: JSONObject): CloudPhoto {
+    return CloudPhoto(
+        id = objectJson.getString("id"),
+        kind = PhotoKind.from(objectJson.optString("kind")),
+        width = objectJson.optInt("width"),
+        height = objectJson.optInt("height"),
+        duration = objectJson.optionalDouble("duration"),
+        takenAt = objectJson.optionalString("taken_at")?.let { parseIsoOrNull(it) },
+        createdAt = parseIso(objectJson.getString("created_at")),
+        byteSize = objectJson.optLong("byte_size"),
+        imageFilename = objectJson.optionalString("image_filename"),
+        videoFilename = objectJson.optionalString("video_filename"),
+        imageType = objectJson.optionalString("image_type"),
+        videoType = objectJson.optionalString("video_type"),
+        hasImage = objectJson.optBoolean("has_image"),
+        hasVideo = objectJson.optBoolean("has_video"),
+        contentId = objectJson.optionalString("content_id"),
+        deduped = objectJson.optBoolean("deduped", false),
+        latitude = objectJson.optionalDouble("latitude"),
+        longitude = objectJson.optionalDouble("longitude"),
+    )
+}
+
+fun parsePhotoPage(objectJson: JSONObject): PhotoPage {
+    val itemsJson = objectJson.optJSONArray("items")
+    val items = buildList {
+        if (itemsJson != null) {
+            for (index in 0 until itemsJson.length()) {
+                val item = itemsJson.optJSONObject(index) ?: continue
+                add(parseCloudPhoto(item))
+            }
+        }
+    }
+    return PhotoPage(
+        items = items,
+        total = objectJson.optInt("total"),
+        liveCount = objectJson.optInt("live_count"),
+        nextBefore = objectJson.optionalString("next_before"),
+    )
+}
+
+fun parseIso(value: String): Long {
+    return parseIsoOrNull(value) ?: throw ApiException.Decoding()
+}
+
+fun parseIsoOrNull(value: String): Long? {
+    val patterns = arrayOf(
+        "yyyy-MM-dd'T'HH:mm:ss'Z'",
+        "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+        "yyyy-MM-dd'T'HH:mm:ssX",
+        "yyyy-MM-dd'T'HH:mm:ss.SSSX",
+    )
+    for (pattern in patterns) {
+        try {
+            val formatter = SimpleDateFormat(pattern, Locale.US)
+            formatter.timeZone = TimeZone.getTimeZone("UTC")
+            return formatter.parse(value)?.time
+        } catch (_: Exception) {
+        }
+    }
+    return null
+}
+
+private fun JSONObject.optionalString(key: String): String? {
+    if (!has(key) || isNull(key)) return null
+    val value = optString(key)
+    return value.ifEmpty { null }
+}
+
+private fun JSONObject.optionalDouble(key: String): Double? {
+    if (!has(key) || isNull(key)) return null
+    val value = optDouble(key)
+    return if (value.isNaN()) null else value
+}
+
+sealed class ApiException(message: String) : Exception(message) {
+    class BadUrl : ApiException("服务器地址不正确。例如 http://192.168.1.8:8787")
+    class Server(val status: Int, message: String) : ApiException(message)
+    class Transport(message: String) : ApiException(message)
+    class Decoding : ApiException("服务器返回的数据无法识别")
+
+    companion object {
+        fun explain(body: String, status: Int): String {
+            val detail = runCatching { JSONObject(body).optString("detail") }.getOrNull()
+            if (!detail.isNullOrEmpty()) return detail
+            if (status == 413) return "文件太大"
+            return "服务器错误（$status）"
+        }
+
+        fun transport(error: Throwable): Transport {
+            val text = error.message.orEmpty()
+            val message = when {
+                text.contains("CLEARTEXT", ignoreCase = true) ->
+                    "这个地址被系统拦截了。同一 Wi-Fi 下的局域网 IP 可以用 http，公网地址需要 https。"
+                text.contains("timeout", ignoreCase = true) ||
+                    text.contains("Failed to connect", ignoreCase = true) ||
+                    text.contains("Unable to resolve", ignoreCase = true) ||
+                    text.contains("Network is unreachable", ignoreCase = true) ->
+                    "连不上服务器。请确认电脑已启动云册，手机和电脑在同一个 Wi-Fi，地址填电脑的局域网 IP，不要填 localhost。"
+                else -> text.ifEmpty { "连不上服务器。请确认电脑已启动云册，手机和电脑在同一个 Wi-Fi。" }
+            }
+            return Transport(message)
+        }
+    }
+}
+
+class ArchiveException(message: String) : Exception(message)

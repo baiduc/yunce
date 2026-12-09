@@ -482,22 +482,36 @@ def lan_urls(port: int) -> list[str]:
     return [f"http://{ip}:{port}" for ip in ipv4_addresses()]
 
 
+def public_urls() -> list[str]:
+    raw = os.environ.get("YUNCE_PUBLIC_URL", "").strip()
+    if not raw:
+        return []
+    if "://" not in raw:
+        raw = "http://" + raw
+    return [raw.rstrip("/")]
+
+
 def connect_payload() -> dict:
-    return {"service": "yunce", "urls": lan_urls(service_port())}
+    urls = lan_urls(service_port())
+    for url in public_urls():
+        if url not in urls:
+            urls.append(url)
+    return {"service": "yunce", "urls": urls}
 
 
 def print_banner() -> None:
     if os.environ.get("YUNCE_QUIET") == "1":
         return
-    urls = lan_urls(service_port())
-    lines = "\n".join(f"  {url}" for url in urls) or "  （没有发现局域网地址）"
+    urls = connect_payload()["urls"]
+    lines = "\n".join(f"  {url}" for url in urls) or "  （没有发现可用地址）"
     print(
         "\n云册服务器已启动\n"
         "在电脑浏览器打开 http://127.0.0.1:"
         f"{service_port()} ，用手机里的云册扫描页面上的二维码。\n"
-        "手机和电脑要在同一个 Wi-Fi。二维码里有下面这些地址，手机会逐个试到能连上的那个：\n"
+        "局域网和公网都可以。二维码里有下面这些地址，手机会用第一个能连上的：\n"
         f"{lines}\n"
-        "如果 Windows 弹出防火墙提示，请允许专用网络访问。\n",
+        "云服务器请设置 YUNCE_PUBLIC_URL，例如 http://公网IP:8787，并放行这个端口。\n"
+        "如果 Windows 弹出防火墙提示，请允许访问。\n",
         flush=True,
     )
 
@@ -538,10 +552,10 @@ def index():
     svg = qr.svg_inline(scale=7, border=2, dark="#12110f", light="#ffffff")
     if urls:
         items = "".join(f"<li><code>{escape(url)}</code></li>" for url in urls)
-        hint = "手机和电脑在同一个 Wi-Fi。电脑有多个地址时，手机会逐个试，用第一个能连上的。"
+        hint = "局域网和公网都可以。有多个地址时，手机会用第一个能连上的。"
     else:
-        items = "<li>没有发现局域网地址。请确认电脑已连上 Wi-Fi 或网线。</li>"
-        hint = "先让这台电脑连上手机所在的网络，然后刷新这个页面。"
+        items = "<li>没有发现可用地址。请确认这台机器已联网，或设置 YUNCE_PUBLIC_URL。</li>"
+        hint = "设置好地址后刷新这个页面。"
     page = f"""<!doctype html>
 <html lang="zh-CN">
 <meta charset="utf-8">

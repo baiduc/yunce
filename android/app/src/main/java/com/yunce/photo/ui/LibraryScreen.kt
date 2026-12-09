@@ -1,0 +1,424 @@
+package com.yunce.photo.ui
+
+import android.Manifest
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import com.yunce.photo.media.Access
+import kotlinx.coroutines.launch
+import com.yunce.photo.model.AppModel
+import com.yunce.photo.model.CloudPhoto
+import com.yunce.photo.model.LibraryFilter
+import com.yunce.photo.model.PhotoKind
+import com.yunce.photo.model.YunCeFormat
+import com.yunce.photo.model.groupedByDay
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@Composable
+fun LibraryScreen(model: AppModel) {
+    val colors = palette()
+    val context = LocalContext.current
+    var opened by remember { mutableStateOf<CloudPhoto?>(null) }
+    var showSettings by remember { mutableStateOf(false) }
+    var showUploads by remember { mutableStateOf(false) }
+    var showDenied by remember { mutableStateOf(false) }
+    var pendingDelete by remember { mutableStateOf<CloudPhoto?>(null) }
+    var openPicker by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val maxItems = remember {
+        if (Build.VERSION.SDK_INT >= 33) {
+            val limit = MediaStore.getPickImagesMaxLimit()
+            if (limit > 1) limit.coerceAtMost(100) else 2
+        } else {
+            50
+        }
+    }
+    val picker = remember { ActivityResultContracts.PickMultipleVisualMedia(maxItems) }
+    val pickLauncher = rememberLauncherForActivityResult(picker) { uris ->
+        if (uris.isNotEmpty()) model.enqueue(uris.map { it.toString() })
+    }
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) {
+        model.libraryLimited = Access.isLimited(context)
+        openPicker = true
+    }
+    LaunchedEffect(openPicker) {
+        if (!openPicker) return@LaunchedEffect
+        openPicker = false
+        pickLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+    }
+
+    if (opened != null) {
+        PhotoDetailScreen(model, opened!!) { opened = null }
+        return
+    }
+
+    Column(Modifier.fillMaxSize().safeDrawingPadding().background(colors.bg)) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 18.dp, top = 8.dp, bottom = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("云册", color = colors.ink, fontSize = 34.sp, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Serif)
+                Text(
+                    if (model.total == 0) "把自己的照片放在这里" else "${model.total} 张 · ${model.liveCount} 张实况",
+                    color = colors.muted,
+                    fontSize = 14.sp,
+                )
+            }
+            CircleIconButton(Icons.Filled.Add, "上传照片") {
+                val needed = Access.requestForUpload(context)
+                if (needed.isEmpty()) {
+                    model.libraryLimited = Access.isLimited(context)
+                    openPicker = true
+                } else {
+                    permissionLauncher.launch(needed)
+                }
+            }
+            Spacer(Modifier.size(8.dp))
+            CircleIconButton(Icons.Filled.Settings, "设置") { showSettings = true }
+        }
+        Row(
+            Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 18.dp, bottom = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            LibraryFilter.entries.forEach { item ->
+                val selected = model.filter == item
+                val labelColor = if (selected) colors.onLive else colors.ink
+                val bg = if (selected) colors.live else colors.bg
+                Row(
+                    Modifier
+                        .clip(CircleShape)
+                        .background(bg)
+                        .border(1.dp, if (selected) colors.live else colors.line, CircleShape)
+                        .combinedClickable(onClick = { model.setFilter(item) })
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (item == LibraryFilter.Live) {
+                        LiveMark(14.dp)
+                        Spacer(Modifier.size(5.dp))
+                    }
+                    Text(item.title, color = labelColor, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                }
+            }
+        }
+        if (model.libraryLimited) {
+            Text(
+                "当前只能上传你允许访问的照片。实况图若选不到，请在系统设置里允许云册访问所有照片。",
+                color = colors.muted,
+                fontSize = 13.sp,
+                modifier = Modifier.padding(horizontal = 18.dp, bottom = 10.dp),
+            )
+        }
+        Box(Modifier.weight(1f)) {
+            when {
+                model.isLoading && model.photos.isEmpty() -> {
+                    CircularProgressIndicator(Modifier.align(Alignment.Center), color = colors.live)
+                }
+                model.photos.isEmpty() -> {
+                    PullToRefreshBox(
+                        isRefreshing = model.isLoading,
+                        onRefresh = { scope.launch { model.reload() } },
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
+                        EmptyLibrary(model)
+                    }
+                }
+                else -> {
+                    val sections = model.photos.groupedByDay()
+                    PullToRefreshBox(
+                        isRefreshing = model.isLoading,
+                        onRefresh = { scope.launch { model.reload() } },
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
+                        LibraryGrid(model, sections, onOpen = { opened = it }, onDelete = { pendingDelete = it })
+                    }
+                }
+            }
+        }
+        if (model.uploads.isNotEmpty()) {
+            UploadBar(model) { showUploads = true }
+        }
+    }
+
+    if (showSettings) SettingsScreen(model) { showSettings = false }
+    if (showUploads) UploadQueueScreen(model) { showUploads = false }
+    if (pendingDelete != null) {
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text("从云册删除？") },
+            text = { Text("只从云册删除，手机相册里的原图还在。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    val photo = pendingDelete
+                    pendingDelete = null
+                    if (photo != null) {
+                        scope.launch {
+                            try {
+                                model.delete(photo)
+                            } catch (error: Exception) {
+                                model.banner = error.message
+                            }
+                        }
+                    }
+                }) { Text("删除") }
+            },
+            dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text("取消") } },
+        )
+    }
+    if (showDenied) {
+        AlertDialog(
+            onDismissRequest = { showDenied = false },
+            title = { Text("需要相册权限") },
+            text = { Text("实况图要连同原始视频一起上传，需要读取相册里的原文件。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showDenied = false
+                    context.startActivity(
+                        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                            data = Uri.fromParts("package", context.packageName, null)
+                        },
+                    )
+                }) { Text("去设置") }
+            },
+            dismissButton = { TextButton(onClick = { showDenied = false }) { Text("取消") } },
+        )
+    }
+
+}
+
+@Composable
+private fun EmptyLibrary(model: AppModel) {
+    val colors = palette()
+    val title = when (model.filter) {
+        LibraryFilter.All -> "相册还是空的"
+        LibraryFilter.Live -> "还没有实况图"
+        LibraryFilter.Image -> "还没有照片"
+        LibraryFilter.Video -> "还没有视频"
+    }
+    val message = when (model.filter) {
+        LibraryFilter.All -> "从手机相册上传。实况图会保持可以按住播放。"
+        LibraryFilter.Live -> "上传时选一张动态照片，或一张带实况标记的照片。"
+        LibraryFilter.Image, LibraryFilter.Video -> "这个分类里还没有内容。"
+    }
+    Column(
+        Modifier.fillMaxSize().padding(top = 72.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        LiveMark(54.dp)
+        Spacer(Modifier.height(14.dp))
+        Text(title, color = colors.ink, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+        Text(message, color = colors.muted, fontSize = 14.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(horizontal = 36.dp, vertical = 8.dp))
+        if (model.banner != null) {
+            Text(model.banner!!, color = colors.danger, fontSize = 13.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(horizontal = 28.dp))
+        }
+    }
+}
+
+@Composable
+private fun LibraryGrid(
+    model: AppModel,
+    sections: List<com.yunce.photo.model.PhotoSection>,
+    onOpen: (CloudPhoto) -> Unit,
+    onDelete: (CloudPhoto) -> Unit,
+) {
+    val colors = palette()
+    BoxWithGrid { columns ->
+        LazyVerticalGrid(columns = GridCells.Fixed(columns), modifier = Modifier.fillMaxSize()) {
+            sections.forEach { section ->
+                item(key = "day-${section.day}", span = { GridItemSpan(columns) }) {
+                    Text(
+                        section.title,
+                        color = colors.ink,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp),
+                    )
+                }
+                items(section.photos.size, key = { section.photos[it].id }) { index ->
+                    val photo = section.photos[index]
+                    PhotoCell(model, photo, onOpen, onDelete)
+                }
+            }
+            if (model.nextBefore != null) {
+                item(key = "more", span = { GridItemSpan(columns) }) {
+                    Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(color = colors.live, modifier = Modifier.size(28.dp))
+                    }
+                    LaunchedEffect(model.photos.size) { model.loadMore() }
+                }
+            }
+            if (model.banner != null) {
+                item(key = "banner", span = { GridItemSpan(columns) }) {
+                    Text(model.banner!!, color = colors.danger, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BoxWithGrid(content: @Composable (Int) -> Unit) {
+    androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize()) {
+        val columns = (maxWidth / 108.dp).toInt().coerceAtLeast(3)
+        content(columns)
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun PhotoCell(
+    model: AppModel,
+    photo: CloudPhoto,
+    onOpen: (CloudPhoto) -> Unit,
+    onDelete: (CloudPhoto) -> Unit,
+) {
+    val colors = palette()
+    var menu by remember { mutableStateOf(false) }
+    LaunchedEffect(photo.id) { model.loadThumb(photo.id) }
+    Box(
+        Modifier
+            .padding(1.dp)
+            .aspectRatio(1f)
+            .combinedClickable(onClick = { onOpen(photo) }, onLongClick = { menu = true }),
+    ) {
+        val image = model.thumbnails.images[photo.id]
+        if (image != null) {
+            Image(image, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+        } else {
+            Box(Modifier.fillMaxSize().background(colors.elevated))
+        }
+        if (photo.kind == PhotoKind.Live || photo.kind == PhotoKind.Video) {
+            Box(
+                Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(6.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(colors.bg.copy(alpha = 0.82f))
+                    .padding(5.dp),
+            ) {
+                if (photo.kind == PhotoKind.Live) LiveMark(12.dp) else Icon(Icons.Filled.PlayArrow, null, tint = colors.ink, modifier = Modifier.size(12.dp))
+            }
+        }
+    }
+    if (menu) {
+        AlertDialog(
+            onDismissRequest = { menu = false },
+            title = { Text(photo.kind.title) },
+            text = { Text(YunCeFormat.fullDate(photo.displayDate)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    menu = false
+                    onOpen(photo)
+                }) { Text("查看") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    menu = false
+                    onDelete(photo)
+                }) { Text("删除") }
+            },
+        )
+    }
+}
+
+@Composable
+private fun UploadBar(model: AppModel, onClick: () -> Unit) {
+    val colors = palette()
+    val running = model.uploads.filter { model.isRunning(it.id) }
+    val speed = when {
+        running.size == 1 -> running[0].speedText.ifEmpty { null }
+        running.isNotEmpty() -> {
+            val rate = running.sumOf { it.speedBytes }
+            if (running.any { it.phase == "正在上传" } || rate > 1) YunCeFormat.speed(rate) else null
+        }
+        else -> null
+    }
+    val status = when {
+        model.runningCount() > 1 -> "同时上传 ${model.runningCount()} 项"
+        model.activeJob() != null -> {
+            val active = model.activeJob()!!
+            "${active.title} · ${active.phase}"
+        }
+        model.waitingCount() > 0 -> "${model.waitingCount()} 项等待上传"
+        model.uploads.any { it.error != null } -> "${model.uploads.count { it.error != null }} 项失败"
+        else -> "查看上传进度"
+    }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .background(colors.bg)
+            .combinedClickable(onClick = onClick)
+            .padding(horizontal = 18.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text("上传任务", color = colors.ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            Text(status, color = colors.muted, fontSize = 12.sp, maxLines = 1)
+        }
+        if (speed != null) {
+            Text(speed, color = colors.live, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        }
+        Icon(Icons.Filled.KeyboardArrowRight, contentDescription = null, tint = colors.muted)
+    }
+}

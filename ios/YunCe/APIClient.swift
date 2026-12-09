@@ -16,9 +16,9 @@ enum APIError: LocalizedError {
         case .transport(let error):
             switch error.code {
             case .appTransportSecurityRequiresSecureConnection:
-                return "这个地址被系统拦截了。同一 Wi-Fi 下的局域网 IP 可以用 http，公网地址需要 https。"
+                return "这个地址被系统拦截了。请安装最新的云册后再连接。"
             case .notConnectedToInternet, .cannotConnectToHost, .networkConnectionLost, .timedOut, .cannotFindHost, .dnsLookupFailed:
-                return "连不上服务器。请确认电脑已启动云册，手机和电脑在同一个 Wi-Fi，地址填电脑的局域网 IP，不要填 localhost。"
+                return "连不上服务器。请确认云册已启动。局域网要在同一个网络；公网要放行这个端口。不要填 localhost。"
             default:
                 return error.localizedDescription
             }

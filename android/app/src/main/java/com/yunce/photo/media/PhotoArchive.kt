@@ -1,0 +1,579 @@
+package com.yunce.photo.media
+
+import android.content.ContentValues
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import android.provider.OpenableColumns
+import androidx.exifinterface.media.ExifInterface
+import com.yunce.photo.model.ArchiveException
+import com.yunce.photo.model.CloudPhoto
+import com.yunce.photo.model.ExportBundle
+import com.yunce.photo.model.PhotoKind
+import java.io.File
+import java.io.FileOutputStream
+import java.io.RandomAccessFile
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+import kotlin.math.roundToInt
+
+object PhotoArchive {
+    fun previewTitle(context: Context, uri: Uri): String {
+        val name = displayName(context, uri)
+        if (!name.isNullOrEmpty()) return name
+        val mime = context.contentResolver.getType(uri).orEmpty()
+        return if (mime.startsWith("video/")) "视频" else "照片"
+    }
+
+    fun export(
+        context: Context,
+        uri: Uri,
+        progress: (String, Double) -> Unit,
+    ): ExportBundle {
+        val directory = File(context.cacheDir, "YunCeExport/${UUID.randomUUID()}")
+        directory.mkdirs()
+        try {
+            val hintedName = displayName(context, uri)
+            val hintedMime = context.contentResolver.getType(uri).orEmpty()
+            val original = File(directory, "source.bin")
+            val phase = if (hintedMime.startsWith("video/")) "正在导出视频" else "正在导出照片"
+            copyUri(context, uri, original, phase, 0.05, 0.82, progress)
+            if (original.length() <= 0) throw ArchiveException("原文件是空的，已取消上传。")
+
+            val mime = when {
+                hintedMime.startsWith("video/") || MotionPhoto.isMp4(original) && !MotionPhoto.isHeif(original) && !MotionPhoto.isJpeg(original) ->
+                    hintedMime.ifEmpty { "video/mp4" }
+                MotionPhoto.isHeif(original) -> "image/heic"
+                MotionPhoto.isJpeg(original) -> hintedMime.ifEmpty { "image/jpeg" }
+                hintedMime.startsWith("image/") -> hintedMime
+                else -> hintedMime.ifEmpty { "application/octet-stream" }
+            }
+            val isVideo = mime.startsWith("video/") && !MotionPhoto.isHeif(original)
+
+            var image: File? = null
+            var video: File? = null
+            var imageName: String? = null
+            var videoName: String? = null
+            var imageType: String? = null
+            var videoType: String? = null
+            var contentId: String? = null
+            val kind: PhotoKind
+
+            if (isVideo) {
+                kind = PhotoKind.Video
+                val name = safeName(hintedName, "video.mp4")
+                val dest = File(directory, name)
+                if (original != dest) original.renameTo(dest)
+                video = if (dest.exists()) dest else original
+                videoName = video.name
+                videoType = mime.ifEmpty { "video/mp4" }
+            } else {
+                val span = MotionPhoto.spanOf(original)
+                if (span != null) {
+                    kind = PhotoKind.Live
+                    progress("正在导出静图", 0.84)
+                    val stillName = safeName(hintedName, "photo.jpg")
+                    val still = File(directory, stillName)
+                    copyRange(original, 0, span.start, still)
+                    var movieName = stillName.substringBeforeLast('.') + ".mp4"
+                    if (movieName == stillName) movieName = "paired.mp4"
+                    progress("正在导出实况视频", 0.9)
+                    val movie = File(directory, movieName)
+                    copyRange(original, span.start, original.length(), movie)
+                    if (still.length() <= 0 || movie.length() <= 0) {
+                        throw ArchiveException("没有取到实况图的配套视频。")
+                    }
+                    original.delete()
+                    image = still
+                    video = movie
+                    imageName = still.name
+                    videoName = movie.name
+                    imageType = if (MotionPhoto.isJpeg(still)) "image/jpeg" else if (MotionPhoto.isHeif(still)) "image/heic" else mime.ifEmpty { "image/jpeg" }
+                    videoType = "video/mp4"
+                    contentId = span.presentationUs.takeIf { it > 0 }?.toString()
+                } else {
+                    kind = PhotoKind.Image
+                    val fallback = if (MotionPhoto.isHeif(original)) "photo.heic" else "photo.jpg"
+                    val name = safeName(hintedName, fallback)
+                    val dest = File(directory, name)
+                    if (original.name != dest.name && original.renameTo(dest)) {
+                        image = dest
+                    } else {
+                        image = original
+                    }
+                    imageName = image.name
+                    imageType = when {
+                        MotionPhoto.isJpeg(image) -> "image/jpeg"
+                        MotionPhoto.isHeif(image) -> "image/heic"
+                        mime.startsWith("image/") -> mime
+                        else -> "image/jpeg"
+                    }
+                }
+            }
+
+            if (image != null && image.length() <= 0) throw ArchiveException("原文件是空的，已取消上传。")
+            if (video != null && video.length() <= 0) throw ArchiveException("原文件是空的，已取消上传。")
+
+            val located = readLocation(image, video)
+            val taken = readTakenAt(context, uri, image) 
+            val videoMeta = video?.let { readVideoMeta(it) }
+            val imageSize = image?.let { readImageSize(it) }
+            val width: Int
+            val height: Int
+            if (kind == PhotoKind.Video) {
+                width = videoMeta?.width ?: 0
+                height = videoMeta?.height ?: 0
+            } else {
+                width = imageSize?.first ?: videoMeta?.width ?: 0
+                height = imageSize?.second ?: videoMeta?.height ?: 0
+            }
+            val duration = videoMeta?.durationSeconds
+
+            var thumbnail: File? = null
+            val originalSize = when (kind) {
+                PhotoKind.Video -> video?.length() ?: 0
+                else -> image?.length() ?: 0
+            }
+            if (originalSize >= 300 * 1024) {
+                progress("正在生成预览", 0.94)
+                val thumb = File(directory, "thumbnail.jpg")
+                if (writeThumbnail(image, video, kind, thumb)) thumbnail = thumb
+            }
+            progress("正在准备上传", 1.0)
+            return ExportBundle(
+                directory = directory,
+                kind = kind,
+                image = image,
+                video = video,
+                thumbnail = thumbnail,
+                imageFilename = imageName,
+                videoFilename = videoName,
+                imageType = imageType,
+                videoType = videoType,
+                width = width,
+                height = height,
+                duration = duration,
+                takenAt = taken,
+                contentId = contentId,
+                latitude = located?.first,
+                longitude = located?.second,
+            )
+        } catch (error: Exception) {
+            directory.deleteRecursively()
+            throw error
+        }
+    }
+
+    fun save(context: Context, photo: CloudPhoto, image: File?, video: File?) {
+        when (photo.kind) {
+            PhotoKind.Image -> {
+                val file = image ?: throw ArchiveException("没有读到照片原文件。")
+                insert(
+                    context = context,
+                    source = file,
+                    displayName = safeName(photo.imageFilename, "云册.jpg"),
+                    mime = photo.imageType ?: "image/jpeg",
+                    video = false,
+                    takenAt = photo.takenAt ?: photo.createdAt,
+                    latitude = photo.latitude,
+                    longitude = photo.longitude,
+                )
+            }
+            PhotoKind.Video -> {
+                val file = video ?: throw ArchiveException("没有读到照片原文件。")
+                insert(
+                    context = context,
+                    source = file,
+                    displayName = safeName(photo.videoFilename, "云册.mp4"),
+                    mime = photo.videoType ?: "video/mp4",
+                    video = true,
+                    takenAt = photo.takenAt ?: photo.createdAt,
+                    latitude = photo.latitude,
+                    longitude = photo.longitude,
+                )
+            }
+            PhotoKind.Live -> {
+                val still = image ?: throw ArchiveException("没有读到照片原文件。")
+                val movie = video ?: throw ArchiveException("没有取到实况图的配套视频。")
+                val work = File(context.cacheDir, "YunCeExport/save-${UUID.randomUUID()}")
+                work.mkdirs()
+                try {
+                    val jpeg = File(work, "still.jpg")
+                    if (MotionPhoto.isJpeg(still)) {
+                        still.copyTo(jpeg, overwrite = true)
+                    } else {
+                        MotionPhoto.decodeToJpeg(still, jpeg)
+                    }
+                    stampExif(jpeg, photo)
+                    val mp4 = File(work, "paired.mp4")
+                    if (MotionPhoto.isMp4(movie)) {
+                        movie.copyTo(mp4, overwrite = true)
+                    } else if (!MotionPhoto.remuxMp4(movie, mp4)) {
+                        insert(
+                            context, still, safeName(photo.imageFilename, "云册.jpg"),
+                            photo.imageType ?: "image/jpeg", false,
+                            photo.takenAt ?: photo.createdAt, photo.latitude, photo.longitude,
+                        )
+                        insert(
+                            context, movie, safeName(photo.videoFilename, "云册.mov"),
+                            photo.videoType ?: "video/mp4", true,
+                            photo.takenAt ?: photo.createdAt, photo.latitude, photo.longitude,
+                        )
+                        throw ArchiveException("已把静图和视频分别保存到相册。这台手机没法把它们封装成动态照片。")
+                    }
+                    val motion = File(work, "motion.jpg")
+                    val timestamp = photo.contentId?.toLongOrNull() ?: 0L
+                    MotionPhoto.write(jpeg, mp4, motion, timestamp)
+                    val name = safeName(photo.imageFilename, "云册.jpg").let { raw ->
+                        val stem = raw.substringBeforeLast('.', raw)
+                        "$stem.jpg"
+                    }
+                    insert(
+                        context, motion, name, "image/jpeg", false,
+                        photo.takenAt ?: photo.createdAt, photo.latitude, photo.longitude,
+                        rewriteExif = false,
+                    )
+                } finally {
+                    work.deleteRecursively()
+                }
+            }
+        }
+    }
+
+    private fun copyUri(
+        context: Context,
+        uri: Uri,
+        dest: File,
+        phase: String,
+        start: Double,
+        end: Double,
+        progress: (String, Double) -> Unit,
+    ) {
+        val length = contentLength(context, uri)
+        progress(phase, start)
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            dest.outputStream().use { output ->
+                val buffer = ByteArray(1024 * 1024)
+                var sent = 0L
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    output.write(buffer, 0, read)
+                    sent += read
+                    if (length > 0) {
+                        val fraction = (sent.toDouble() / length).coerceIn(0.0, 1.0)
+                        progress(phase, start + (end - start) * fraction)
+                    }
+                }
+            }
+        } ?: throw ArchiveException("在相册里找不到这张照片。请允许云册访问照片后再试。")
+    }
+
+    private fun copyRange(source: File, start: Long, end: Long, dest: File) {
+        RandomAccessFile(source, "r").use { input ->
+            FileOutputStream(dest).use { output ->
+                input.seek(start)
+                val buffer = ByteArray(1024 * 1024)
+                var left = end - start
+                while (left > 0) {
+                    val read = input.read(buffer, 0, minOf(buffer.size.toLong(), left).toInt())
+                    if (read <= 0) break
+                    output.write(buffer, 0, read)
+                    left -= read
+                }
+            }
+        }
+    }
+
+    private fun contentLength(context: Context, uri: Uri): Long {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val index = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (index >= 0 && !cursor.isNull(index)) return cursor.getLong(index)
+            }
+        }
+        return -1
+    }
+
+    private fun displayName(context: Context, uri: Uri): String? {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (index >= 0) return cursor.getString(index)
+            }
+        }
+        return null
+    }
+
+    private fun safeName(raw: String?, fallback: String): String {
+        val name = raw?.substringAfterLast('/')?.substringAfterLast('\\')?.trim().orEmpty()
+        if (name.isEmpty() || name == "." || name == "..") return fallback
+        return name.replace("/", "_").replace(":", "_")
+    }
+
+    private data class VideoMeta(val width: Int, val height: Int, val durationSeconds: Double?)
+
+    private fun readVideoMeta(file: File): VideoMeta? {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(file.absolutePath)
+            val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+            var width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+            var height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+            val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+            if (rotation == 90 || rotation == 270) {
+                val swap = width
+                width = height
+                height = swap
+            }
+            VideoMeta(width, height, durationMs?.let { it / 1000.0 })
+        } catch (_: Exception) {
+            null
+        } finally {
+            retriever.release()
+        }
+    }
+
+    private fun readImageSize(file: File): Pair<Int, Int>? {
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.path, options)
+        var width = options.outWidth
+        var height = options.outHeight
+        if (width <= 0 || height <= 0) {
+            try {
+                val exif = ExifInterface(file)
+                width = exif.getAttributeInt(ExifInterface.TAG_IMAGE_WIDTH, 0)
+                height = exif.getAttributeInt(ExifInterface.TAG_IMAGE_LENGTH, 0)
+            } catch (_: Exception) {
+            }
+        }
+        if (width <= 0 || height <= 0) return null
+        val orientation = try {
+            ExifInterface(file).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+        } catch (_: Exception) {
+            ExifInterface.ORIENTATION_NORMAL
+        }
+        if (orientation == ExifInterface.ORIENTATION_ROTATE_90 || orientation == ExifInterface.ORIENTATION_ROTATE_270) {
+            return height to width
+        }
+        return width to height
+    }
+
+    private fun readTakenAt(context: Context, uri: Uri, image: File?): Long? {
+        val columns = arrayOf(MediaStore.MediaColumns.DATE_TAKEN)
+        try {
+            context.contentResolver.query(uri, columns, null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val index = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_TAKEN)
+                    if (index >= 0 && !cursor.isNull(index)) {
+                        val value = cursor.getLong(index)
+                        if (value > 0) return value
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        if (image == null) return null
+        return try {
+            val exif = ExifInterface(image)
+            val text = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)
+                ?: exif.getAttribute(ExifInterface.TAG_DATETIME)
+            if (text.isNullOrEmpty()) null else {
+                SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).parse(text)?.time
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun readLocation(image: File?, video: File?): Pair<Double, Double>? {
+        if (image != null) {
+            try {
+                val exif = ExifInterface(image)
+                val latLong = exif.latLong
+                if (latLong != null && valid(latLong[0], latLong[1])) return latLong[0] to latLong[1]
+            } catch (_: Exception) {
+            }
+        }
+        if (video != null) {
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(video.absolutePath)
+                val raw = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_LOCATION)
+                val parsed = raw?.let { iso6709(it) }
+                if (parsed != null) return parsed
+            } catch (_: Exception) {
+            } finally {
+                retriever.release()
+            }
+        }
+        return null
+    }
+
+    private fun iso6709(raw: String): Pair<Double, Double>? {
+        val match = Regex("""^([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)""").find(raw.trim()) ?: return null
+        val latitude = match.groupValues[1].toDoubleOrNull() ?: return null
+        val longitude = match.groupValues[2].toDoubleOrNull() ?: return null
+        if (!valid(latitude, longitude)) return null
+        return latitude to longitude
+    }
+
+    private fun valid(latitude: Double, longitude: Double): Boolean {
+        return latitude in -90.0..90.0 && longitude in -180.0..180.0
+    }
+
+    private fun writeThumbnail(image: File?, video: File?, kind: PhotoKind, dest: File): Boolean {
+        val bitmap = if (kind == PhotoKind.Video && video != null) {
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(video.absolutePath)
+                retriever.getFrameAtTime(-1)
+            } catch (_: Exception) {
+                null
+            } finally {
+                retriever.release()
+            }
+        } else {
+            val file = image ?: return false
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.path, bounds)
+            var sample = 1
+            while (bounds.outWidth / sample > 960 || bounds.outHeight / sample > 960) sample *= 2
+            val options = BitmapFactory.Options().apply { inSampleSize = sample }
+            BitmapFactory.decodeFile(file.path, options)
+        } ?: return false
+        return try {
+            dest.outputStream().use { bitmap.compress(Bitmap.CompressFormat.JPEG, 82, it) }
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    private fun stampExif(jpeg: File, photo: CloudPhoto) {
+        try {
+            val exif = ExifInterface(jpeg)
+            if (photo.latitude != null && photo.longitude != null) {
+                exif.setLatLong(photo.latitude, photo.longitude)
+            }
+            val taken = photo.takenAt ?: photo.createdAt
+            val text = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(Date(taken))
+            exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, text)
+            exif.saveAttributes()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun insert(
+        context: Context,
+        source: File,
+        displayName: String,
+        mime: String,
+        video: Boolean,
+        takenAt: Long?,
+        latitude: Double?,
+        longitude: Double?,
+        rewriteExif: Boolean = true,
+    ) {
+        val resolver = context.contentResolver
+        val collection = if (video) {
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        } else {
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        }
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+            put(MediaStore.MediaColumns.MIME_TYPE, mime)
+            if (takenAt != null) put(MediaStore.MediaColumns.DATE_TAKEN, takenAt)
+            if (Build.VERSION.SDK_INT >= 29) {
+                val folder = if (video) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "$folder/云册")
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            } else {
+                val root = Environment.getExternalStoragePublicDirectory(
+                    if (video) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES,
+                )
+                val dir = File(root, "云册")
+                if (!dir.exists() && !dir.mkdirs()) {
+                    throw ArchiveException("保存到相册失败：没有写入相册的权限")
+                }
+                put(MediaStore.MediaColumns.DATA, File(dir, displayName).absolutePath)
+            }
+        }
+        val uri = try {
+            resolver.insert(collection, values)
+        } catch (error: Exception) {
+            throw ArchiveException("保存到相册失败：${error.message ?: "没有写入相册的权限"}")
+        } ?: throw ArchiveException("保存到相册失败：没有写入相册的权限")
+        try {
+            resolver.openOutputStream(uri)?.use { output ->
+                source.inputStream().use { it.copyTo(output) }
+            } ?: throw ArchiveException("保存到相册失败：没有写入相册的权限")
+            if (rewriteExif && !video && latitude != null && longitude != null) {
+                try {
+                    resolver.openFileDescriptor(uri, "rw")?.use { descriptor ->
+                        val exif = ExifInterface(descriptor.fileDescriptor)
+                        exif.setLatLong(latitude, longitude)
+                        exif.saveAttributes()
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            if (Build.VERSION.SDK_INT >= 29) {
+                val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+                resolver.update(uri, done, null, null)
+            }
+        } catch (error: ArchiveException) {
+            resolver.delete(uri, null, null)
+            throw error
+        } catch (error: Exception) {
+            resolver.delete(uri, null, null)
+            throw ArchiveException("保存到相册失败：${error.message ?: "没有写入相册的权限"}")
+        }
+    }
+}
+
+fun decodePreview(file: File, maxSide: Int): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(file.path, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+        if (Build.VERSION.SDK_INT >= 28) {
+            return try {
+                val source = ImageDecoderSource(file)
+                source.decode(maxSide)
+            } catch (_: Exception) {
+                null
+            }
+        }
+        return null
+    }
+    var sample = 1
+    while (bounds.outWidth / sample > maxSide * 2 || bounds.outHeight / sample > maxSide * 2) sample *= 2
+    val options = BitmapFactory.Options().apply { inSampleSize = sample.coerceAtLeast(1) }
+    return BitmapFactory.decodeFile(file.path, options)
+}
+
+private class ImageDecoderSource(val file: File) {
+    fun decode(maxSide: Int): Bitmap {
+        val source = android.graphics.ImageDecoder.createSource(file)
+        return android.graphics.ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+            decoder.allocator = android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
+            val width = info.size.width
+            val height = info.size.height
+            val longest = maxOf(width, height)
+            if (longest > maxSide) {
+                val scale = maxSide.toDouble() / longest
+                decoder.setTargetSize(
+                    (width * scale).roundToInt().coerceAtLeast(1),
+                    (height * scale).roundToInt().coerceAtLeast(1),
+                )
+            }
+        }
+    }
+}

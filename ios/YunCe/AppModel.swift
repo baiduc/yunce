@@ -159,21 +159,35 @@ final class AppModel {
         }
         connecting = true
         defer { connecting = false }
-        for url in urls {
-            let label = ServerURL.canonical(url.absoluteString) ?? url.absoluteString
-            linking = label
-            if await client.probe(base: url) {
-                serverURL = label
-                defaults.set(label, forKey: Keys.server)
-                linking = nil
-                phase = .library
-                await reload()
-                return nil
+        linking = urls
+            .map { ServerURL.canonical($0.absoluteString) ?? $0.absoluteString }
+            .joined(separator: "\n")
+        let client = self.client
+        let winner: URL? = await withTaskGroup(of: URL?.self) { group in
+            for url in urls {
+                group.addTask {
+                    await client.probe(base: url) ? url : nil
+                }
             }
+            for await found in group {
+                if let found {
+                    group.cancelAll()
+                    return found
+                }
+            }
+            return nil
         }
         linking = nil
-        let count = urls.count
-        return "试过 \(count) 个地址，都连不上。确认电脑上的云册已启动，手机和电脑在同一个 Wi-Fi。"
+        guard let winner else {
+            let count = urls.count
+            return "试过 \(count) 个地址，都连不上。请确认云册已启动。局域网要在同一个网络；公网要放行这个端口。"
+        }
+        let label = ServerURL.canonical(winner.absoluteString) ?? winner.absoluteString
+        serverURL = label
+        defaults.set(label, forKey: Keys.server)
+        phase = .library
+        await reload()
+        return nil
     }
 
     func forgetServer() {
