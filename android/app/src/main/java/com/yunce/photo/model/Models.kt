@@ -1,5 +1,6 @@
 package com.yunce.photo.model
 
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -157,8 +158,6 @@ object ServerUrl {
         return seen.toList()
     }
 }
-
-private fun String.toHttpUrlOrNull() = okhttp3.HttpUrl.Companion.toHttpUrlOrNull(this)
 
 object YunCeFormat {
     fun dayTitle(date: Long, now: Long = System.currentTimeMillis()): String {

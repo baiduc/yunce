@@ -434,7 +434,7 @@ object PhotoArchive {
             val retriever = MediaMetadataRetriever()
             try {
                 retriever.setDataSource(video.absolutePath)
-                retriever.getFrameAtTime(-1)
+                retriever.getFrameAtTime(-1L)
             } catch (_: Exception) {
                 null
             } finally {

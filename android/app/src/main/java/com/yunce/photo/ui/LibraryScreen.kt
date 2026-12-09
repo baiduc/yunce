@@ -108,13 +108,15 @@ fun LibraryScreen(model: AppModel) {
     }
 
     if (opened != null) {
-        PhotoDetailScreen(model, opened!!) { opened = null }
+        Box(Modifier.fillMaxSize()) {
+            PhotoDetailScreen(model, opened!!) { opened = null }
+        }
         return
     }
 
     Column(Modifier.fillMaxSize().safeDrawingPadding().background(colors.bg)) {
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 18.dp, top = 8.dp, bottom = 14.dp),
+            Modifier.fillMaxWidth().padding(start = 18.dp, top = 8.dp, end = 18.dp, bottom = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(Modifier.weight(1f)) {
@@ -138,7 +140,7 @@ fun LibraryScreen(model: AppModel) {
             CircleIconButton(Icons.Filled.Settings, "设置") { showSettings = true }
         }
         Row(
-            Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 18.dp, bottom = 12.dp),
+            Modifier.horizontalScroll(rememberScrollState()).padding(start = 18.dp, end = 18.dp, bottom = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             LibraryFilter.entries.forEach { item ->
@@ -150,7 +152,7 @@ fun LibraryScreen(model: AppModel) {
                         .clip(CircleShape)
                         .background(bg)
                         .border(1.dp, if (selected) colors.live else colors.line, CircleShape)
-                        .combinedClickable(onClick = { model.setFilter(item) })
+                        .combinedClickable(onClick = { model.selectFilter(item) })
                         .padding(horizontal = 12.dp, vertical = 7.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -167,7 +169,7 @@ fun LibraryScreen(model: AppModel) {
                 "当前只能上传你允许访问的照片。实况图若选不到，请在系统设置里允许云册访问所有照片。",
                 color = colors.muted,
                 fontSize = 13.sp,
-                modifier = Modifier.padding(horizontal = 18.dp, bottom = 10.dp),
+                modifier = Modifier.padding(start = 18.dp, end = 18.dp, bottom = 10.dp),
             )
         }
         Box(Modifier.weight(1f)) {
@@ -382,6 +384,7 @@ private fun PhotoCell(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun UploadBar(model: AppModel, onClick: () -> Unit) {
     val colors = palette()

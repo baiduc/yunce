@@ -1,6 +1,5 @@
 import CoreLocation
 import MapKit
-import Photos
 import SwiftUI
 import UIKit
 
@@ -10,7 +9,7 @@ struct PhotoDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var currentID: String
     @State private var still: UIImage?
-    @State private var live: PHLivePhoto?
+    @State private var liveRemote: URL?
     @State private var videoURL: URL?
     @State private var progress: Double = 0
     @State private var status = ""
@@ -73,7 +72,7 @@ struct PhotoDetailView: View {
             .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
             .contentShape(Rectangle())
             .modifier(StillInspect(
-                enabled: item.kind != .video && live == nil,
+                enabled: item.kind == .image,
                 onMotionBegan: beginMotion,
                 onMotion: { dx, dy, ended in
                     applyMotion(dx: dx, dy: dy, ended: ended, width: fullWidth)
@@ -123,9 +122,17 @@ struct PhotoDetailView: View {
 
     @ViewBuilder
     private func media(width: CGFloat) -> some View {
-        if let live {
-            LivePhotoPlayer(livePhoto: live, input: viewerInput(reserveBottom: false, width: width))
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        if let liveRemote {
+            LiveStreamPlayer(
+                url: liveRemote,
+                still: still,
+                input: viewerInput(reserveBottom: false, width: width),
+                onFailure: { message in
+                    failure = message
+                    status = ""
+                }
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let videoURL {
             StreamingVideoPlayer(
                 url: videoURL,
@@ -494,7 +501,7 @@ struct PhotoDetailView: View {
         playback.reset()
         let subject = item
         still = nil
-        live = nil
+        liveRemote = nil
         videoURL = nil
         progress = 0
         if subject.kind == .video {
@@ -518,15 +525,15 @@ struct PhotoDetailView: View {
                 status = ""
             case .live:
                 status = "正在取回静图"
-                let imageURL = try await model.file(subject, role: .image) { progress = $0 * 0.5 }
+                let imageURL = try await model.file(subject, role: .image) { progress = $0 }
                 guard currentID == subject.id else { return }
                 still = UIImage(contentsOfFile: imageURL.path)
-                status = "正在取回实况视频"
-                let movieURL = try await model.file(subject, role: .video) { progress = 0.5 + $0 * 0.5 }
+                guard let remote = model.remoteURL(subject, role: .video) else {
+                    failure = "还没有连上电脑"
+                    return
+                }
                 guard currentID == subject.id else { return }
-                status = "正在合成实况"
-                live = try await LivePhotoLoader.load(imageURL: imageURL, videoURL: movieURL, placeholder: still)
-                guard currentID == subject.id else { return }
+                liveRemote = remote
             }
             status = ""
         } catch is CancellationError {

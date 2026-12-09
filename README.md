@@ -1,6 +1,6 @@
 # 云册
 
-iPhone 上的相册云盘。照片、视频和实况图都上传到你自己的电脑；实况图取回来之后仍然能按住播放，保存回系统相册后也还是实况图。
+手机上的相册云盘。照片、视频和实况图都上传到你自己的电脑；实况图取回来之后仍然能按住播放。iPhone 保存回系统相册后还是实况图，Android 保存成系统相册能按住播放的动态照片。
 
 ## 实况图怎么保存
 
@@ -56,13 +56,28 @@ iPhone App 只能在 macOS 上编译。没有 Mac 时，用 GitHub 提供的云�
 
 第一次云端编译如果失败，把 Actions 日志发出来即可。这台 Windows 电脑没有 iOS 编译器，没法提前在本地编一遍。
 
+## 安装到 Android
+
+用 Android Studio 打开 `android/`，连上手机后直接运行。手机系统需要 Android 8 或更高。手机和电脑连同一个 Wi-Fi，扫电脑页面上的同一个二维码。
+
+实况图在安卓上对应动态照片：上传时把静图和内嵌视频拆开，不转码；在云册里按住画面播放。保存回系统相册时写成 Google 动态照片。来自 iPhone 的 HEIC 和 MOV 会先换成 JPEG 和 MP4 容器，视频画面不重新压缩。
+
+命令行编译调试包：
+
+```bat
+cd /d C:\Users\MYH\Documents\YunCe\android
+gradlew.bat assembleDebug
+```
+
+需要本机有 JDK 17 和 Android SDK。编译产物在 `android/app/build/outputs/apk/debug/app-debug.apk`。
+
 ## 如果身边有 Mac
 
 用 Xcode 15 或更新版本打开 `ios/YunCe.xcodeproj`。在 Signing & Capabilities 里选择你的 Apple ID，连上 iPhone 后直接运行。然后按上面的方式上传一张实况图，在 App 里按住播放，再保存回系统相册，确认「照片」里有实况标记。
 
 ## 目录
 
-仓库分两块：`server/` 是跑在电脑上的相册服务，`ios/` 是装在 iPhone 上的 App。照片不进仓库，只出现在运行后的 `server/data/`。
+仓库分三块：`server/` 是跑在电脑上的相册服务，`ios/` 是 iPhone App，`android/` 是 Android App。照片不进仓库，只出现在运行后的 `server/data/`。
 
 ```
 YunCe/
@@ -82,24 +97,34 @@ YunCe/
 │           ├── image.*
 │           ├── video.*
 │           └── thumb.jpg
-└── ios/
-    ├── YunCe.xcodeproj/
-    └── YunCe/
-        ├── YunCeApp.swift
-        ├── RootView.swift
-        ├── AppModel.swift
-        ├── APIClient.swift
-        ├── Models.swift
-        ├── PhotoArchive.swift
-        ├── AuthView.swift
-        ├── LibraryView.swift
-        ├── PhotoDetailView.swift
-        ├── LivePhotoView.swift
-        ├── UploadQueueView.swift
-        ├── SettingsView.swift
-        ├── Theme.swift
-        ├── Info.plist
-        └── Assets.xcassets/
+├── ios/
+│   ├── YunCe.xcodeproj/
+│   └── YunCe/
+│       ├── YunCeApp.swift
+│       ├── RootView.swift
+│       ├── AppModel.swift
+│       ├── APIClient.swift
+│       ├── Models.swift
+│       ├── PhotoArchive.swift
+│       ├── AuthView.swift
+│       ├── LibraryView.swift
+│       ├── PhotoDetailView.swift
+│       ├── LivePhotoView.swift
+│       ├── UploadQueueView.swift
+│       ├── SettingsView.swift
+│       ├── Theme.swift
+│       ├── Info.plist
+│       └── Assets.xcassets/
+└── android/
+    ├── settings.gradle.kts
+    ├── build.gradle.kts
+    └── app/src/main/java/com/yunce/photo/
+        ├── YunCeApp.kt
+        ├── MainActivity.kt
+        ├── model/
+        ├── net/
+        ├── media/
+        └── ui/
 ```
 
 ### 仓库根目录
@@ -144,6 +169,21 @@ YunCe/
 | `Theme.swift` | 颜色、实况标记和按钮样式 |
 | `Info.plist` | 显示名「云册」。向系统说明为何要读相册、写回相册、用相机扫码，以及访问局域网 |
 | `Assets.xcassets/` | 图标、强调色、启动背景色 |
+
+### Android App `android/`
+
+用 Android Studio 打开 `android/`。包名 `com.yunce.photo`，界面和上传队列跟 iPhone 版对齐，走同一套 `/v1` 接口。
+
+| 位置 | 作用 |
+| --- | --- |
+| `YunCeApp.kt` | 入口。创建 `AppModel`，上传时用前台服务保住进程 |
+| `MainActivity.kt` | 唯一界面入口，按阶段切换启动、扫码、相册 |
+| `model/AppModel.kt` | 连接的电脑、照片列表、上传队列、缩略图、保存回相册 |
+| `model/Models.kt` | 照片类型、分页、地址解析、文案格式 |
+| `net/ApiClient.kt` | 探测地址、拉列表、按指纹核对、上传和下载 |
+| `media/PhotoArchive.kt` | 从系统相册读原文件，写回相册 |
+| `media/MotionPhoto.kt` | 拆开动态照片，以及保存时嵌回 JPEG |
+| `ui/` | 连接、相册、详情、上传队列、设置 |
 
 ## 接口
 

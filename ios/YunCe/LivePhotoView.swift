@@ -631,6 +631,222 @@ struct StreamingVideoPlayer: UIViewRepresentable {
     }
 }
 
+struct LiveStreamPlayer: UIViewRepresentable {
+    var url: URL
+    var still: UIImage?
+    var input: ViewerInput
+    var onFailure: (String) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeUIView(context: Context) -> PlayerSurface {
+        let view = PlayerSurface()
+        context.coordinator.attach(to: view)
+        return view
+    }
+
+    func updateUIView(_ view: PlayerSurface, context: Context) {
+        context.coordinator.parent = self
+        context.coordinator.refreshStill()
+    }
+
+    static func dismantleUIView(_ view: PlayerSurface, coordinator: Coordinator) {
+        view.playerLayer.player?.pause()
+        coordinator.invalidate()
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var parent: LiveStreamPlayer
+        private var loaded: URL?
+        private var statusObs: NSKeyValueObservation?
+        private var controlObs: NSKeyValueObservation?
+        private var posterView: UIImageView?
+        private var pressing = false
+        private var hinted = false
+        private var startPoint: CGPoint = .zero
+        private var lastTap: TimeInterval = 0
+        private weak var surface: PlayerSurface?
+        private weak var player: AVPlayer?
+
+        init(_ parent: LiveStreamPlayer) {
+            self.parent = parent
+        }
+
+        func attach(to view: PlayerSurface) {
+            surface = view
+            installGestures(on: view)
+            guard loaded != parent.url else {
+                refreshStill()
+                return
+            }
+            releasePlayer()
+            loaded = parent.url
+            hinted = false
+            pressing = false
+            refreshStill()
+            let asset = AVURLAsset(url: parent.url)
+            let item = AVPlayerItem(asset: asset)
+            item.preferredForwardBufferDuration = 1
+            let player = AVPlayer(playerItem: item)
+            player.automaticallyWaitsToMinimizeStalling = false
+            self.player = player
+            view.playerLayer.player = player
+            statusObs = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+                if item.status == .readyToPlay {
+                    Task { @MainActor in self?.hint() }
+                    return
+                }
+                guard item.status == .failed else { return }
+                let message = item.error?.localizedDescription ?? "实况视频打不开"
+                Task { @MainActor in self?.parent.onFailure(message) }
+            }
+            controlObs = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
+                let playing = player.timeControlStatus == .playing
+                Task { @MainActor in
+                    self?.posterView?.isHidden = playing
+                }
+            }
+        }
+
+        func refreshStill() {
+            guard let view = surface else { return }
+            if posterView == nil, let image = parent.still {
+                let imageView = UIImageView(image: image)
+                imageView.contentMode = .scaleAspectFit
+                imageView.frame = view.bounds
+                imageView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                view.addSubview(imageView)
+                posterView = imageView
+            } else if let image = parent.still {
+                posterView?.image = image
+            }
+        }
+
+        private func hint() {
+            guard !hinted, let player else { return }
+            hinted = true
+            player.play()
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(700))
+                guard !self.pressing else { return }
+                self.settle()
+            }
+        }
+
+        private func settle() {
+            player?.pause()
+            player?.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+            posterView?.isHidden = false
+        }
+
+        func invalidate() {
+            releasePlayer()
+        }
+
+        private func releasePlayer() {
+            statusObs?.invalidate()
+            controlObs?.invalidate()
+            statusObs = nil
+            controlObs = nil
+            player?.pause()
+            surface?.playerLayer.player = nil
+            player = nil
+        }
+
+        private func installGestures(on view: PlayerSurface) {
+            guard !(view.gestureRecognizers ?? []).contains(where: { $0.name == "yunce.live.press" }) else { return }
+            let press = UILongPressGestureRecognizer(target: self, action: #selector(pressed(_:)))
+            press.name = "yunce.live.press"
+            press.minimumPressDuration = 0.2
+            press.delegate = self
+            view.addGestureRecognizer(press)
+            let pan = UIPanGestureRecognizer(target: self, action: #selector(panned(_:)))
+            pan.name = "yunce.pull"
+            pan.delegate = self
+            pan.cancelsTouchesInView = false
+            view.addGestureRecognizer(pan)
+            let pinch = UIPinchGestureRecognizer(target: self, action: #selector(pinched(_:)))
+            pinch.name = "yunce.pinch"
+            pinch.delegate = self
+            view.addGestureRecognizer(pinch)
+            let tap = UITapGestureRecognizer(target: self, action: #selector(tapped))
+            tap.name = "yunce.tap"
+            tap.cancelsTouchesInView = false
+            tap.delegate = self
+            view.addGestureRecognizer(tap)
+        }
+
+        @objc private func pressed(_ press: UILongPressGestureRecognizer) {
+            switch press.state {
+            case .began:
+                pressing = true
+                player?.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+                player?.play()
+            case .ended, .cancelled, .failed:
+                pressing = false
+                settle()
+            default:
+                break
+            }
+        }
+
+        @objc private func tapped() {
+            let now = CACurrentMediaTime()
+            if now - lastTap < 0.3 {
+                lastTap = 0
+                parent.input.onDoubleTap()
+                return
+            }
+            lastTap = now
+            parent.input.onTap()
+        }
+
+        @objc private func pinched(_ pinch: UIPinchGestureRecognizer) {
+            switch pinch.state {
+            case .began:
+                parent.input.onPinchBegan()
+            case .changed:
+                parent.input.onPinch(pinch.scale)
+            case .ended, .cancelled, .failed:
+                parent.input.onPinchEnded()
+            default:
+                break
+            }
+        }
+
+        @objc private func panned(_ pan: UIPanGestureRecognizer) {
+            let point = pan.location(in: nil)
+            switch pan.state {
+            case .began:
+                startPoint = point
+                parent.input.onMotionBegan()
+            case .changed:
+                parent.input.onMotion(point.x - startPoint.x, point.y - startPoint.y, false)
+            case .ended, .cancelled, .failed:
+                parent.input.onMotion(point.x - startPoint.x, point.y - startPoint.y, true)
+            default:
+                break
+            }
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let pan = gestureRecognizer as? UIPanGestureRecognizer else { return true }
+            if parent.input.zoomed { return true }
+            let velocity = pan.velocity(in: nil)
+            return hypot(velocity.x, velocity.y) > 40
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            if gestureRecognizer is UILongPressGestureRecognizer || otherGestureRecognizer is UILongPressGestureRecognizer {
+                return false
+            }
+            return true
+        }
+    }
+}
+
 final class PlayerSurface: UIView {
     override static var layerClass: AnyClass { AVPlayerLayer.self }
 

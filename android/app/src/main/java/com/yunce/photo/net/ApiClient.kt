@@ -7,6 +7,7 @@ import com.yunce.photo.model.PhotoPage
 import com.yunce.photo.model.YunCeFormat
 import com.yunce.photo.model.parseCloudPhoto
 import com.yunce.photo.model.parsePhotoPage
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -261,8 +262,6 @@ class ApiClient {
         val clean = path.trimStart('/')
         return root.newBuilder().addPathSegments(clean).apply(configure).build()
     }
-
-    private fun String.toHttpUrlOrNull() = okhttp3.HttpUrl.Companion.toHttpUrlOrNull(this)
 
     private fun multipart(bundle: ExportBundle, progress: (Long, Long) -> Unit): RequestBody {
         val fields = linkedMapOf(

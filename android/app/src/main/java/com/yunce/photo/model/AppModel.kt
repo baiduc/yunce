@@ -35,6 +35,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
+import kotlin.coroutines.coroutineContext
 import kotlin.coroutines.cancellation.CancellationException
 
 private val android.content.Context.yunceStore by preferencesDataStore(name = "yunce")
@@ -247,7 +248,7 @@ class AppModel(private val app: Application) {
         }
     }
 
-    fun setFilter(next: LibraryFilter) {
+    fun selectFilter(next: LibraryFilter) {
         if (next == filter) return
         filter = next
         photos.clear()
@@ -273,7 +274,7 @@ class AppModel(private val app: Application) {
 
     fun runningCount(): Int = sending.size
 
-    fun setUploadConcurrency(value: Int) {
+    fun changeUploadConcurrency(value: Int) {
         val next = value.coerceIn(1, 4)
         if (next == uploadConcurrency) return
         uploadConcurrency = next
@@ -520,7 +521,7 @@ class AppModel(private val app: Application) {
         }
         val identifier = uploads.firstOrNull { it.id == jobId }?.localIdentifier ?: return
         try {
-            ensureActive()
+            coroutineContext.ensureActive()
             updateUpload(jobId, token, "正在读取原文件", 0.02)
             val exported = withContext(Dispatchers.IO) {
                 PhotoArchive.export(app, Uri.parse(identifier)) { phaseName, value ->
@@ -528,14 +529,14 @@ class AppModel(private val app: Application) {
                 }
             }
             try {
-                ensureActive()
+                coroutineContext.ensureActive()
                 if (!current(jobId, token) || phase != Phase.Library) return
                 updateUpload(jobId, token, "正在核对", 0.7)
                 val existing = withContext(Dispatchers.IO) { client.storedCopy(exported, base) }
                 val photo = if (existing != null) {
                     existing
                 } else {
-                    ensureActive()
+                    coroutineContext.ensureActive()
                     if (!current(jobId, token) || phase != Phase.Library) return
                     speedMarks[jobId] = System.currentTimeMillis() to 0L
                     updateUpload(jobId, token, "正在上传", 0.7)
@@ -545,7 +546,7 @@ class AppModel(private val app: Application) {
                         }
                     }
                 }
-                ensureActive()
+                coroutineContext.ensureActive()
                 if (!current(jobId, token) || phase != Phase.Library) return
                 if (photo.deduped) {
                     updateUpload(jobId, token, "已在云册", 1.0)

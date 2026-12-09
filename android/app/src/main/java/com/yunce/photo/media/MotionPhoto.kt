@@ -351,22 +351,24 @@ object MotionPhoto {
     }
 
     private fun decodeBitmap(source: File): Bitmap {
-        if (Build.VERSION.SDK_INT >= 28) {
-            val decoderSource = ImageDecoder.createSource(source)
-            return ImageDecoder.decodeBitmap(decoderSource) { decoder, info, _ ->
-                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                val width = info.size.width
-                val height = info.size.height
-                val maxSide = max(width, height)
-                if (maxSide > 8000) {
-                    val scale = 8000.0 / maxSide
-                    decoder.setTargetSize(
-                        (width * scale).toInt().coerceAtLeast(1),
-                        (height * scale).toInt().coerceAtLeast(1),
-                    )
-                }
+        if (Build.VERSION.SDK_INT >= 28) return decodeWithImageDecoder(source)
+        return BitmapFactory.decodeFile(source.path) ?: throw ArchiveException("这台手机解不了这张静图。")
+    }
+
+    private fun decodeWithImageDecoder(source: File): Bitmap {
+        val decoderSource = ImageDecoder.createSource(source)
+        return ImageDecoder.decodeBitmap(decoderSource) { decoder, info, _ ->
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            val width = info.size.width
+            val height = info.size.height
+            val maxSide = max(width, height)
+            if (maxSide > 8000) {
+                val scale = 8000.0 / maxSide
+                decoder.setTargetSize(
+                    (width * scale).toInt().coerceAtLeast(1),
+                    (height * scale).toInt().coerceAtLeast(1),
+                )
             }
         }
-        return BitmapFactory.decodeFile(source.path) ?: throw ArchiveException("这台手机解不了这张静图。")
     }
 }
