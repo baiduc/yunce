@@ -545,7 +545,17 @@ final class APIClient {
         var offset = start
         report(offset)
         while offset < size {
-            let next = try await putChunk(session: session, base: base, role: role, file: file, offset: offset, total: size)
+            let startAt = offset
+            let next = try await putRemainder(
+                session: session,
+                base: base,
+                role: role,
+                file: file,
+                offset: startAt,
+                total: size
+            ) { handed in
+                report(min(startAt + handed, size))
+            }
             if next == offset || next < 0 || next > size {
                 throw APIError.server(status: 409, message: "偏移对不上")
             }
@@ -555,28 +565,27 @@ final class APIClient {
         return offset
     }
 
-    private func putChunk(
+    private func putRemainder(
         session: String,
         base: URL,
         role: String,
         file: URL,
         offset: Int64,
-        total: Int64
+        total: Int64,
+        handed: @escaping (Int64) -> Void
     ) async throws -> Int64 {
-        let length = Int(min(Int64(4 * 1024 * 1024), total - offset))
-        let data = try Self.slice(file, offset: offset, length: length)
-        guard data.count == length else {
-            throw APIError.server(status: 0, message: "没有读全这一段原文件")
-        }
-        let temporary = FileManager.default.temporaryDirectory
-            .appendingPathComponent("yunce-chunk-\(UUID().uuidString)")
-        try data.write(to: temporary, options: .atomic)
-        defer { try? FileManager.default.removeItem(at: temporary) }
-        let end = offset + Int64(data.count) - 1
+        let length = total - offset
+        guard length > 0 else { return offset }
+        let end = total - 1
         var request = makeRequest(base: base, path: "v1/uploads/\(session)/\(role)", method: "PUT", query: [])
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        request.setValue(String(length), forHTTPHeaderField: "Content-Length")
         request.setValue("bytes \(offset)-\(end)/\(total)", forHTTPHeaderField: "Content-Range")
-        let (status, payload) = try await transfers.exchange(request: request, file: temporary)
+        let (status, payload) = try await transfers.exchangeStream(request: request) {
+            SliceFeeder(url: file, offset: offset, length: length)
+        } progress: { sent, _ in
+            handed(sent)
+        }
         let object = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any]
         let received = Self.number(object?["received"])
         if status == 409, object?["received"] != nil {
@@ -629,13 +638,6 @@ final class APIClient {
         (value as? NSNumber)?.int64Value ?? 0
     }
 
-    private static func slice(_ url: URL, offset: Int64, length: Int) throws -> Data {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        try handle.seek(toOffset: UInt64(offset))
-        return try handle.read(upToCount: length) ?? Data()
-    }
-
     private static func fileSize(_ url: URL) -> Int64? {
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
@@ -645,6 +647,94 @@ final class APIClient {
 
 private final class UploadTaskHolder: @unchecked Sendable {
     var task: URLSessionTask?
+    var stop: (() -> Void)?
+}
+
+private final class SliceFeeder: @unchecked Sendable {
+    let input: InputStream
+    private let output: OutputStream
+    private let url: URL
+    private let offset: UInt64
+    private let length: Int64
+    private let lock = NSLock()
+    private var stopped = false
+
+    init?(url: URL, offset: Int64, length: Int64) {
+        var input: InputStream?
+        var output: OutputStream?
+        Stream.getBoundStreams(withBufferSize: 1024 * 1024, inputStream: &input, outputStream: &output)
+        guard let input, let output, offset >= 0, length > 0 else { return nil }
+        self.input = input
+        self.output = output
+        self.url = url
+        self.offset = UInt64(offset)
+        self.length = length
+    }
+
+    func start() {
+        let output = self.output
+        let url = self.url
+        let offset = self.offset
+        let length = self.length
+        Thread.detachNewThread { [weak self] in
+            output.schedule(in: .current, forMode: .default)
+            output.open()
+            defer { self?.stop() }
+            guard let handle = try? FileHandle(forReadingFrom: url) else { return }
+            defer { try? handle.close() }
+            do {
+                try handle.seek(toOffset: offset)
+            } catch {
+                return
+            }
+            var left = length
+            while left > 0 {
+                if self?.isStopped() == true { return }
+                let data = handle.readData(ofLength: Int(min(Int64(1024 * 1024), left)))
+                if data.isEmpty { return }
+                var sent = 0
+                var stalls = 0
+                let finished = data.withUnsafeBytes { raw -> Bool in
+                    guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return false }
+                    while sent < data.count {
+                        if self?.isStopped() == true { return false }
+                        let count = output.write(base.advanced(by: sent), maxLength: data.count - sent)
+                        if count > 0 {
+                            sent += count
+                            stalls = 0
+                            continue
+                        }
+                        if output.streamStatus == .error || output.streamStatus == .closed {
+                            return false
+                        }
+                        stalls += 1
+                        if stalls > 200 { return false }
+                        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+                    }
+                    return true
+                }
+                if !finished { return }
+                left -= Int64(data.count)
+            }
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        if stopped {
+            lock.unlock()
+            return
+        }
+        stopped = true
+        lock.unlock()
+        output.close()
+    }
+
+    private func isStopped() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return stopped
+    }
 }
 
 private final class TransferBox {
@@ -657,6 +747,8 @@ private final class TransferBox {
     var completion: ((Result<Data, Error>) -> Void)?
     var downloadCompletion: ((Result<URL, Error>) -> Void)?
     var rawCompletion: ((Result<(Int, Data), Error>) -> Void)?
+    var makeStream: (() -> InputStream?)?
+    var stopStream: (() -> Void)?
 }
 
 private final class TransferCenter: NSObject, URLSessionDataDelegate, URLSessionDownloadDelegate {
@@ -706,6 +798,35 @@ private final class TransferCenter: NSObject, URLSessionDataDelegate, URLSession
         }
     }
 
+    func exchangeStream(
+        request: URLRequest,
+        makeFeeder: @escaping () -> SliceFeeder?,
+        progress: @escaping (Int64, Int64) -> Void
+    ) async throws -> (Int, Data) {
+        let holder = UploadTaskHolder()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let task = session.uploadTask(withStreamedRequest: request)
+                holder.task = task
+                let box = TransferBox()
+                box.uploadProgress = progress
+                box.rawCompletion = { continuation.resume(with: $0) }
+                box.makeStream = { [weak box] in
+                    let feeder = makeFeeder()
+                    box?.stopStream = { feeder?.stop() }
+                    holder.stop = { feeder?.stop() }
+                    feeder?.start()
+                    return feeder?.input
+                }
+                store(box, for: task)
+                task.resume()
+            }
+        } onCancel: {
+            holder.stop?()
+            holder.task?.cancel()
+        }
+    }
+
     func download(request: URLRequest, to destination: URL, progress: @escaping (Double) -> Void) async throws -> URL {
         try await withCheckedThrowingContinuation { continuation in
             let task = session.downloadTask(with: request)
@@ -724,6 +845,17 @@ private final class TransferCenter: NSObject, URLSessionDataDelegate, URLSession
         lock.lock()
         boxes[task.taskIdentifier] = box
         lock.unlock()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        needNewBodyStream completionHandler: @escaping (InputStream?) -> Void
+    ) {
+        lock.lock()
+        let makeStream = boxes[task.taskIdentifier]?.makeStream
+        lock.unlock()
+        completionHandler(makeStream?())
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
@@ -796,6 +928,7 @@ private final class TransferCenter: NSObject, URLSessionDataDelegate, URLSession
         let box = boxes.removeValue(forKey: task.taskIdentifier)
         lock.unlock()
         guard let box else { return }
+        box.stopStream?()
 
         if box.rawCompletion != nil {
             if let error {

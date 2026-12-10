@@ -608,8 +608,8 @@ class AppModel(private val app: Application) {
                     val session = current ?: break
                     try {
                         uploaded = withContext(Dispatchers.IO) {
-                            client.uploadResumable(session, exported, base) { sent, expected ->
-                                scope.launch { noteBytes(jobId, token, sent, expected) }
+                            client.uploadResumable(session, exported, base) { sent, expected, committed ->
+                                scope.launch { noteBytes(jobId, token, sent, expected, committed) }
                             }
                         }
                     } catch (error: ApiException.UploadSessionMismatch) {
@@ -649,29 +649,43 @@ class AppModel(private val app: Application) {
         }
     }
 
-    private fun noteBytes(id: String, token: Int, sent: Long, expected: Long) {
+    private fun noteBytes(id: String, token: Int, sent: Long, expected: Long, committed: Boolean) {
         if (runTokens[id] != token) return
         val index = uploads.indexOfFirst { it.id == id }
         if (index < 0) return
-        if (speedMarks[id] == null) {
-            speedMarks[id] = System.currentTimeMillis() to sent
-        }
-        if (expected > 0 && sent >= expected) {
+        if (uploads[index].phase == "正在确认") return
+        if (committed && expected > 0 && sent >= expected) {
             beginConfirming(id, index, sent, expected)
             return
         }
-        if (uploads[index].phase == "正在确认") return
+        val now = System.currentTimeMillis()
+        val job = uploads[index]
+        var speedBytes = job.speedBytes
+        var speedText = job.speedText
+        val mark = speedMarks[id]
+        if (mark == null) {
+            speedMarks[id] = now to sent
+        } else if (sent > mark.second) {
+            val elapsed = (now - mark.first) / 1000.0
+            if (elapsed >= 0.25) {
+                val rate = (sent - mark.second).coerceAtLeast(0) / elapsed
+                speedBytes = rate
+                speedText = YunCeFormat.speed(rate)
+                speedMarks[id] = now to sent
+            }
+        }
         val fraction = if (expected > 0) {
             (sent.toDouble() / expected).coerceIn(0.0, 1.0)
         } else {
-            uploads[index].progress
+            job.progress
         }
-        val job = uploads[index]
         uploads[index] = job.copy(
             bytesSent = sent,
             bytesExpected = expected.coerceAtLeast(0),
             phase = "正在上传",
             progress = fraction,
+            speedBytes = speedBytes,
+            speedText = speedText,
         )
     }
 
@@ -702,7 +716,7 @@ class AppModel(private val app: Application) {
             val sent = uploads[index].bytesSent
             val mark = speedMarks[id] ?: (now to sent)
             val elapsed = (now - mark.first) / 1000.0
-            if (elapsed < 0.9) continue
+            if (elapsed < 0.9 || sent == 0L) continue
             val rate = (sent - mark.second).coerceAtLeast(0) / elapsed
             uploads[index] = uploads[index].copy(
                 speedBytes = rate,

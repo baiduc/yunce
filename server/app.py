@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -24,6 +25,7 @@ from html import escape
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from starlette.requests import ClientDisconnect
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
@@ -32,9 +34,10 @@ from pydantic import BaseModel
 log = logging.getLogger("yunce")
 db_lock = threading.Lock()
 upload_lock = threading.Lock()
+upload_busy: set[tuple[str, str]] = set()
 conn: sqlite3.Connection | None = None
 MAX_BYTES = 4 * 1024 * 1024 * 1024
-CHUNK_LIMIT = 4 * 1024 * 1024
+COMMIT_EVERY = 4 * 1024 * 1024
 UPLOAD_ROLES = ("image", "video", "thumbnail")
 UPLOAD_ID = re.compile(r"^[A-Za-z0-9-]{8,80}$")
 CONTENT_RANGE = re.compile(r"^bytes (\d+)-(\d+)/(\d+)$")
@@ -760,6 +763,35 @@ def offset_conflict(received: int) -> JSONResponse:
     return JSONResponse({"received": received, "detail": "偏移对不上"}, status_code=409)
 
 
+def partial_received(received: int) -> JSONResponse:
+    return JSONResponse({"received": received, "detail": "还有数据没传完"}, status_code=409)
+
+
+def sync_output(output) -> None:
+    output.flush()
+    os.fsync(output.fileno())
+
+
+def commit_received(folder: Path, meta: dict, role: str, size: int) -> None:
+    meta.setdefault("received", {})[role] = size
+    write_upload_meta(folder, meta)
+
+
+def truncate_part(folder: Path, role: str, size: int) -> None:
+    path = upload_part(folder, role)
+    if not path.exists():
+        return
+    if path.stat().st_size != size:
+        with path.open("r+b") as handle:
+            handle.truncate(size)
+
+
+def noted_length(folder: Path, meta: dict, upload_id: str, role: str) -> int:
+    if (upload_id, role) in upload_busy:
+        return int(meta.get("received", {}).get(role, 0))
+    return align_part(folder, meta, role)
+
+
 @app.post("/v1/uploads")
 def open_upload(body: UploadOpen):
     upload_id = check_upload_id(body.id)
@@ -774,7 +806,7 @@ def open_upload(body: UploadOpen):
             expected = {role: int(meta["expected"][role]) for role in UPLOAD_ROLES}
             if expected != sizes:
                 raise HTTPException(409, "长度和已有会话不一致")
-            received = {role: align_part(folder, meta, role) for role in UPLOAD_ROLES}
+            received = {role: noted_length(folder, meta, upload_id, role) for role in UPLOAD_ROLES}
         else:
             folder.mkdir(parents=True, exist_ok=True)
             meta = {"expected": sizes, "received": {role: 0 for role in UPLOAD_ROLES}}
@@ -798,49 +830,77 @@ async def append_upload(upload_id: str, role: str, request: Request):
     if start < 0 or end < start or total <= 0 or end >= total:
         raise HTTPException(400, "分段范围不正确")
     length = end - start + 1
-    if length > CHUNK_LIMIT:
-        raise HTTPException(413, "这一段太大")
+    if length > MAX_BYTES or total > MAX_BYTES:
+        raise HTTPException(413, "文件太大")
 
     folder = upload_root() / upload_id
-    incoming = folder / f"{role}.{uuid.uuid4().hex}.incoming"
+    key = (upload_id, role)
+    with upload_lock:
+        if not (folder / "meta.json").exists():
+            raise HTTPException(404, "上传会话不存在")
+        meta = read_upload_meta(folder)
+        expected = int(meta["expected"][role])
+        if total != expected:
+            raise HTTPException(409, "总长度和会话不一致")
+        have = noted_length(folder, meta, upload_id, role)
+        if start + length <= have:
+            return {"received": have}
+        if start != have or meta.get("sealed") or key in upload_busy:
+            return offset_conflict(have)
+        upload_busy.add(key)
+        committed = have
+
+    part = upload_part(folder, role)
     got = 0
     try:
-        incoming.parent.mkdir(parents=True, exist_ok=True)
-        with incoming.open("wb") as handle:
+        with part.open("ab") as output:
             async for block in request.stream():
                 if not block:
                     continue
-                got += len(block)
-                if got > length:
+                if got + len(block) > length:
                     raise HTTPException(400, "分段长度对不上")
-                handle.write(block)
+                await asyncio.to_thread(output.write, block)
+                got += len(block)
+                if have + got - committed >= COMMIT_EVERY:
+                    await asyncio.to_thread(sync_output, output)
+                    new_size = have + got
+                    with upload_lock:
+                        fresh = read_upload_meta(folder)
+                        if fresh.get("sealed"):
+                            raise HTTPException(409, "偏移对不上")
+                        commit_received(folder, fresh, role, new_size)
+                    committed = new_size
         if got != length:
-            raise HTTPException(400, "分段长度对不上")
+            with upload_lock:
+                truncate_part(folder, role, committed)
+            return partial_received(committed)
+        final = have + got
         with upload_lock:
-            if not (folder / "meta.json").exists():
-                raise HTTPException(404, "上传会话不存在")
-            meta = read_upload_meta(folder)
-            expected = int(meta["expected"][role])
-            if total != expected or total > MAX_BYTES:
-                raise HTTPException(409, "总长度和会话不一致")
-            have = align_part(folder, meta, role)
-            if start + length <= have:
-                return {"received": have}
-            if start != have or meta.get("sealed"):
-                return offset_conflict(have)
-            part = upload_part(folder, role)
-            with part.open("ab") as output, incoming.open("rb") as source:
-                shutil.copyfileobj(source, output, 1024 * 1024)
-            new_size = part.stat().st_size
-            if new_size != have + length:
-                with part.open("r+b") as handle:
-                    handle.truncate(have)
+            fresh = read_upload_meta(folder)
+            if fresh.get("sealed"):
+                truncate_part(folder, role, committed)
+                return offset_conflict(committed)
+            output_size = part.stat().st_size
+            if output_size != final:
+                truncate_part(folder, role, committed)
                 raise HTTPException(500, "写入这一段失败")
-            meta.setdefault("received", {})[role] = new_size
-            write_upload_meta(folder, meta)
-            return {"received": new_size}
+            commit_received(folder, fresh, role, final)
+        return {"received": final}
+    except HTTPException:
+        with upload_lock:
+            truncate_part(folder, role, committed)
+        raise
+    except ClientDisconnect:
+        with upload_lock:
+            truncate_part(folder, role, committed)
+        return partial_received(committed)
+    except Exception:
+        with upload_lock:
+            truncate_part(folder, role, committed)
+        raise
     finally:
-        incoming.unlink(missing_ok=True)
+        with upload_lock:
+            upload_busy.discard(key)
 
 
 @app.post("/v1/uploads/{upload_id}/complete", response_model=PhotoOut)
@@ -859,7 +919,7 @@ def finish_upload(upload_id: str, body: UploadFinish, response: Response):
         if not (folder / "meta.json").exists():
             raise HTTPException(404, "上传会话不存在")
         meta = read_upload_meta(folder)
-        received = {role: align_part(folder, meta, role) for role in UPLOAD_ROLES}
+        received = {role: noted_length(folder, meta, upload_id, role) for role in UPLOAD_ROLES}
         expected = {role: int(meta["expected"][role]) for role in UPLOAD_ROLES}
         if received != expected:
             raise HTTPException(409, "还有数据没传完")

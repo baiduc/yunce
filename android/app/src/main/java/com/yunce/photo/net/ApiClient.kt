@@ -125,8 +125,6 @@ class ApiClient {
         .retryOnConnectionFailure(false)
         .build()
 
-    private val chunkBytes = 4 * 1024 * 1024
-
     private val transferClient = OkHttpClient.Builder()
         .directOnLan()
         .connectTimeout(30, TimeUnit.SECONDS)
@@ -221,7 +219,7 @@ class ApiClient {
         sessionId: String,
         bundle: ExportBundle,
         base: String,
-        progress: (sent: Long, expected: Long) -> Unit,
+        progress: (sent: Long, expected: Long, committed: Boolean) -> Unit,
     ): CloudPhoto = attempt {
         val sizes = longArrayOf(
             bundle.image?.length() ?: 0L,
@@ -233,15 +231,15 @@ class ApiClient {
         val total = sizes.sum()
         val opened = openSession(sessionId, base, sizes)
         val at = LongArray(3) { index -> opened[index].coerceAtMost(sizes[index]) }
-        fun report() = progress(at.sum(), total)
-        report()
+        fun report(committed: Boolean) = progress(at.sum(), total, committed)
+        report(true)
         for (index in roles.indices) {
-            at[index] = sendRole(sessionId, base, roles[index], files[index], sizes[index], at[index]) { offset ->
+            at[index] = sendRole(sessionId, base, roles[index], files[index], sizes[index], at[index]) { offset, committed ->
                 at[index] = offset
-                report()
+                report(committed)
             }
         }
-        report()
+        report(true)
         finishSession(sessionId, bundle, base)
     }
 
@@ -274,23 +272,44 @@ class ApiClient {
         file: File?,
         size: Long,
         start: Long,
-        onOffset: (Long) -> Unit,
+        onOffset: (Long, Boolean) -> Unit,
     ): Long {
         if (file == null || size <= 0L) {
-            onOffset(0L)
+            onOffset(0L, true)
             return 0L
         }
         var offset = start
-        onOffset(offset)
+        onOffset(offset, true)
         while (offset < size) {
-            val length = minOf(chunkBytes.toLong(), size - offset).toInt()
-            val end = offset + length - 1
-            val body = slice(file, offset, length).toRequestBody("application/octet-stream".toMediaType())
+            val startAt = offset
+            val length = size - startAt
+            val end = size - 1
+            val body = object : RequestBody() {
+                override fun contentType() = "application/octet-stream".toMediaType()
+                override fun contentLength() = length
+                override fun writeTo(sink: BufferedSink) {
+                    RandomAccessFile(file, "r").use { input ->
+                        input.seek(startAt)
+                        val buffer = ByteArray(256 * 1024)
+                        var left = length
+                        var handed = 0L
+                        while (left > 0) {
+                            val count = input.read(buffer, 0, minOf(buffer.size.toLong(), left).toInt())
+                            if (count <= 0) break
+                            sink.write(buffer, 0, count)
+                            sink.flush()
+                            left -= count
+                            handed += count
+                            onOffset(startAt + handed, false)
+                        }
+                    }
+                }
+            }
             val request = Request.Builder()
                 .url(httpUrl(base, "v1/uploads/$sessionId/$role"))
                 .put(body)
                 .header("Content-Type", "application/octet-stream")
-                .header("Content-Range", "bytes $offset-$end/$size")
+                .header("Content-Range", "bytes $startAt-$end/$size")
                 .header("Accept", "application/json")
                 .build()
             transferClient.newCall(request).execute().use { response ->
@@ -306,7 +325,7 @@ class ApiClient {
                     throw ApiException.Server(response.code, ApiException.explain(payload, response.code))
                 }
             }
-            onOffset(offset)
+            onOffset(offset, true)
         }
         return offset
     }
@@ -336,15 +355,6 @@ class ApiClient {
             .build()
         val payload = data(request, transferClient)
         return parseCloudPhoto(JSONObject(payload))
-    }
-
-    private fun slice(file: File, offset: Long, length: Int): ByteArray {
-        RandomAccessFile(file, "r").use { input ->
-            input.seek(offset)
-            val bytes = ByteArray(length)
-            input.readFully(bytes)
-            return bytes
-        }
     }
 
     fun download(url: String, destination: File, progress: (Double) -> Unit): File = attempt {
