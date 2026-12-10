@@ -635,6 +635,7 @@ struct LiveStreamPlayer: UIViewRepresentable {
     var url: URL
     var still: UIImage?
     var input: ViewerInput
+    var onBuffer: (Double) -> Void
     var onFailure: (String) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -667,6 +668,7 @@ struct LiveStreamPlayer: UIViewRepresentable {
         private var introPlayed = false
         private var playingClip = false
         private var playGeneration = 0
+        private var reportedPercent = -1
         private var startPoint: CGPoint = .zero
         private var lastTap: TimeInterval = 0
         private weak var stage: LiveStage?
@@ -689,6 +691,7 @@ struct LiveStreamPlayer: UIViewRepresentable {
             introPlayed = false
             playingClip = false
             playGeneration += 1
+            reportedPercent = -1
             refreshStill()
             view.playerView.isHidden = true
             let asset = AVURLAsset(url: parent.url)
@@ -705,14 +708,24 @@ struct LiveStreamPlayer: UIViewRepresentable {
                     DispatchQueue.main.async { self?.parent.onFailure(message) }
                     return
                 }
-                DispatchQueue.main.async { self?.considerPlayback() }
+                DispatchQueue.main.async {
+                    self?.reportBuffer()
+                    self?.considerPlayback()
+                }
             })
             observations.append(item.observe(\.loadedTimeRanges, options: [.new]) { [weak self] _, _ in
-                DispatchQueue.main.async { self?.considerPlayback() }
+                DispatchQueue.main.async {
+                    self?.reportBuffer()
+                    self?.considerPlayback()
+                }
             })
             observations.append(item.observe(\.isPlaybackLikelyToKeepUp, options: [.new]) { [weak self] _, _ in
-                DispatchQueue.main.async { self?.considerPlayback() }
+                DispatchQueue.main.async {
+                    self?.reportBuffer()
+                    self?.considerPlayback()
+                }
             })
+            reportBuffer()
             endObs = NotificationCenter.default.addObserver(
                 forName: .AVPlayerItemDidPlayToEndTime,
                 object: item,
@@ -725,6 +738,34 @@ struct LiveStreamPlayer: UIViewRepresentable {
 
         func refreshStill() {
             stage?.stillView.image = parent.still
+        }
+
+        private func reportBuffer() {
+            let fraction: Double
+            if bufferCoversClip() {
+                fraction = 1
+            } else if let item = player?.currentItem {
+                let duration = item.duration.seconds
+                if duration.isFinite, duration > 0.2 {
+                    let need = min(duration, 3.0)
+                    var covered = 0.0
+                    for value in item.loadedTimeRanges {
+                        let range = value.timeRangeValue
+                        let start = range.start.seconds
+                        let end = CMTimeGetSeconds(CMTimeRangeGetEnd(range))
+                        if start <= 0.25 { covered = max(covered, end) }
+                    }
+                    fraction = min(max(covered / need, 0), 0.99)
+                } else {
+                    fraction = 0
+                }
+            } else {
+                fraction = 0
+            }
+            let percent = fraction >= 1 ? 100 : Int((fraction * 100).rounded(.down))
+            guard percent != reportedPercent else { return }
+            reportedPercent = percent
+            parent.onBuffer(fraction)
         }
 
         private func bufferCoversClip() -> Bool {

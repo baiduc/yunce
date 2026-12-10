@@ -15,6 +15,10 @@ struct PhotoDetailView: View {
     @State private var videoURL: URL?
     @State private var videoFor: String?
     @State private var progress: Double = 0
+    @State private var imageProgress: Double?
+    @State private var imageProgressFor: String?
+    @State private var liveBuffer: Double?
+    @State private var liveBufferFor: String?
     @State private var status = ""
     @State private var failure: String?
     @State private var notice: String?
@@ -145,6 +149,10 @@ struct PhotoDetailView: View {
                 url: liveRemote,
                 still: previewImage,
                 input: viewerInput(reserveBottom: false, width: width),
+                onBuffer: { value in
+                    guard liveBufferFor == currentID else { return }
+                    liveBuffer = value >= 1 ? nil : value
+                },
                 onFailure: { message in
                     failure = message
                     status = ""
@@ -391,10 +399,11 @@ struct PhotoDetailView: View {
                     .foregroundStyle(Theme.muted)
                 ProgressView(value: progress)
                     .tint(Theme.live)
-            } else if item.kind == .live {
-                Text("按住画面播放。保存到相册后，仍是实况图。")
+            } else if let caption = previewCaption {
+                Text(caption)
                     .font(.footnote)
                     .foregroundStyle(Theme.muted)
+                    .multilineTextAlignment(.center)
             }
 
             if item.kind == .video, activeVideoURL != nil, failure == nil, status.isEmpty {
@@ -513,12 +522,40 @@ struct PhotoDetailView: View {
         return String(format: "%d:%02d", minutes, secs)
     }
 
+    private var previewCaption: String? {
+        guard item.kind == .image || item.kind == .live else { return nil }
+        let originalShown = stillFor == item.id && still != nil
+        let thumbShown = !originalShown && model.thumbnails.images[item.id] != nil
+        let liveLoading = item.kind == .live && liveBufferFor == item.id && liveBuffer != nil
+        var parts: [String] = []
+        if originalShown {
+            parts.append("原图")
+        } else if thumbShown {
+            parts.append("缩略图")
+        }
+        if !originalShown, imageProgressFor == item.id, let imageProgress {
+            parts.append("原图 \(Int((imageProgress * 100).rounded(.down)))%")
+        }
+        if liveLoading, let liveBuffer {
+            parts.append("实况 \(Int((liveBuffer * 100).rounded(.down)))%")
+        }
+        let stillSettled = originalShown || (thumbShown && (imageProgressFor != item.id || imageProgress == nil))
+        if item.kind == .live, !liveLoading, stillSettled {
+            let source = originalShown ? "原图 · " : "缩略图 · "
+            return source + "按住画面播放。保存到相册后，仍是实况图。"
+        }
+        if parts.isEmpty { return nil }
+        return parts.joined(separator: " · ")
+    }
+
     private func load() async {
         failure = nil
         notice = nil
         playback.reset()
         progress = 0
         status = ""
+        imageProgress = nil
+        liveBuffer = nil
         let subject = item
         model.loadThumb(subject.id)
         switch subject.kind {
@@ -546,20 +583,31 @@ struct PhotoDetailView: View {
             }
             liveRemote = remote
             liveFor = subject.id
+            liveBuffer = 0
+            liveBufferFor = subject.id
         case .image:
             liveRemote = nil
             liveFor = nil
             videoURL = nil
             videoFor = nil
+            liveBufferFor = nil
         }
+        imageProgress = 0
+        imageProgressFor = subject.id
         do {
-            let url = try await model.file(subject, role: .image) { progress = $0 }
+            let url = try await model.file(subject, role: .image) { value in
+                guard self.imageProgressFor == subject.id else { return }
+                self.imageProgress = value
+            }
             guard currentID == subject.id else { return }
             let image = await decodedStill(at: url.path)
             guard currentID == subject.id else { return }
             if let image {
                 still = image
                 stillFor = subject.id
+            }
+            if imageProgressFor == subject.id {
+                imageProgress = nil
             }
         } catch is CancellationError {
             return

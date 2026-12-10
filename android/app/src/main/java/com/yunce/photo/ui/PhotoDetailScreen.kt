@@ -98,6 +98,40 @@ private fun liveBufferedEnough(player: Player): Boolean {
     return player.bufferedPosition + 200 >= need
 }
 
+private fun liveBufferFraction(player: Player): Float? {
+    if (liveBufferedEnough(player)) return null
+    val duration = player.duration
+    if (duration == C.TIME_UNSET || duration <= 0L) return 0f
+    val need = min(duration, 2_500L).toFloat()
+    return (player.bufferedPosition.toFloat() / need).coerceIn(0f, 0.99f)
+}
+
+private fun previewCaption(
+    kind: PhotoKind,
+    originalShown: Boolean,
+    thumbShown: Boolean,
+    imageProgress: Float?,
+    liveBuffer: Float?,
+): String? {
+    if (kind != PhotoKind.Image && kind != PhotoKind.Live) return null
+    val liveLoading = kind == PhotoKind.Live && liveBuffer != null
+    val parts = mutableListOf<String>()
+    if (originalShown) parts += "原图" else if (thumbShown) parts += "缩略图"
+    if (!originalShown && imageProgress != null) {
+        parts += "原图 ${(imageProgress * 100).toInt().coerceIn(0, 100)}%"
+    }
+    if (liveLoading && liveBuffer != null) {
+        parts += "实况 ${(liveBuffer * 100).toInt().coerceIn(0, 99)}%"
+    }
+    val stillSettled = originalShown || (thumbShown && imageProgress == null)
+    if (kind == PhotoKind.Live && !liveLoading && stillSettled) {
+        val source = if (originalShown) "原图 · " else "缩略图 · "
+        return source + "按住画面播放。保存到相册后，仍是实况图。"
+    }
+    if (parts.isEmpty()) return null
+    return parts.joinToString(" · ")
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Unit) {
@@ -120,6 +154,9 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
     var playToken by remember { mutableIntStateOf(0) }
     var holdSerial by remember { mutableIntStateOf(0) }
     var progress by remember { mutableFloatStateOf(0f) }
+    var imageProgress by remember { mutableStateOf<Float?>(null) }
+    var imageProgressFor by remember { mutableStateOf<String?>(null) }
+    var liveBuffer by remember { mutableStateOf<Float?>(null) }
     var status by remember { mutableStateOf("") }
     var failure by remember { mutableStateOf<String?>(null) }
     var notice by remember { mutableStateOf<String?>(null) }
@@ -164,6 +201,8 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
         failure = null
         notice = null
         status = ""
+        imageProgress = null
+        liveBuffer = null
         holding = false
         liveSurface = false
         introDone = false
@@ -181,7 +220,11 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                     liveVideo = null
                     liveFor = null
                     playToken += 1
-                    val file = model.file(subject, MediaRole.Image) { progress = it.toFloat() }
+                    imageProgressFor = subject.id
+                    imageProgress = 0f
+                    val file = model.file(subject, MediaRole.Image) { value ->
+                        if (imageProgressFor == subject.id) imageProgress = value.toFloat()
+                    }
                     if (currentId != subject.id) return@LaunchedEffect
                     val decoded = withContext(Dispatchers.IO) { decodePreview(file, 1800)?.asImageBitmap() }
                     if (currentId != subject.id) return@LaunchedEffect
@@ -189,6 +232,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                         still = decoded
                         stillFor = subject.id
                     }
+                    if (imageProgressFor == subject.id) imageProgress = null
                 }
                 PhotoKind.Video -> {
                     liveVideo = null
@@ -218,8 +262,13 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                     }
                     liveVideo = url
                     liveFor = subject.id
+                    liveBuffer = 0f
                     playToken += 1
-                    val image = model.file(subject, MediaRole.Image) { progress = it.toFloat() }
+                    imageProgressFor = subject.id
+                    imageProgress = 0f
+                    val image = model.file(subject, MediaRole.Image) { value ->
+                        if (imageProgressFor == subject.id) imageProgress = value.toFloat()
+                    }
                     if (currentId != subject.id) return@LaunchedEffect
                     val decoded = withContext(Dispatchers.IO) { decodePreview(image, 1800)?.asImageBitmap() }
                     if (currentId != subject.id) return@LaunchedEffect
@@ -227,6 +276,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                         still = decoded
                         stillFor = subject.id
                     }
+                    if (imageProgressFor == subject.id) imageProgress = null
                 }
             }
             status = ""
@@ -278,6 +328,8 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                 liveSurface = true
                 player.play()
             }
+            val buffered = liveBufferFraction(player)
+            if (liveBuffer != buffered) liveBuffer = buffered
             delay(80)
         }
     }
@@ -492,7 +544,18 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                             Text(status, color = colors.muted, fontSize = 13.sp, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
                             LinearProgressIndicator(progress = { progress }, color = colors.live, trackColor = colors.elevated, modifier = Modifier.fillMaxWidth().padding(top = 8.dp))
                         }
-                        item.kind == PhotoKind.Live -> Text("按住画面播放。保存到相册后，仍是实况图。", color = colors.muted, fontSize = 13.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
+                        else -> {
+                            val caption = previewCaption(
+                                item.kind,
+                                stillFor == item.id && still != null,
+                                model.thumbnails.images[item.id] != null,
+                                if (imageProgressFor == item.id) imageProgress else null,
+                                if (item.kind == PhotoKind.Live && liveFor == item.id) liveBuffer else null,
+                            )
+                            if (caption != null) {
+                                Text(caption, color = colors.muted, fontSize = 13.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
+                            }
+                        }
                     }
                     if (item.kind == PhotoKind.Video && videoUrl != null && failure == null && status.isEmpty()) {
                         val span = duration.coerceAtLeast(1f)
