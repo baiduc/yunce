@@ -35,6 +35,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
+import org.json.JSONObject
 import kotlin.coroutines.coroutineContext
 import kotlin.coroutines.cancellation.CancellationException
 
@@ -214,6 +215,9 @@ class AppModel(private val app: Application) {
     }
 
     fun forgetServer() {
+        val pending = uploads.toList()
+        val base = sessionUrl()
+        pending.forEach { discardUpload(it, base) }
         serverURL = ""
         linking = null
         scope.launch { app.yunceStore.edit { it.remove(serverKey) } }
@@ -297,7 +301,11 @@ class AppModel(private val app: Application) {
     fun enqueue(localIdentifiers: List<String>) {
         val accepted = mutableListOf<String>()
         for (id in localIdentifiers) {
-            uploads.removeAll { it.localIdentifier == id && it.error != null }
+            val failed = uploads.firstOrNull { it.localIdentifier == id && it.error != null }
+            if (failed != null) {
+                retry(failed)
+                continue
+            }
             if (uploads.any { it.localIdentifier == id }) continue
             if (accepted.contains(id)) continue
             accepted += id
@@ -332,13 +340,17 @@ class AppModel(private val app: Application) {
     }
 
     fun retry(job: UploadJob) {
-        val identifier = job.localIdentifier
-        cancelJob(job.id, quiet = true)
-        enqueue(listOf(identifier))
+        val index = uploads.indexOfFirst { it.id == job.id }
+        if (index < 0) return
+        uploads[index] = uploads[index].copy(error = null, phase = "等待上传")
+        if (!queue.contains(job.id)) queue.add(job.id)
+        ensureDrain()
     }
 
     fun cancelJob(id: String, quiet: Boolean = false) {
-        val title = uploads.firstOrNull { it.id == id }?.title ?: "照片"
+        val job = uploads.firstOrNull { it.id == id }
+        val title = job?.title ?: "照片"
+        if (job != null) discardUpload(job, sessionUrl())
         val running = inflight.remove(id)
         sending.remove(id)
         uploads.removeAll { it.id == id }
@@ -361,7 +373,10 @@ class AppModel(private val app: Application) {
     fun cancelQueued() {
         val waiting = queue.toSet()
         queue.clear()
-        val count = uploads.count { waiting.contains(it.id) }
+        val cancelled = uploads.filter { waiting.contains(it.id) }
+        val count = cancelled.size
+        val base = sessionUrl()
+        cancelled.forEach { discardUpload(it, base) }
         uploads.removeAll { waiting.contains(it.id) }
         waiting.forEach { runTokens.remove(it) }
         if (count > 0) log("已取消 $count 个等待中的任务")
@@ -550,47 +565,81 @@ class AppModel(private val app: Application) {
             return
         }
         val identifier = uploads.firstOrNull { it.id == jobId }?.localIdentifier ?: return
+        val savedDir = uploads.firstOrNull { it.id == jobId }?.exportDirectory
         try {
             coroutineContext.ensureActive()
-            updateUpload(jobId, token, "正在读取原文件", 0.02)
             val exported = withContext(Dispatchers.IO) {
-                PhotoArchive.export(app, Uri.parse(identifier)) { phaseName, value ->
-                    scope.launch { updateUpload(jobId, token, phaseName, value * 0.7) }
-                }
-            }
-            try {
-                coroutineContext.ensureActive()
-                if (!current(jobId, token) || phase != Phase.Library) return
-                updateUpload(jobId, token, "正在核对", 0.7)
-                val existing = withContext(Dispatchers.IO) { client.storedCopy(exported, base) }
-                val photo = if (existing != null) {
-                    existing
+                val reused = savedDir?.let { readExport(File(it)) }
+                if (reused != null) {
+                    reused
                 } else {
-                    coroutineContext.ensureActive()
-                    if (!current(jobId, token) || phase != Phase.Library) return
-                    speedMarks[jobId] = System.currentTimeMillis() to 0L
-                    updateUpload(jobId, token, "正在上传", 0.7)
-                    withContext(Dispatchers.IO) {
-                        client.upload(exported, base) { sent, expected ->
-                            scope.launch { noteBytes(jobId, token, sent, expected) }
-                        }
+                    if (savedDir != null) File(savedDir).deleteRecursively()
+                    PhotoArchive.export(app, Uri.parse(identifier)) { phaseName, value ->
+                        scope.launch { updateUpload(jobId, token, phaseName, value * 0.7) }
                     }
                 }
+            }
+            if (!current(jobId, token)) {
+                if (exported.directory.absolutePath != savedDir) {
+                    withContext(Dispatchers.IO) { exported.directory.deleteRecursively() }
+                }
+                return
+            }
+            rememberUpload(jobId, token, directory = exported.directory.absolutePath)
+            if (exported.directory.absolutePath != savedDir) {
+                withContext(Dispatchers.IO) { storeExport(exported) }
+            }
+            coroutineContext.ensureActive()
+            if (phase != Phase.Library) return
+            val existing = withContext(Dispatchers.IO) { client.storedCopy(exported, base) }
+            val photo = if (existing != null) {
+                existing
+            } else {
                 coroutineContext.ensureActive()
                 if (!current(jobId, token) || phase != Phase.Library) return
-                if (photo.deduped) {
-                    updateUpload(jobId, token, "已在云册", 1.0)
-                    delay(400)
-                } else {
-                    log("${jobTitle(jobId)}：上传完成")
+                var current = uploads.firstOrNull { it.id == jobId }?.uploadSession
+                if (current == null) {
+                    current = UUID.randomUUID().toString()
+                    rememberUpload(jobId, token, session = current)
                 }
-                clearSpeed(jobId)
-                uploads.removeAll { it.id == jobId }
-                runTokens.remove(jobId)
-                place(photo)
-            } finally {
-                withContext(Dispatchers.IO) { exported.directory.deleteRecursively() }
+                var restarted = false
+                var uploaded: CloudPhoto? = null
+                while (uploaded == null) {
+                    val session = current ?: break
+                    try {
+                        uploaded = withContext(Dispatchers.IO) {
+                            client.uploadResumable(session, exported, base) { sent, expected ->
+                                scope.launch { noteBytes(jobId, token, sent, expected) }
+                            }
+                        }
+                    } catch (error: ApiException.UploadSessionMismatch) {
+                        if (restarted) throw error
+                        restarted = true
+                        val previous = session
+                        current = UUID.randomUUID().toString()
+                        rememberUpload(jobId, token, session = current)
+                        withContext(Dispatchers.IO) { client.deleteUpload(previous, base) }
+                    }
+                }
+                uploaded ?: return
             }
+            coroutineContext.ensureActive()
+            if (!current(jobId, token) || phase != Phase.Library) return
+            if (photo.deduped) {
+                updateUpload(jobId, token, "已在云册", 1.0)
+                delay(400)
+            } else {
+                log("${jobTitle(jobId)}：上传完成")
+            }
+            clearSpeed(jobId)
+            val session = uploads.firstOrNull { it.id == jobId }?.uploadSession
+            withContext(Dispatchers.IO) {
+                exported.directory.deleteRecursively()
+                if (session != null) client.deleteUpload(session, base)
+            }
+            uploads.removeAll { it.id == jobId }
+            runTokens.remove(jobId)
+            place(photo)
         } catch (error: CancellationException) {
             clearSpeed(jobId)
             throw error
@@ -604,6 +653,9 @@ class AppModel(private val app: Application) {
         if (runTokens[id] != token) return
         val index = uploads.indexOfFirst { it.id == id }
         if (index < 0) return
+        if (speedMarks[id] == null) {
+            speedMarks[id] = System.currentTimeMillis() to sent
+        }
         if (expected > 0 && sent >= expected) {
             beginConfirming(id, index, sent, expected)
             return
@@ -619,7 +671,7 @@ class AppModel(private val app: Application) {
             bytesSent = sent,
             bytesExpected = expected.coerceAtLeast(0),
             phase = "正在上传",
-            progress = 0.7 + 0.3 * fraction,
+            progress = fraction,
         )
     }
 
@@ -716,6 +768,83 @@ class AppModel(private val app: Application) {
         val changed = job.phase != phase
         uploads[index] = job.copy(phase = phase, progress = progress.coerceIn(0.0, 1.0))
         if (changed) log("${job.title}：$phase")
+    }
+
+    private fun rememberUpload(id: String, token: Int, session: String? = null, directory: String? = null) {
+        if (!current(id, token)) return
+        val index = uploads.indexOfFirst { it.id == id }
+        if (index < 0) return
+        val job = uploads[index]
+        uploads[index] = job.copy(
+            uploadSession = session ?: job.uploadSession,
+            exportDirectory = directory ?: job.exportDirectory,
+        )
+    }
+
+    private fun discardUpload(job: UploadJob, base: String?) {
+        val directory = job.exportDirectory
+        val session = job.uploadSession
+        scope.launch(Dispatchers.IO) {
+            if (directory != null) File(directory).deleteRecursively()
+            if (session != null && base != null) client.deleteUpload(session, base)
+        }
+    }
+
+    private fun storeExport(bundle: ExportBundle) {
+        val json = JSONObject()
+            .put("kind", bundle.kind.wire)
+            .put("width", bundle.width)
+            .put("height", bundle.height)
+        bundle.image?.let { json.put("image", it.name) }
+        bundle.video?.let { json.put("video", it.name) }
+        bundle.thumbnail?.let { json.put("thumbnail", it.name) }
+        bundle.imageFilename?.let { json.put("imageFilename", it) }
+        bundle.videoFilename?.let { json.put("videoFilename", it) }
+        bundle.imageType?.let { json.put("imageType", it) }
+        bundle.videoType?.let { json.put("videoType", it) }
+        bundle.duration?.let { json.put("duration", it) }
+        bundle.takenAt?.let { json.put("takenAt", it) }
+        bundle.contentId?.let { json.put("contentId", it) }
+        bundle.latitude?.let { json.put("latitude", it) }
+        bundle.longitude?.let { json.put("longitude", it) }
+        File(bundle.directory, "export.json").writeText(json.toString())
+    }
+
+    private fun readExport(directory: File): ExportBundle? {
+        val manifest = File(directory, "export.json")
+        if (!manifest.isFile) return null
+        val json = runCatching { JSONObject(manifest.readText()) }.getOrNull() ?: return null
+        if (!json.has("kind")) return null
+        fun file(key: String): File? {
+            val name = json.optString(key)
+            if (name.isEmpty()) return null
+            val child = File(directory, name)
+            return if (child.isFile) child else null
+        }
+        val image = file("image")
+        val video = file("video")
+        val thumbnail = file("thumbnail")
+        if (json.has("image") && image == null) return null
+        if (json.has("video") && video == null) return null
+        if (json.has("thumbnail") && thumbnail == null) return null
+        return ExportBundle(
+            directory = directory,
+            kind = PhotoKind.from(json.optString("kind")),
+            image = image,
+            video = video,
+            thumbnail = thumbnail,
+            imageFilename = json.optString("imageFilename").ifEmpty { null },
+            videoFilename = json.optString("videoFilename").ifEmpty { null },
+            imageType = json.optString("imageType").ifEmpty { null },
+            videoType = json.optString("videoType").ifEmpty { null },
+            width = json.optInt("width"),
+            height = json.optInt("height"),
+            duration = if (json.has("duration")) json.getDouble("duration") else null,
+            takenAt = if (json.has("takenAt")) json.getLong("takenAt") else null,
+            contentId = json.optString("contentId").ifEmpty { null },
+            latitude = if (json.has("latitude")) json.getDouble("latitude") else null,
+            longitude = if (json.has("longitude")) json.getDouble("longitude") else null,
+        )
     }
 
     private fun failUpload(id: String, token: Int, message: String) {

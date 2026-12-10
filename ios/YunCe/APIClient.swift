@@ -1,6 +1,8 @@
 import CryptoKit
 import Foundation
 
+struct UploadSessionMismatch: Error {}
+
 enum APIError: LocalizedError {
     case badURL
     case server(status: Int, message: String)
@@ -101,6 +103,26 @@ enum MediaCache {
             return fallback
         }
         return value
+    }
+}
+
+private final class UploadCursor {
+    var image: Int64
+    var video: Int64
+    var thumbnail: Int64
+    var total: Int64
+    var progress: (Int64, Int64) -> Void
+
+    init(image: Int64, video: Int64, thumbnail: Int64, total: Int64, progress: @escaping (Int64, Int64) -> Void) {
+        self.image = image
+        self.video = video
+        self.thumbnail = thumbnail
+        self.total = total
+        self.progress = progress
+    }
+
+    func report() {
+        progress(image + video + thumbnail, total)
     }
 }
 
@@ -331,6 +353,66 @@ final class APIClient {
         return try Self.decode(CloudPhoto.self, from: payload)
     }
 
+    func deleteUpload(id: String, base: URL) async {
+        let request = makeRequest(base: base, path: "v1/uploads/\(id)", method: "DELETE", query: [])
+        _ = try? await send(request)
+    }
+
+    func uploadParts(
+        session: String,
+        bundle: ExportBundle,
+        base: URL,
+        progress: @escaping (Int64, Int64) -> Void
+    ) async throws -> CloudPhoto {
+        let imageSize = Self.length(bundle.imageURL)
+        let videoSize = Self.length(bundle.videoURL)
+        let thumbSize = Self.length(bundle.thumbnailURL)
+        let total = imageSize + videoSize + thumbSize
+        let opened = try await openUpload(
+            session: session,
+            base: base,
+            image: imageSize,
+            video: videoSize,
+            thumbnail: thumbSize
+        )
+        let cursor = UploadCursor(
+            image: min(opened.image, imageSize),
+            video: min(opened.video, videoSize),
+            thumbnail: min(opened.thumbnail, thumbSize),
+            total: total,
+            progress: progress
+        )
+        cursor.image = try await pump(
+            session: session,
+            base: base,
+            role: "image",
+            file: bundle.imageURL,
+            size: imageSize,
+            offset: cursor.image,
+            report: { cursor.image = $0; cursor.report() }
+        )
+        cursor.video = try await pump(
+            session: session,
+            base: base,
+            role: "video",
+            file: bundle.videoURL,
+            size: videoSize,
+            offset: cursor.video,
+            report: { cursor.video = $0; cursor.report() }
+        )
+        cursor.thumbnail = try await pump(
+            session: session,
+            base: base,
+            role: "thumbnail",
+            file: bundle.thumbnailURL,
+            size: thumbSize,
+            offset: cursor.thumbnail,
+            report: { cursor.thumbnail = $0; cursor.report() }
+        )
+        cursor.report()
+        return try await finishUpload(session: session, bundle: bundle, base: base)
+    }
+
     func upload(bundle: ExportBundle, base: URL, progress: @escaping (Int64, Int64) -> Void) async throws -> CloudPhoto {
         let prepared = try await Task.detached(priority: .userInitiated) {
             try MultipartBody.make(bundle: bundle)
@@ -421,6 +503,139 @@ final class APIClient {
         }
     }
 
+    private func openUpload(
+        session: String,
+        base: URL,
+        image: Int64,
+        video: Int64,
+        thumbnail: Int64
+    ) async throws -> (image: Int64, video: Int64, thumbnail: Int64) {
+        var request = makeRequest(base: base, path: "v1/uploads", method: "POST", query: [])
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "id": session,
+            "image": NSNumber(value: image),
+            "video": NSNumber(value: video),
+            "thumbnail": NSNumber(value: thumbnail)
+        ])
+        let (status, payload) = try await send(request)
+        if status == 409 {
+            throw UploadSessionMismatch()
+        }
+        guard (200...299).contains(status),
+              let object = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] else {
+            throw APIError.server(status: status, message: APIError.explain(data: payload, status: status))
+        }
+        return (Self.number(object["image"]), Self.number(object["video"]), Self.number(object["thumbnail"]))
+    }
+
+    private func pump(
+        session: String,
+        base: URL,
+        role: String,
+        file: URL?,
+        size: Int64,
+        offset start: Int64,
+        report: @escaping (Int64) -> Void
+    ) async throws -> Int64 {
+        guard let file, size > 0 else {
+            report(0)
+            return 0
+        }
+        var offset = start
+        report(offset)
+        while offset < size {
+            let next = try await putChunk(session: session, base: base, role: role, file: file, offset: offset, total: size)
+            if next == offset || next < 0 || next > size {
+                throw APIError.server(status: 409, message: "偏移对不上")
+            }
+            offset = next
+            report(offset)
+        }
+        return offset
+    }
+
+    private func putChunk(
+        session: String,
+        base: URL,
+        role: String,
+        file: URL,
+        offset: Int64,
+        total: Int64
+    ) async throws -> Int64 {
+        let length = Int(min(Int64(4 * 1024 * 1024), total - offset))
+        let data = try Self.slice(file, offset: offset, length: length)
+        guard data.count == length else {
+            throw APIError.server(status: 0, message: "没有读全这一段原文件")
+        }
+        let temporary = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yunce-chunk-\(UUID().uuidString)")
+        try data.write(to: temporary, options: .atomic)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let end = offset + Int64(data.count) - 1
+        var request = makeRequest(base: base, path: "v1/uploads/\(session)/\(role)", method: "PUT", query: [])
+        request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        request.setValue("bytes \(offset)-\(end)/\(total)", forHTTPHeaderField: "Content-Range")
+        let (status, payload) = try await transfers.exchange(request: request, file: temporary)
+        let object = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any]
+        let received = Self.number(object?["received"])
+        if status == 409, object?["received"] != nil {
+            return received
+        }
+        guard (200...299).contains(status) else {
+            throw APIError.server(status: status, message: APIError.explain(data: payload, status: status))
+        }
+        guard object?["received"] != nil else { throw APIError.decoding }
+        return received
+    }
+
+    private func finishUpload(session: String, bundle: ExportBundle, base: URL) async throws -> CloudPhoto {
+        var object: [String: Any] = [
+            "kind": bundle.kind.rawValue,
+            "width": bundle.width,
+            "height": bundle.height
+        ]
+        if let duration = bundle.duration { object["duration"] = duration }
+        if let takenAt = bundle.takenAt { object["taken_at"] = YunCeFormat.iso8601(takenAt) }
+        if let contentID = bundle.contentID, !contentID.isEmpty { object["content_id"] = contentID }
+        if let name = bundle.imageFilename { object["image_filename"] = name }
+        if let name = bundle.videoFilename { object["video_filename"] = name }
+        if let type = bundle.imageType { object["image_type"] = type }
+        if let type = bundle.videoType { object["video_type"] = type }
+        if let latitude = bundle.latitude, let longitude = bundle.longitude {
+            object["latitude"] = latitude
+            object["longitude"] = longitude
+        }
+        let body = try JSONSerialization.data(withJSONObject: object)
+        let temporary = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yunce-complete-\(UUID().uuidString)")
+        try body.write(to: temporary, options: .atomic)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        var request = makeRequest(base: base, path: "v1/uploads/\(session)/complete", method: "POST", query: [])
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let (status, payload) = try await transfers.exchange(request: request, file: temporary)
+        guard (200...299).contains(status) else {
+            throw APIError.server(status: status, message: APIError.explain(data: payload, status: status))
+        }
+        return try Self.decode(CloudPhoto.self, from: payload)
+    }
+
+    private static func length(_ url: URL?) -> Int64 {
+        guard let url, let size = fileSize(url), size > 0 else { return 0 }
+        return size
+    }
+
+    private static func number(_ value: Any?) -> Int64 {
+        (value as? NSNumber)?.int64Value ?? 0
+    }
+
+    private static func slice(_ url: URL, offset: Int64, length: Int) throws -> Data {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        try handle.seek(toOffset: UInt64(offset))
+        return try handle.read(upToCount: length) ?? Data()
+    }
+
     private static func fileSize(_ url: URL) -> Int64? {
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
@@ -441,6 +656,7 @@ private final class TransferBox {
     var storedError: Error?
     var completion: ((Result<Data, Error>) -> Void)?
     var downloadCompletion: ((Result<URL, Error>) -> Void)?
+    var rawCompletion: ((Result<(Int, Data), Error>) -> Void)?
 }
 
 private final class TransferCenter: NSObject, URLSessionDataDelegate, URLSessionDownloadDelegate {
@@ -466,6 +682,22 @@ private final class TransferCenter: NSObject, URLSessionDataDelegate, URLSession
                 box.completion = { result in
                     continuation.resume(with: result)
                 }
+                store(box, for: task)
+                task.resume()
+            }
+        } onCancel: {
+            holder.task?.cancel()
+        }
+    }
+
+    func exchange(request: URLRequest, file: URL) async throws -> (Int, Data) {
+        let holder = UploadTaskHolder()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let task = session.uploadTask(with: request, fromFile: file)
+                holder.task = task
+                let box = TransferBox()
+                box.rawCompletion = { continuation.resume(with: $0) }
                 store(box, for: task)
                 task.resume()
             }
@@ -565,6 +797,16 @@ private final class TransferCenter: NSObject, URLSessionDataDelegate, URLSession
         lock.unlock()
         guard let box else { return }
 
+        if box.rawCompletion != nil {
+            if let error {
+                box.rawCompletion?(.failure(Self.mapped(error)))
+            } else {
+                let status = (task.response as? HTTPURLResponse)?.statusCode ?? 0
+                box.rawCompletion?(.success((status, box.data)))
+            }
+            return
+        }
+
         if let error {
             fail(box, error)
             return
@@ -600,14 +842,16 @@ private final class TransferCenter: NSObject, URLSessionDataDelegate, URLSession
     }
 
     private func fail(_ box: TransferBox, _ error: Error) {
-        let mapped: Error
-        if let urlError = error as? URLError {
-            mapped = urlError.code == .cancelled ? CancellationError() : APIError.transport(urlError)
-        } else {
-            mapped = error
-        }
+        let mapped = Self.mapped(error)
         box.completion?(.failure(mapped))
         box.downloadCompletion?(.failure(mapped))
+    }
+
+    private static func mapped(_ error: Error) -> Error {
+        if let urlError = error as? URLError {
+            return urlError.code == .cancelled ? CancellationError() : APIError.transport(urlError)
+        }
+        return error
     }
 }
 

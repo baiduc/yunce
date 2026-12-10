@@ -84,6 +84,8 @@ struct UploadJob: Identifiable, Equatable {
     var speedBytes: Double = 0
     var bytesSent: Int64 = 0
     var bytesExpected: Int64 = 0
+    var uploadSession: String?
+    var exportDirectory: String?
 }
 
 struct UploadLogLine: Identifiable, Equatable {

@@ -1,6 +1,7 @@
 package com.yunce.photo.net
 
 import com.yunce.photo.model.ApiException
+import com.yunce.photo.model.ApiException.UploadSessionMismatch
 import com.yunce.photo.model.CloudPhoto
 import com.yunce.photo.model.ExportBundle
 import com.yunce.photo.model.PhotoPage
@@ -21,6 +22,7 @@ import okio.source
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.io.RandomAccessFile
 import java.net.Proxy
 import java.net.ProxySelector
 import java.net.SocketAddress
@@ -123,6 +125,8 @@ class ApiClient {
         .retryOnConnectionFailure(false)
         .build()
 
+    private val chunkBytes = 4 * 1024 * 1024
+
     private val transferClient = OkHttpClient.Builder()
         .directOnLan()
         .connectTimeout(30, TimeUnit.SECONDS)
@@ -198,6 +202,149 @@ class ApiClient {
             .build()
         val payload = data(request, transferClient)
         parseCloudPhoto(JSONObject(payload))
+    }
+
+    fun deleteUpload(sessionId: String, base: String) {
+        try {
+            val request = Request.Builder()
+                .url(httpUrl(base, "v1/uploads/$sessionId"))
+                .delete()
+                .build()
+            jsonClient.newCall(request).execute().close()
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+        }
+    }
+
+    fun uploadResumable(
+        sessionId: String,
+        bundle: ExportBundle,
+        base: String,
+        progress: (sent: Long, expected: Long) -> Unit,
+    ): CloudPhoto = attempt {
+        val sizes = longArrayOf(
+            bundle.image?.length() ?: 0L,
+            bundle.video?.length() ?: 0L,
+            bundle.thumbnail?.length() ?: 0L,
+        )
+        val files = arrayOf(bundle.image, bundle.video, bundle.thumbnail)
+        val roles = arrayOf("image", "video", "thumbnail")
+        val total = sizes.sum()
+        val opened = openSession(sessionId, base, sizes)
+        val at = LongArray(3) { index -> opened[index].coerceAtMost(sizes[index]) }
+        fun report() = progress(at.sum(), total)
+        report()
+        for (index in roles.indices) {
+            at[index] = sendRole(sessionId, base, roles[index], files[index], sizes[index], at[index]) { offset ->
+                at[index] = offset
+                report()
+            }
+        }
+        report()
+        finishSession(sessionId, bundle, base)
+    }
+
+    private fun openSession(sessionId: String, base: String, sizes: LongArray): LongArray {
+        val body = JSONObject()
+            .put("id", sessionId)
+            .put("image", sizes[0])
+            .put("video", sizes[1])
+            .put("thumbnail", sizes[2])
+        val request = Request.Builder()
+            .url(httpUrl(base, "v1/uploads"))
+            .post(body.toString().toRequestBody("application/json".toMediaType()))
+            .header("Accept", "application/json")
+            .build()
+        jsonClient.newCall(request).execute().use { response ->
+            val payload = response.body?.string().orEmpty()
+            if (response.code == 409) throw UploadSessionMismatch()
+            if (response.code !in 200..299) {
+                throw ApiException.Server(response.code, ApiException.explain(payload, response.code))
+            }
+            val json = JSONObject(payload)
+            return longArrayOf(json.getLong("image"), json.getLong("video"), json.getLong("thumbnail"))
+        }
+    }
+
+    private fun sendRole(
+        sessionId: String,
+        base: String,
+        role: String,
+        file: File?,
+        size: Long,
+        start: Long,
+        onOffset: (Long) -> Unit,
+    ): Long {
+        if (file == null || size <= 0L) {
+            onOffset(0L)
+            return 0L
+        }
+        var offset = start
+        onOffset(offset)
+        while (offset < size) {
+            val length = minOf(chunkBytes.toLong(), size - offset).toInt()
+            val end = offset + length - 1
+            val body = slice(file, offset, length).toRequestBody("application/octet-stream".toMediaType())
+            val request = Request.Builder()
+                .url(httpUrl(base, "v1/uploads/$sessionId/$role"))
+                .put(body)
+                .header("Content-Type", "application/octet-stream")
+                .header("Content-Range", "bytes $offset-$end/$size")
+                .header("Accept", "application/json")
+                .build()
+            transferClient.newCall(request).execute().use { response ->
+                val payload = response.body?.string().orEmpty()
+                val json = runCatching { JSONObject(payload) }.getOrNull()
+                val received = json?.optLong("received", -1L) ?: -1L
+                if ((response.code == 409 && received >= 0L) || (response.code in 200..299 && received >= 0L)) {
+                    if (received == offset || received > size) {
+                        throw ApiException.Server(response.code, "偏移对不上")
+                    }
+                    offset = received
+                } else {
+                    throw ApiException.Server(response.code, ApiException.explain(payload, response.code))
+                }
+            }
+            onOffset(offset)
+        }
+        return offset
+    }
+
+    private fun finishSession(sessionId: String, bundle: ExportBundle, base: String): CloudPhoto {
+        val body = JSONObject()
+            .put("kind", bundle.kind.wire)
+            .put("width", bundle.width)
+            .put("height", bundle.height)
+        if (bundle.duration != null) {
+            body.put("duration", bundle.duration)
+        }
+        if (bundle.takenAt != null) body.put("taken_at", YunCeFormat.iso8601(bundle.takenAt))
+        if (!bundle.contentId.isNullOrEmpty()) body.put("content_id", bundle.contentId)
+        if (bundle.imageFilename != null) body.put("image_filename", bundle.imageFilename)
+        if (bundle.videoFilename != null) body.put("video_filename", bundle.videoFilename)
+        if (bundle.imageType != null) body.put("image_type", bundle.imageType)
+        if (bundle.videoType != null) body.put("video_type", bundle.videoType)
+        if (bundle.latitude != null && bundle.longitude != null) {
+            body.put("latitude", bundle.latitude)
+            body.put("longitude", bundle.longitude)
+        }
+        val request = Request.Builder()
+            .url(httpUrl(base, "v1/uploads/$sessionId/complete"))
+            .post(body.toString().toRequestBody("application/json".toMediaType()))
+            .header("Accept", "application/json")
+            .build()
+        val payload = data(request, transferClient)
+        return parseCloudPhoto(JSONObject(payload))
+    }
+
+    private fun slice(file: File, offset: Long, length: Int): ByteArray {
+        RandomAccessFile(file, "r").use { input ->
+            input.seek(offset)
+            val bytes = ByteArray(length)
+            input.readFully(bytes)
+            return bytes
+        }
     }
 
     fun download(url: String, destination: File, progress: (Double) -> Unit): File = attempt {

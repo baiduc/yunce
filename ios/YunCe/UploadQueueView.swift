@@ -62,7 +62,7 @@ struct UploadQueueView: View {
                 Text("没有正在上传的任务")
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(Theme.ink)
-                Text("\(model.waitingCount) 项还在等待。点继续后会从第一项重新开始。")
+                Text("\(model.waitingCount) 项还在等待。点继续后从第一项接着传，服务器已经收到的部分不会重来。")
                     .font(.footnote)
                     .foregroundStyle(Theme.muted)
                 Button("继续上传") { model.resumeUploads() }

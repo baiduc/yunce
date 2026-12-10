@@ -95,6 +95,8 @@ data class UploadJob(
     val speedBytes: Double = 0.0,
     val bytesSent: Long = 0,
     val bytesExpected: Long = 0,
+    val uploadSession: String? = null,
+    val exportDirectory: String? = null,
 )
 
 data class UploadLogLine(
@@ -354,6 +356,7 @@ sealed class ApiException(message: String) : Exception(message) {
     class Server(val status: Int, message: String) : ApiException(message)
     class Transport(message: String) : ApiException(message)
     class Decoding : ApiException("服务器返回的数据无法识别")
+    class UploadSessionMismatch : ApiException("长度和已有会话不一致")
 
     companion object {
         fun explain(body: String, status: Int): String {

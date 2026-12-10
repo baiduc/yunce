@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
 
-from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
@@ -31,8 +31,13 @@ from pydantic import BaseModel
 
 log = logging.getLogger("yunce")
 db_lock = threading.Lock()
+upload_lock = threading.Lock()
 conn: sqlite3.Connection | None = None
 MAX_BYTES = 4 * 1024 * 1024 * 1024
+CHUNK_LIMIT = 4 * 1024 * 1024
+UPLOAD_ROLES = ("image", "video", "thumbnail")
+UPLOAD_ID = re.compile(r"^[A-Za-z0-9-]{8,80}$")
+CONTENT_RANGE = re.compile(r"^bytes (\d+)-(\d+)/(\d+)$")
 LOCAL_USER_ID = "local"
 
 SCHEMA = """
@@ -672,6 +677,331 @@ def find_digest(body: DigestQuery):
             raise HTTPException(404, "云册里还没有这份文件")
         existing = remember_coordinates(existing, latitude, longitude)
     return photo_out(existing, deduped=True)
+
+
+class UploadOpen(BaseModel):
+    id: str
+    image: int = 0
+    video: int = 0
+    thumbnail: int = 0
+
+
+class UploadFinish(BaseModel):
+    kind: str
+    width: int = 0
+    height: int = 0
+    duration: float | None = None
+    taken_at: str | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+    content_id: str | None = None
+    image_filename: str | None = None
+    video_filename: str | None = None
+    image_type: str | None = None
+    video_type: str | None = None
+
+
+def upload_root() -> Path:
+    root = data_root() / "uploads"
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def check_upload_id(value: str) -> str:
+    if not UPLOAD_ID.fullmatch(value or ""):
+        raise HTTPException(400, "上传编号不正确")
+    return value
+
+
+def read_upload_meta(folder: Path) -> dict:
+    return json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+
+
+def write_upload_meta(folder: Path, meta: dict) -> None:
+    temporary = folder / "meta.json.tmp"
+    temporary.write_text(json.dumps(meta), encoding="utf-8")
+    os.replace(temporary, folder / "meta.json")
+
+
+def upload_part(folder: Path, role: str) -> Path:
+    return folder / f"{role}.part"
+
+
+def align_part(folder: Path, meta: dict, role: str) -> int:
+    """已提交的长度写在 meta 里。文件比它长，说明上次追加没记完，截回去。"""
+    path = upload_part(folder, role)
+    have = int(meta.get("received", {}).get(role, 0))
+    if path.exists():
+        size = path.stat().st_size
+        if size > have:
+            with path.open("r+b") as handle:
+                handle.truncate(have)
+        elif size < have:
+            have = size
+            meta.setdefault("received", {})[role] = size
+            write_upload_meta(folder, meta)
+    elif have:
+        have = 0
+        meta.setdefault("received", {})[role] = 0
+        write_upload_meta(folder, meta)
+    return have
+
+
+def hash_file(path: Path, hasher) -> None:
+    with path.open("rb") as handle:
+        while True:
+            block = handle.read(1024 * 1024)
+            if not block:
+                break
+            hasher.update(block)
+
+
+def offset_conflict(received: int) -> JSONResponse:
+    return JSONResponse({"received": received, "detail": "偏移对不上"}, status_code=409)
+
+
+@app.post("/v1/uploads")
+def open_upload(body: UploadOpen):
+    upload_id = check_upload_id(body.id)
+    sizes = {"image": body.image, "video": body.video, "thumbnail": body.thumbnail}
+    for size in sizes.values():
+        if size < 0 or size > MAX_BYTES:
+            raise HTTPException(413, "文件太大")
+    folder = upload_root() / upload_id
+    with upload_lock:
+        if (folder / "meta.json").exists():
+            meta = read_upload_meta(folder)
+            expected = {role: int(meta["expected"][role]) for role in UPLOAD_ROLES}
+            if expected != sizes:
+                raise HTTPException(409, "长度和已有会话不一致")
+            received = {role: align_part(folder, meta, role) for role in UPLOAD_ROLES}
+        else:
+            folder.mkdir(parents=True, exist_ok=True)
+            meta = {"expected": sizes, "received": {role: 0 for role in UPLOAD_ROLES}}
+            write_upload_meta(folder, meta)
+            received = {role: 0 for role in UPLOAD_ROLES}
+    return {"id": upload_id, "image": received["image"], "video": received["video"], "thumbnail": received["thumbnail"]}
+
+
+@app.put("/v1/uploads/{upload_id}/{role}")
+async def append_upload(upload_id: str, role: str, request: Request):
+    upload_id = check_upload_id(upload_id)
+    if role not in UPLOAD_ROLES:
+        raise HTTPException(404, "没有这个文件")
+    header = request.headers.get("content-range", "").strip()
+    match = CONTENT_RANGE.fullmatch(header)
+    if match is None:
+        raise HTTPException(400, "缺少分段范围")
+    start = int(match.group(1))
+    end = int(match.group(2))
+    total = int(match.group(3))
+    if start < 0 or end < start or total <= 0 or end >= total:
+        raise HTTPException(400, "分段范围不正确")
+    length = end - start + 1
+    if length > CHUNK_LIMIT:
+        raise HTTPException(413, "这一段太大")
+
+    folder = upload_root() / upload_id
+    incoming = folder / f"{role}.{uuid.uuid4().hex}.incoming"
+    got = 0
+    try:
+        incoming.parent.mkdir(parents=True, exist_ok=True)
+        with incoming.open("wb") as handle:
+            async for block in request.stream():
+                if not block:
+                    continue
+                got += len(block)
+                if got > length:
+                    raise HTTPException(400, "分段长度对不上")
+                handle.write(block)
+        if got != length:
+            raise HTTPException(400, "分段长度对不上")
+        with upload_lock:
+            if not (folder / "meta.json").exists():
+                raise HTTPException(404, "上传会话不存在")
+            meta = read_upload_meta(folder)
+            expected = int(meta["expected"][role])
+            if total != expected or total > MAX_BYTES:
+                raise HTTPException(409, "总长度和会话不一致")
+            have = align_part(folder, meta, role)
+            if start + length <= have:
+                return {"received": have}
+            if start != have or meta.get("sealed"):
+                return offset_conflict(have)
+            part = upload_part(folder, role)
+            with part.open("ab") as output, incoming.open("rb") as source:
+                shutil.copyfileobj(source, output, 1024 * 1024)
+            new_size = part.stat().st_size
+            if new_size != have + length:
+                with part.open("r+b") as handle:
+                    handle.truncate(have)
+                raise HTTPException(500, "写入这一段失败")
+            meta.setdefault("received", {})[role] = new_size
+            write_upload_meta(folder, meta)
+            return {"received": new_size}
+    finally:
+        incoming.unlink(missing_ok=True)
+
+
+@app.post("/v1/uploads/{upload_id}/complete", response_model=PhotoOut)
+def finish_upload(upload_id: str, body: UploadFinish, response: Response):
+    upload_id = check_upload_id(upload_id)
+    folder = upload_root() / upload_id
+    kind = body.kind
+    if kind not in {"image", "live", "video"}:
+        raise HTTPException(400, "类型不正确")
+    width = max(0, min(body.width, 200_000))
+    height = max(0, min(body.height, 200_000))
+    duration = body.duration
+    if duration is not None and (duration < 0 or duration > 24 * 3600):
+        raise HTTPException(400, "时长不正确")
+    with upload_lock:
+        if not (folder / "meta.json").exists():
+            raise HTTPException(404, "上传会话不存在")
+        meta = read_upload_meta(folder)
+        received = {role: align_part(folder, meta, role) for role in UPLOAD_ROLES}
+        expected = {role: int(meta["expected"][role]) for role in UPLOAD_ROLES}
+        if received != expected:
+            raise HTTPException(409, "还有数据没传完")
+        meta["sealed"] = True
+        write_upload_meta(folder, meta)
+
+    taken = parse_taken_at(body.taken_at)
+    latitude, longitude = parse_coordinates(body.latitude, body.longitude)
+    content = blank(body.content_id)
+    if content:
+        content = content[:128]
+    image_name = display_name(body.image_filename)
+    video_name = display_name(body.video_filename)
+    image_size = received["image"]
+    video_size = received["video"]
+    thumb_size = received["thumbnail"]
+
+    photo_id = str(uuid.uuid4())
+    photo_dir = data_root() / "blobs" / LOCAL_USER_ID / photo_id
+    photo_dir.mkdir(parents=True, exist_ok=True)
+    created = False
+    try:
+        hasher = hashlib.sha256()
+        hasher.update(kind.encode())
+        hasher.update(b"\0")
+        image_path = photo_dir / f"image.{extension(image_name, 'jpg')}"
+        if image_size:
+            hash_file(upload_part(folder, "image"), hasher)
+            shutil.copyfile(upload_part(folder, "image"), image_path)
+        hasher.update(b"\0")
+        video_path = photo_dir / f"video.{extension(video_name, 'mov')}"
+        if video_size:
+            hash_file(upload_part(folder, "video"), hasher)
+            shutil.copyfile(upload_part(folder, "video"), video_path)
+        thumb_path = photo_dir / "thumb.jpg"
+        if thumb_size:
+            shutil.copyfile(upload_part(folder, "thumbnail"), thumb_path)
+
+        if kind == "live" and (image_size == 0 or video_size == 0):
+            raise HTTPException(400, "实况图需要同时上传静图和配套视频")
+        if kind == "image" and image_size == 0:
+            raise HTTPException(400, "缺少照片文件")
+        if kind == "video" and video_size == 0:
+            raise HTTPException(400, "缺少视频文件")
+
+        digest = hasher.hexdigest()
+        created_at = now()
+        sort_at = taken or created_at
+        record = {
+            "id": photo_id,
+            "user_id": LOCAL_USER_ID,
+            "kind": kind,
+            "width": width,
+            "height": height,
+            "duration": duration,
+            "taken_at": taken,
+            "created_at": created_at,
+            "sort_at": sort_at,
+            "byte_size": image_size + video_size + thumb_size,
+            "sha256": digest,
+            "content_id": content,
+            "image_path": relative_path(image_path) if image_size else None,
+            "video_path": relative_path(video_path) if video_size else None,
+            "thumb_path": relative_path(thumb_path) if thumb_size else None,
+            "image_filename": image_name,
+            "video_filename": video_name,
+            "image_type": clean_media_type(body.image_type, "image/jpeg") if image_size else None,
+            "video_type": clean_media_type(body.video_type, "video/quicktime") if video_size else None,
+            "latitude": latitude,
+            "longitude": longitude,
+        }
+        try:
+            with db_lock:
+                db().execute(
+                    """
+                    INSERT INTO photos (
+                        id, user_id, kind, width, height, duration, taken_at, created_at, sort_at,
+                        byte_size, sha256, content_id, image_path, video_path, thumb_path,
+                        image_filename, video_filename, image_type, video_type, latitude, longitude
+                    ) VALUES (
+                        :id, :user_id, :kind, :width, :height, :duration, :taken_at, :created_at, :sort_at,
+                        :byte_size, :sha256, :content_id, :image_path, :video_path, :thumb_path,
+                        :image_filename, :video_filename, :image_type, :video_type, :latitude, :longitude
+                    )
+                    """,
+                    record,
+                )
+                db().commit()
+            created = True
+            shutil.rmtree(folder, ignore_errors=True)
+            response.status_code = 201
+            return PhotoOut(
+                id=photo_id,
+                kind=kind,
+                width=width,
+                height=height,
+                duration=duration,
+                taken_at=taken,
+                created_at=created_at,
+                byte_size=record["byte_size"],
+                image_filename=image_name,
+                video_filename=video_name,
+                image_type=record["image_type"],
+                video_type=record["video_type"],
+                has_image=image_size > 0,
+                has_video=video_size > 0,
+                content_id=content,
+                latitude=latitude,
+                longitude=longitude,
+                deduped=False,
+            )
+        except sqlite3.IntegrityError:
+            with db_lock:
+                db().rollback()
+                existing = db().execute(
+                    "SELECT * FROM photos WHERE user_id = ? AND sha256 = ?",
+                    (LOCAL_USER_ID, digest),
+                ).fetchone()
+                existing = remember_coordinates(existing, latitude, longitude)
+            if existing is None:
+                raise
+            created = True
+            shutil.rmtree(folder, ignore_errors=True)
+            response.status_code = 200
+            return photo_out(existing, deduped=True)
+    except HTTPException:
+        raise
+    except Exception as error:
+        log.exception("upload failed")
+        raise HTTPException(500, "保存照片时出错") from error
+    finally:
+        if not created:
+            shutil.rmtree(photo_dir, ignore_errors=True)
+
+
+@app.delete("/v1/uploads/{upload_id}", status_code=204)
+def cancel_upload(upload_id: str):
+    upload_id = check_upload_id(upload_id)
+    folder = upload_root() / upload_id
+    with upload_lock:
+        shutil.rmtree(folder, ignore_errors=True)
+    return Response(status_code=204)
 
 
 @app.post("/v1/photos", response_model=PhotoOut)
