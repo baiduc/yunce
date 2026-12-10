@@ -9,8 +9,11 @@ struct PhotoDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var currentID: String
     @State private var still: UIImage?
+    @State private var stillFor: String?
     @State private var liveRemote: URL?
+    @State private var liveFor: String?
     @State private var videoURL: URL?
+    @State private var videoFor: String?
     @State private var progress: Double = 0
     @State private var status = ""
     @State private var failure: String?
@@ -120,12 +123,27 @@ struct PhotoDetailView: View {
         }
     }
 
+    private var previewImage: UIImage? {
+        let full = stillFor == item.id ? still : nil
+        return full ?? model.thumbnails.images[item.id]
+    }
+
+    private var activeLiveURL: URL? {
+        guard item.kind == .live, liveFor == item.id else { return nil }
+        return liveRemote
+    }
+
+    private var activeVideoURL: URL? {
+        guard item.kind == .video, videoFor == item.id else { return nil }
+        return videoURL
+    }
+
     @ViewBuilder
     private func media(width: CGFloat) -> some View {
-        if let liveRemote {
+        if let liveRemote = activeLiveURL {
             LiveStreamPlayer(
                 url: liveRemote,
-                still: still,
+                still: previewImage,
                 input: viewerInput(reserveBottom: false, width: width),
                 onFailure: { message in
                     failure = message
@@ -133,7 +151,7 @@ struct PhotoDetailView: View {
                 }
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if let videoURL {
+        } else if let videoURL = activeVideoURL {
             StreamingVideoPlayer(
                 url: videoURL,
                 attempt: playbackAttempt,
@@ -146,8 +164,8 @@ struct PhotoDetailView: View {
                 }
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if let still {
-            StillPhotoView(image: still, onSingleTap: toggleChrome, onDoubleTap: toggleZoom)
+        } else if let image = previewImage {
+            StillPhotoView(image: image, onSingleTap: toggleChrome, onDoubleTap: toggleZoom)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if failure == nil {
             ProgressView()
@@ -379,7 +397,7 @@ struct PhotoDetailView: View {
                     .foregroundStyle(Theme.muted)
             }
 
-            if item.kind == .video, videoURL != nil, failure == nil, status.isEmpty {
+            if item.kind == .video, activeVideoURL != nil, failure == nil, status.isEmpty {
                 videoTransport
             }
 
@@ -435,11 +453,11 @@ struct PhotoDetailView: View {
     }
 
     private var showCenterPlay: Bool {
-        item.kind == .video && videoURL != nil && failure == nil && playback.started && !playback.playing
+        item.kind == .video && activeVideoURL != nil && failure == nil && playback.started && !playback.playing
     }
 
     private var showBuffering: Bool {
-        item.kind == .video && videoURL != nil && failure == nil && playback.buffering
+        item.kind == .video && activeVideoURL != nil && failure == nil && playback.buffering
     }
 
     private var videoTransport: some View {
@@ -499,48 +517,63 @@ struct PhotoDetailView: View {
         failure = nil
         notice = nil
         playback.reset()
-        let subject = item
-        still = nil
-        liveRemote = nil
-        videoURL = nil
         progress = 0
-        if subject.kind == .video {
+        status = ""
+        let subject = item
+        model.loadThumb(subject.id)
+        switch subject.kind {
+        case .video:
             playbackAttempt += 1
+            liveRemote = nil
+            liveFor = nil
+            guard let url = model.remoteURL(subject, role: .video) else {
+                videoURL = nil
+                videoFor = nil
+                failure = "还没有连上电脑"
+                return
+            }
+            videoURL = url
+            videoFor = subject.id
+            return
+        case .live:
+            videoURL = nil
+            videoFor = nil
+            guard let remote = model.remoteURL(subject, role: .video) else {
+                liveRemote = nil
+                liveFor = nil
+                failure = "还没有连上电脑"
+                return
+            }
+            liveRemote = remote
+            liveFor = subject.id
+        case .image:
+            liveRemote = nil
+            liveFor = nil
+            videoURL = nil
+            videoFor = nil
         }
         do {
-            switch subject.kind {
-            case .image:
-                status = "正在取回照片"
-                let url = try await model.file(subject, role: .image) { progress = $0 }
-                guard currentID == subject.id else { return }
-                still = UIImage(contentsOfFile: url.path)
-            case .video:
-                guard let url = model.remoteURL(subject, role: .video) else {
-                    failure = "还没有连上电脑"
-                    return
-                }
-                model.loadThumb(subject.id)
-                guard currentID == subject.id else { return }
-                videoURL = url
-                status = ""
-            case .live:
-                status = "正在取回静图"
-                let imageURL = try await model.file(subject, role: .image) { progress = $0 }
-                guard currentID == subject.id else { return }
-                still = UIImage(contentsOfFile: imageURL.path)
-                guard let remote = model.remoteURL(subject, role: .video) else {
-                    failure = "还没有连上电脑"
-                    return
-                }
-                guard currentID == subject.id else { return }
-                liveRemote = remote
+            let url = try await model.file(subject, role: .image) { progress = $0 }
+            guard currentID == subject.id else { return }
+            let image = await decodedStill(at: url.path)
+            guard currentID == subject.id else { return }
+            if let image {
+                still = image
+                stillFor = subject.id
             }
-            status = ""
         } catch is CancellationError {
             return
         } catch {
             failure = error.localizedDescription
             status = ""
+        }
+    }
+
+    private func decodedStill(at path: String) async -> UIImage? {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: UIImage(contentsOfFile: path))
+            }
         }
     }
 

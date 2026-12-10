@@ -649,6 +649,7 @@ struct LiveStreamPlayer: UIViewRepresentable {
 
     func updateUIView(_ view: LiveStage, context: Context) {
         context.coordinator.parent = self
+        context.coordinator.attach(to: view)
         context.coordinator.refreshStill()
     }
 
@@ -660,8 +661,12 @@ struct LiveStreamPlayer: UIViewRepresentable {
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var parent: LiveStreamPlayer
         private var loaded: URL?
-        private var statusObs: NSKeyValueObservation?
+        private var observations: [NSKeyValueObservation] = []
+        private var endObs: NSObjectProtocol?
         private var pressing = false
+        private var introPlayed = false
+        private var playingClip = false
+        private var playGeneration = 0
         private var startPoint: CGPoint = .zero
         private var lastTap: TimeInterval = 0
         private weak var stage: LiveStage?
@@ -681,19 +686,40 @@ struct LiveStreamPlayer: UIViewRepresentable {
             releasePlayer()
             loaded = parent.url
             pressing = false
+            introPlayed = false
+            playingClip = false
+            playGeneration += 1
             refreshStill()
             view.playerView.isHidden = true
             let asset = AVURLAsset(url: parent.url)
             let item = AVPlayerItem(asset: asset)
-            item.preferredForwardBufferDuration = 1
+            item.preferredForwardBufferDuration = 3
             let player = AVPlayer(playerItem: item)
-            player.automaticallyWaitsToMinimizeStalling = false
+            player.automaticallyWaitsToMinimizeStalling = true
+            player.actionAtItemEnd = .pause
             self.player = player
             view.playerView.playerLayer.player = player
-            statusObs = item.observe(\.status, options: [.new]) { [weak self] item, _ in
-                guard item.status == .failed else { return }
-                let message = item.error?.localizedDescription ?? "实况视频打不开"
-                Task { @MainActor in self?.parent.onFailure(message) }
+            observations.append(item.observe(\.status, options: [.new]) { [weak self] item, _ in
+                if item.status == .failed {
+                    let message = item.error?.localizedDescription ?? "实况视频打不开"
+                    DispatchQueue.main.async { self?.parent.onFailure(message) }
+                    return
+                }
+                DispatchQueue.main.async { self?.considerPlayback() }
+            })
+            observations.append(item.observe(\.loadedTimeRanges, options: [.new]) { [weak self] _, _ in
+                DispatchQueue.main.async { self?.considerPlayback() }
+            })
+            observations.append(item.observe(\.isPlaybackLikelyToKeepUp, options: [.new]) { [weak self] _, _ in
+                DispatchQueue.main.async { self?.considerPlayback() }
+            })
+            endObs = NotificationCenter.default.addObserver(
+                forName: .AVPlayerItemDidPlayToEndTime,
+                object: item,
+                queue: .main
+            ) { [weak self] _ in
+                self?.introPlayed = true
+                self?.settle()
             }
         }
 
@@ -701,7 +727,45 @@ struct LiveStreamPlayer: UIViewRepresentable {
             stage?.stillView.image = parent.still
         }
 
+        private func bufferCoversClip() -> Bool {
+            guard let item = player?.currentItem, item.status == .readyToPlay else { return false }
+            let duration = item.duration.seconds
+            guard duration.isFinite, duration > 0.2 else { return false }
+            let need = min(duration, 3.0)
+            for value in item.loadedTimeRanges {
+                let range = value.timeRangeValue
+                let start = range.start.seconds
+                let end = CMTimeGetSeconds(CMTimeRangeGetEnd(range))
+                guard start <= 0.25, end + 0.2 >= need else { continue }
+                if need + 0.25 >= duration { return true }
+                if item.isPlaybackLikelyToKeepUp { return true }
+            }
+            return false
+        }
+
+        private func considerPlayback() {
+            guard !playingClip, bufferCoversClip() else { return }
+            guard pressing || !introPlayed else { return }
+            if !pressing { introPlayed = true }
+            startClip()
+        }
+
+        private func startClip() {
+            playingClip = true
+            playGeneration += 1
+            let generation = playGeneration
+            player?.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                DispatchQueue.main.async {
+                    guard let self, self.playingClip, self.playGeneration == generation else { return }
+                    self.stage?.playerView.isHidden = false
+                    self.player?.play()
+                }
+            }
+        }
+
         private func settle() {
+            playingClip = false
+            playGeneration += 1
             stage?.playerView.isHidden = true
             player?.pause()
             player?.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
@@ -712,8 +776,12 @@ struct LiveStreamPlayer: UIViewRepresentable {
         }
 
         private func releasePlayer() {
-            statusObs?.invalidate()
-            statusObs = nil
+            observations.forEach { $0.invalidate() }
+            observations.removeAll()
+            if let endObs {
+                NotificationCenter.default.removeObserver(endObs)
+                self.endObs = nil
+            }
             player?.pause()
             stage?.playerView.playerLayer.player = nil
             player = nil
@@ -746,12 +814,18 @@ struct LiveStreamPlayer: UIViewRepresentable {
             switch press.state {
             case .began:
                 pressing = true
-                stage?.playerView.isHidden = false
-                player?.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
-                player?.play()
+                playingClip = false
+                playGeneration += 1
+                player?.pause()
+                stage?.playerView.isHidden = true
+                if bufferCoversClip() { introPlayed = true }
+                considerPlayback()
             case .ended, .cancelled, .failed:
                 pressing = false
-                settle()
+                if playingClip {
+                    introPlayed = true
+                    settle()
+                }
             default:
                 break
             }
