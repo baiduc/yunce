@@ -395,7 +395,7 @@ private fun UploadBar(model: AppModel, onClick: () -> Unit) {
             val rate = running.sumOf { it.speedBytes }
             when {
                 rate > 1 -> YunCeFormat.speed(rate)
-                running.any { it.phase == "正在上传" && it.bytesSent > 0 } -> YunCeFormat.speed(rate)
+                running.any { it.phase == "正在上传" && it.speedText.isNotEmpty() } -> YunCeFormat.speed(rate)
                 else -> null
             }
         }

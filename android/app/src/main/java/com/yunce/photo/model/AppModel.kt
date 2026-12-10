@@ -663,21 +663,9 @@ class AppModel(private val app: Application) {
             beginConfirming(id, index, sent, expected)
             return
         }
-        val now = System.currentTimeMillis()
         val job = uploads[index]
-        var speedBytes = job.speedBytes
-        var speedText = job.speedText
-        val mark = speedMarks[id]
-        if (mark == null) {
-            speedMarks[id] = now to sent
-        } else if (sent > mark.second) {
-            val elapsed = (now - mark.first) / 1000.0
-            if (elapsed >= 0.25) {
-                val rate = (sent - mark.second).coerceAtLeast(0) / elapsed
-                speedBytes = rate
-                speedText = YunCeFormat.speed(rate)
-                speedMarks[id] = now to sent
-            }
+        if (speedMarks[id] == null) {
+            speedMarks[id] = System.currentTimeMillis() to sent
         }
         val fraction = if (expected > 0) {
             (sent.toDouble() / expected).coerceIn(0.0, 1.0)
@@ -685,12 +673,10 @@ class AppModel(private val app: Application) {
             job.progress
         }
         uploads[index] = job.copy(
-            bytesSent = sent,
+            bytesSent = maxOf(job.bytesSent, sent),
             bytesExpected = expected.coerceAtLeast(0),
             phase = "正在上传",
             progress = fraction,
-            speedBytes = speedBytes,
-            speedText = speedText,
         )
     }
 
@@ -719,9 +705,13 @@ class AppModel(private val app: Application) {
             val index = uploads.indexOfFirst { it.id == id }
             if (index < 0 || uploads[index].phase != "正在上传") continue
             val sent = uploads[index].bytesSent
-            val mark = speedMarks[id] ?: (now to sent)
+            val mark = speedMarks[id]
+            if (mark == null) {
+                speedMarks[id] = now to sent
+                continue
+            }
             val elapsed = (now - mark.first) / 1000.0
-            if (elapsed < 0.9 || sent == 0L) continue
+            if (elapsed < 0.9) continue
             val rate = (sent - mark.second).coerceAtLeast(0) / elapsed
             uploads[index] = uploads[index].copy(
                 speedBytes = rate,

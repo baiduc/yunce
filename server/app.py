@@ -12,6 +12,7 @@ import json
 import logging
 import math
 import os
+import queue
 import re
 import shutil
 import socket
@@ -789,9 +790,13 @@ def partial_received(received: int) -> JSONResponse:
     return JSONResponse({"received": received, "detail": "还有数据没传完"}, status_code=409)
 
 
-def sync_output(output) -> None:
-    output.flush()
-    os.fsync(output.fileno())
+class UploadSealed(Exception):
+    pass
+
+
+def sync_file(path: Path) -> None:
+    with path.open("rb") as handle:
+        os.fsync(handle.fileno())
 
 
 def commit_received(folder: Path, meta: dict, role: str, size: int) -> None:
@@ -881,70 +886,146 @@ async def append_upload(upload_id: str, role: str, request: Request):
 
     part = upload_part(folder, role)
     got = 0
-    write_seconds = 0.0
+    committed_ref = [committed]
+    written_ref = [0]
+    block_queue: queue.Queue[bytes | None] = queue.Queue(maxsize=128)
+    writer_done = threading.Event()
+    cancel_write = threading.Event()
+
+    def spool() -> None:
+        local_committed = have
+        written = 0
+        try:
+            with part.open("ab") as output:
+                while not cancel_write.is_set():
+                    try:
+                        block = block_queue.get(timeout=0.2)
+                    except queue.Empty:
+                        continue
+                    if block is None:
+                        output.flush()
+                        break
+                    output.write(block)
+                    written += len(block)
+                    written_ref[0] = written
+                    if have + written - local_committed >= COMMIT_EVERY:
+                        output.flush()
+                        new_size = have + written
+                        with upload_lock:
+                            fresh = read_upload_meta(folder)
+                            if fresh.get("sealed"):
+                                raise UploadSealed()
+                            commit_received(folder, fresh, role, new_size)
+                        local_committed = new_size
+                        committed_ref[0] = local_committed
+            committed_ref[0] = local_committed
+            written_ref[0] = written
+        finally:
+            writer_done.set()
+
+    spool_task = asyncio.create_task(asyncio.to_thread(spool))
+    spool_stopped = False
+
+    async def stop_spool() -> None:
+        nonlocal spool_stopped
+        if spool_stopped:
+            return
+        spool_stopped = True
+        cancel_write.set()
+        if not writer_done.is_set():
+            def signal() -> None:
+                while not writer_done.is_set():
+                    try:
+                        block_queue.put(None, timeout=0.2)
+                        return
+                    except queue.Full:
+                        continue
+
+            try:
+                await asyncio.shield(asyncio.to_thread(signal))
+            except Exception:
+                log.exception("结束上传写入时出错")
+        try:
+            await asyncio.shield(spool_task)
+        except Exception:
+            pass
+
+    async def push(item: bytes | None) -> bool:
+        while not writer_done.is_set():
+            try:
+                block_queue.put_nowait(item)
+                return True
+            except queue.Full:
+                await asyncio.sleep(0.02)
+        return False
+
     try:
-        with part.open("ab") as output:
-            async for block in request.stream():
-                if not block:
-                    continue
-                if got + len(block) > length:
-                    raise HTTPException(400, "分段长度对不上")
-                write_started = time.perf_counter()
-                await asyncio.to_thread(output.write, block)
-                write_seconds += time.perf_counter() - write_started
-                got += len(block)
-                if have + got - committed >= COMMIT_EVERY:
-                    await asyncio.to_thread(output.flush)
-                    new_size = have + got
-                    with upload_lock:
-                        fresh = read_upload_meta(folder)
-                        if fresh.get("sealed"):
-                            raise HTTPException(409, "偏移对不上")
-                        commit_received(folder, fresh, role, new_size)
-                    committed = new_size
-            await asyncio.to_thread(sync_output, output)
+        async for block in request.stream():
+            if not block:
+                continue
+            if got + len(block) > length:
+                raise HTTPException(400, "分段长度对不上")
+            if not await push(block):
+                break
+            got += len(block)
+        network_at = time.perf_counter()
+        if not writer_done.is_set():
+            await push(None)
+        await spool_task
         log.info(
-            "上传 %s %s 正文收完 %s/%s 字节，写盘 %.1f 秒，至此 %.1f 秒",
+            "上传 %s %s 正文 %s/%s 字节，网络读完 %.1f 秒，写盘收尾 %.1f 秒",
             short,
             role,
             got,
             length,
-            write_seconds,
-            time.perf_counter() - started,
+            network_at - started,
+            time.perf_counter() - network_at,
         )
-        if got != length:
+        if got != length or written_ref[0] != got:
+            await stop_spool()
             with upload_lock:
-                truncate_part(folder, role, committed)
-            log.info("上传 %s %s 没收全，停在 %s", short, role, committed)
-            return partial_received(committed)
+                truncate_part(folder, role, committed_ref[0])
+            log.info("上传 %s %s 没收全，停在 %s", short, role, committed_ref[0])
+            return partial_received(committed_ref[0])
         final = have + got
         with upload_lock:
             fresh = read_upload_meta(folder)
             if fresh.get("sealed"):
-                truncate_part(folder, role, committed)
-                return offset_conflict(committed)
+                truncate_part(folder, role, committed_ref[0])
+                return offset_conflict(committed_ref[0])
             output_size = part.stat().st_size
             if output_size != final:
-                truncate_part(folder, role, committed)
+                truncate_part(folder, role, committed_ref[0])
                 raise HTTPException(500, "写入这一段失败")
             commit_received(folder, fresh, role, final)
         log.info("上传 %s %s 回复收到 %s，总耗时 %.1f 秒", short, role, final, time.perf_counter() - started)
         return {"received": final}
-    except HTTPException:
+    except UploadSealed:
+        await stop_spool()
         with upload_lock:
-            truncate_part(folder, role, committed)
+            truncate_part(folder, role, committed_ref[0])
+        return offset_conflict(committed_ref[0])
+    except HTTPException:
+        await stop_spool()
+        with upload_lock:
+            truncate_part(folder, role, committed_ref[0])
         raise
     except ClientDisconnect:
+        await stop_spool()
         with upload_lock:
-            truncate_part(folder, role, committed)
-        return partial_received(committed)
+            truncate_part(folder, role, committed_ref[0])
+        return partial_received(committed_ref[0])
     except Exception:
+        await stop_spool()
         with upload_lock:
-            truncate_part(folder, role, committed)
+            truncate_part(folder, role, committed_ref[0])
         raise
     finally:
-        with upload_lock:
-            upload_busy.discard(key)
+        try:
+            await stop_spool()
+        finally:
+            with upload_lock:
+                upload_busy.discard(key)
 
 
 @app.post("/v1/uploads/{upload_id}/complete", response_model=PhotoOut)
@@ -993,15 +1074,18 @@ def finish_upload(upload_id: str, body: UploadFinish, response: Response):
         hasher.update(b"\0")
         image_path = photo_dir / f"image.{extension(image_name, 'jpg')}"
         if image_size:
+            sync_file(upload_part(folder, "image"))
             hash_file(upload_part(folder, "image"), hasher)
             shutil.copyfile(upload_part(folder, "image"), image_path)
         hasher.update(b"\0")
         video_path = photo_dir / f"video.{extension(video_name, 'mov')}"
         if video_size:
+            sync_file(upload_part(folder, "video"))
             hash_file(upload_part(folder, "video"), hasher)
             shutil.copyfile(upload_part(folder, "video"), video_path)
         thumb_path = photo_dir / "thumb.jpg"
         if thumb_size:
+            sync_file(upload_part(folder, "thumbnail"))
             shutil.copyfile(upload_part(folder, "thumbnail"), thumb_path)
 
         if kind == "live" and (image_size == 0 or video_size == 0):

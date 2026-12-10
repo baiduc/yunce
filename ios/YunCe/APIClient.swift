@@ -581,10 +581,18 @@ final class APIClient {
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         request.setValue(String(length), forHTTPHeaderField: "Content-Length")
         request.setValue("bytes \(offset)-\(end)/\(total)", forHTTPHeaderField: "Content-Range")
-        let (status, payload) = try await transfers.exchangeStream(request: request) {
-            SliceFeeder(url: file, offset: offset, length: length)
-        } progress: { sent, _ in
-            handed(sent)
+        let status: Int
+        let payload: Data
+        if offset == 0 {
+            (status, payload) = try await transfers.exchangeFile(request: request, file: file) { sent, _ in
+                handed(min(max(sent, 0), length))
+            }
+        } else {
+            (status, payload) = try await transfers.exchangeStream(request: request) {
+                SliceFeeder(url: file, offset: offset, length: length)
+            } progress: { sent, _ in
+                handed(min(max(sent, 0), length))
+            }
         }
         let object = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any]
         let received = Self.number(object?["received"])
@@ -746,6 +754,35 @@ private final class SliceFeeder: @unchecked Sendable {
     }
 }
 
+private final class ByteProgress: @unchecked Sendable {
+    private let lock = NSLock()
+    private var last: Int64 = -1
+    private var paced = Date.distantPast
+    private let forward: (Int64, Int64) -> Void
+
+    init(_ forward: @escaping (Int64, Int64) -> Void) {
+        self.forward = forward
+    }
+
+    func submit(sent: Int64, expected: Int64) {
+        let now = Date()
+        lock.lock()
+        let due = sent != last && (
+            last < 0
+                || now.timeIntervalSince(paced) >= 0.1
+                || (expected > 0 && sent >= expected)
+        )
+        if due {
+            last = sent
+            paced = now
+        }
+        lock.unlock()
+        if due {
+            forward(sent, expected)
+        }
+    }
+}
+
 private final class TransferBox {
     var data = Data()
     var progress: ((Double) -> Void)?
@@ -807,23 +844,49 @@ private final class TransferCenter: NSObject, URLSessionDataDelegate, URLSession
         }
     }
 
+    func exchangeFile(
+        request: URLRequest,
+        file: URL,
+        progress: @escaping (Int64, Int64) -> Void
+    ) async throws -> (Int, Data) {
+        let holder = UploadTaskHolder()
+        let gate = ByteProgress(progress)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let task = session.uploadTask(with: request, fromFile: file)
+                holder.task = task
+                let box = TransferBox()
+                box.rawCompletion = { continuation.resume(with: $0) }
+                box.uploadProgress = { sent, expected in
+                    gate.submit(sent: sent, expected: expected)
+                }
+                store(box, for: task)
+                task.resume()
+                self.watch(task, gate)
+            }
+        } onCancel: {
+            holder.task?.cancel()
+        }
+    }
+
     func exchangeStream(
         request: URLRequest,
         makeFeeder: @escaping () -> SliceFeeder?,
         progress: @escaping (Int64, Int64) -> Void
     ) async throws -> (Int, Data) {
         let holder = UploadTaskHolder()
+        let gate = ByteProgress(progress)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let task = session.uploadTask(withStreamedRequest: request)
                 holder.task = task
                 let box = TransferBox()
                 box.rawCompletion = { continuation.resume(with: $0) }
+                box.uploadProgress = { sent, expected in
+                    gate.submit(sent: sent, expected: expected)
+                }
                 box.makeStream = { [weak box] in
                     let feeder = makeFeeder()
-                    feeder?.onProgress = { sent in
-                        progress(sent, 0)
-                    }
                     box?.stopStream = { feeder?.stop() }
                     holder.stop = { feeder?.stop() }
                     feeder?.start()
@@ -831,10 +894,23 @@ private final class TransferCenter: NSObject, URLSessionDataDelegate, URLSession
                 }
                 store(box, for: task)
                 task.resume()
+                self.watch(task, gate)
             }
         } onCancel: {
             holder.stop?()
             holder.task?.cancel()
+        }
+    }
+
+    private func watch(_ task: URLSessionTask, _ progress: ByteProgress) {
+        Task {
+            while task.state == .running {
+                progress.submit(sent: task.countOfBytesSent, expected: task.countOfBytesExpectedToSend)
+                try? await Task.sleep(nanoseconds: 200_000_000)
+            }
+            if task.state == .completed {
+                progress.submit(sent: task.countOfBytesSent, expected: task.countOfBytesExpectedToSend)
+            }
         }
     }
 

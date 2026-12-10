@@ -165,7 +165,7 @@ private fun combinedSpeed(model: AppModel): String {
     val running = model.uploads.filter { model.isRunning(it.id) }
     val rate = running.sumOf { it.speedBytes }
     if (rate > 1) return YunCeFormat.speed(rate)
-    if (running.any { it.phase == "正在上传" && it.bytesSent > 0 }) return YunCeFormat.speed(rate)
+    if (running.any { it.phase == "正在上传" && it.speedText.isNotEmpty() }) return YunCeFormat.speed(rate)
     if (running.any { it.phase == "正在上传" }) return "正在上传"
     return "正在读取原文件"
 }

@@ -754,17 +754,8 @@ final class AppModel {
             beginConfirming(id, index: index, sent: sent, expected: expected)
             return
         }
-        let now = Date()
         if speedMarks[id] == nil {
-            speedMarks[id] = (now, sent)
-        } else if let mark = speedMarks[id], sent > mark.bytes {
-            let elapsed = now.timeIntervalSince(mark.time)
-            if elapsed >= 0.25 {
-                let rate = Double(sent - mark.bytes) / elapsed
-                uploads[index].speedBytes = rate
-                uploads[index].speedText = YunCeFormat.speed(rate)
-                speedMarks[id] = (now, sent)
-            }
+            speedMarks[id] = (Date(), sent)
         }
         let fraction = expected > 0 ? min(max(Double(sent) / Double(expected), 0), 1) : uploads[index].progress
         let shown = max(uploads[index].bytesSent, sent)
@@ -800,11 +791,16 @@ final class AppModel {
             guard let index = uploads.firstIndex(where: { $0.id == id }),
                   uploads[index].phase == "正在上传" else { continue }
             let sent = uploads[index].bytesSent
-            let mark = speedMarks[id] ?? (now, sent)
+            guard let mark = speedMarks[id] else {
+                speedMarks[id] = (now, sent)
+                continue
+            }
             let elapsed = now.timeIntervalSince(mark.time)
-            guard elapsed >= 2, sent > 0, sent == mark.bytes else { continue }
-            uploads[index].speedBytes = 0
-            uploads[index].speedText = YunCeFormat.speed(0)
+            guard elapsed >= 0.9 else { continue }
+            let delta = sent - mark.bytes
+            let rate = delta > 0 ? Double(delta) / elapsed : 0
+            uploads[index].speedBytes = rate
+            uploads[index].speedText = YunCeFormat.speed(rate)
             speedMarks[id] = (now, sent)
         }
     }
