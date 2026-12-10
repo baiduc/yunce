@@ -86,6 +86,7 @@ final class AppModel {
     var banner: String?
     var uploads: [UploadJob] = []
     var logs: [UploadLogLine] = []
+    var submittingLogs = false
     var libraryLimited = false
     var uploadConcurrency: Int
     let thumbnails = ThumbnailStore()
@@ -936,6 +937,26 @@ final class AppModel {
     func cacheVideo(_ photo: CloudPhoto) {
         Task {
             try? await file(photo, role: .video) { _ in }
+        }
+    }
+
+    func submitLogs() {
+        guard !submittingLogs else { return }
+        guard let base = sessionContext() else {
+            log("日志没交到电脑：还没有连接")
+            return
+        }
+        let lines = logs.map { ($0.time, $0.message) }
+        guard !lines.isEmpty else { return }
+        submittingLogs = true
+        Task {
+            defer { submittingLogs = false }
+            do {
+                try await client.submitLogs(base: base, lines: lines)
+                log("日志已交到电脑")
+            } catch {
+                log("日志没交到电脑：\(error.localizedDescription)")
+            }
         }
     }
 

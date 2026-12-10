@@ -64,6 +64,9 @@ fun UploadQueueScreen(model: AppModel, onDismiss: () -> Unit) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("日志", color = colors.live, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
                 if (model.logs.isNotEmpty()) {
+                    TextButton(onClick = { model.submitLogs() }, enabled = !model.submittingLogs) {
+                        Text(if (model.submittingLogs) "提交中" else "提交", color = colors.ink)
+                    }
                     TextButton(onClick = { model.clearLogs() }) { Text("清空", color = colors.muted) }
                 }
             }

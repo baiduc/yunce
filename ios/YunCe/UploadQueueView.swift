@@ -150,6 +150,10 @@ struct UploadQueueView: View {
                     .foregroundStyle(Theme.live)
                 Spacer()
                 if !model.logs.isEmpty {
+                    Button(model.submittingLogs ? "提交中" : "提交") { model.submitLogs() }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.ink)
+                        .disabled(model.submittingLogs)
                     Button("清空") { model.logs.removeAll() }
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(Theme.muted)

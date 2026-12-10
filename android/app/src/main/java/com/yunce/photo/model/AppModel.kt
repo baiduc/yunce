@@ -123,6 +123,7 @@ class AppModel(private val app: Application) {
     var banner by mutableStateOf<String?>(null)
     val uploads = androidx.compose.runtime.mutableStateListOf<UploadJob>()
     val logs = androidx.compose.runtime.mutableStateListOf<UploadLogLine>()
+    var submittingLogs by mutableStateOf(false)
     var libraryLimited by mutableStateOf(false)
     var uploadConcurrency by mutableIntStateOf(1)
     val sending = androidx.compose.runtime.mutableStateListOf<String>()
@@ -385,6 +386,26 @@ class AppModel(private val app: Application) {
 
     fun clearLogs() {
         logs.clear()
+    }
+
+    fun submitLogs() {
+        if (submittingLogs || logs.isEmpty()) return
+        val base = sessionUrl() ?: run {
+            log("日志没交到电脑：还没有连接")
+            return
+        }
+        val snapshot = logs.toList()
+        submittingLogs = true
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { client.submitLogs(base, snapshot) }
+                log("日志已交到电脑")
+            } catch (error: Exception) {
+                log("日志没交到电脑：${error.message ?: "没发出去"}")
+            } finally {
+                submittingLogs = false
+            }
+        }
     }
 
     suspend fun delete(photo: CloudPhoto) {

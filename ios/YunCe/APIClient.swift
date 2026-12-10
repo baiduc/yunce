@@ -353,6 +353,23 @@ final class APIClient {
         return try Self.decode(CloudPhoto.self, from: payload)
     }
 
+    func submitLogs(base: URL, lines: [(Date, String)]) async throws {
+        let payload: [[String: String]] = lines.prefix(800).compactMap { time, message in
+            let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return nil }
+            let clipped = String(text.prefix(1000))
+            return ["time": YunCeFormat.iso8601(time), "message": clipped]
+        }
+        guard !payload.isEmpty else { return }
+        var request = makeRequest(base: base, path: "v1/logs", method: "POST", query: [])
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "platform": "ios",
+            "lines": payload
+        ])
+        _ = try await data(for: request)
+    }
+
     func deleteUpload(id: String, base: URL) async {
         let request = makeRequest(base: base, path: "v1/uploads/\(id)", method: "DELETE", query: [])
         _ = try? await send(request)

@@ -5,6 +5,7 @@ import com.yunce.photo.model.ApiException.UploadSessionMismatch
 import com.yunce.photo.model.CloudPhoto
 import com.yunce.photo.model.ExportBundle
 import com.yunce.photo.model.PhotoPage
+import com.yunce.photo.model.UploadLogLine
 import com.yunce.photo.model.YunCeFormat
 import com.yunce.photo.model.parseCloudPhoto
 import com.yunce.photo.model.parsePhotoPage
@@ -19,6 +20,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okio.BufferedSink
 import okio.source
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
@@ -440,6 +442,27 @@ class ApiClient {
             .build()
         val payload = data(request, transferClient)
         return parseCloudPhoto(JSONObject(payload))
+    }
+
+    fun submitLogs(base: String, lines: List<UploadLogLine>) {
+        val array = JSONArray()
+        for (line in lines.take(800)) {
+            val message = line.message.trim()
+            if (message.isEmpty()) continue
+            array.put(
+                JSONObject()
+                    .put("time", YunCeFormat.iso8601(line.time))
+                    .put("message", message.take(1000)),
+            )
+        }
+        if (array.length() == 0) return
+        val body = JSONObject().put("platform", "android").put("lines", array)
+        val request = Request.Builder()
+            .url(httpUrl(base, "v1/logs"))
+            .post(body.toString().toRequestBody("application/json".toMediaType()))
+            .header("Accept", "application/json")
+            .build()
+        data(request, jsonClient)
     }
 
     fun download(url: String, destination: File, progress: (Double) -> Unit): File = attempt {

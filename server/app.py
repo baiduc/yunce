@@ -117,6 +117,16 @@ class PhotoPage(BaseModel):
     next_before: str | None
 
 
+class ClientLogLine(BaseModel):
+    time: str = ""
+    message: str = ""
+
+
+class ClientLogBatch(BaseModel):
+    platform: str
+    lines: list[ClientLogLine]
+
+
 def data_root() -> Path:
     return Path(os.environ.get("YUNCE_DATA", Path(__file__).resolve().parent / "data"))
 
@@ -157,6 +167,18 @@ def iso(dt: datetime) -> str:
 
 def now() -> str:
     return iso(datetime.now(timezone.utc))
+
+
+def client_clock(value: str) -> str:
+    text = (value or "").strip()
+    parsed_text = text[:-1] + "+00:00" if text.endswith("Z") else text
+    try:
+        parsed = datetime.fromisoformat(parsed_text)
+    except ValueError:
+        return text[:32] or "--:--:--"
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone().strftime("%H:%M:%S")
 
 
 def db() -> sqlite3.Connection:
@@ -614,6 +636,33 @@ def index():
 
 @app.get("/favicon.ico", include_in_schema=False)
 def favicon():
+    return Response(status_code=204)
+
+
+@app.post("/v1/logs", status_code=204)
+def submit_client_logs(body: ClientLogBatch):
+    platform = body.platform.strip().lower()
+    if platform not in {"ios", "android"}:
+        raise HTTPException(400, "来源不正确")
+    rows: list[str] = []
+    for line in body.lines[:800]:
+        message = " ".join((line.message or "").split())
+        if not message:
+            continue
+        rows.append(f"{client_clock(line.time)}  {message[:1000]}")
+    if not rows:
+        raise HTTPException(400, "没有日志")
+    folder = data_root() / "phone-logs"
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    path = folder / f"{stamp}-{platform}.log"
+    if path.exists():
+        path = folder / f"{stamp}-{datetime.now().microsecond // 1000:03d}-{platform}.log"
+    path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    label = "iOS" if platform == "ios" else "安卓"
+    log.info("收到 %s 日志 %s 行，记在 phone-logs/%s", label, len(rows), path.name)
+    for row in rows:
+        log.info("手机 %s", row)
     return Response(status_code=204)
 
 
