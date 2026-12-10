@@ -449,11 +449,24 @@ object PhotoArchive {
             val options = BitmapFactory.Options().apply { inSampleSize = sample }
             BitmapFactory.decodeFile(file.path, options)
         } ?: return false
+        val framed = centerFill(bitmap, 480)
         return try {
-            dest.outputStream().use { bitmap.compress(Bitmap.CompressFormat.JPEG, 82, it) }
+            dest.outputStream().use { framed.compress(Bitmap.CompressFormat.JPEG, 82, it) }
         } finally {
-            bitmap.recycle()
+            if (!framed.isRecycled) framed.recycle()
+            if (bitmap != framed && !bitmap.isRecycled) bitmap.recycle()
         }
+    }
+
+    private fun centerFill(bitmap: Bitmap, side: Int): Bitmap {
+        val size = minOf(bitmap.width, bitmap.height).coerceAtLeast(1)
+        val x = ((bitmap.width - size) / 2).coerceAtLeast(0)
+        val y = ((bitmap.height - size) / 2).coerceAtLeast(0)
+        val square = Bitmap.createBitmap(bitmap, x, y, size, size)
+        if (square.width == side && square.height == side) return square
+        val scaled = Bitmap.createScaledBitmap(square, side, side, true)
+        if (scaled != square && square != bitmap) square.recycle()
+        return scaled
     }
 
     private fun stampExif(jpeg: File, photo: CloudPhoto) {
@@ -556,7 +569,22 @@ fun decodePreview(file: File, maxSide: Int): Bitmap? {
     var sample = 1
     while (bounds.outWidth / sample > maxSide * 2 || bounds.outHeight / sample > maxSide * 2) sample *= 2
     val options = BitmapFactory.Options().apply { inSampleSize = sample.coerceAtLeast(1) }
-    return BitmapFactory.decodeFile(file.path, options)
+    val decoded = BitmapFactory.decodeFile(file.path, options) ?: return null
+    return fitLongestSide(decoded, maxSide)
+}
+
+private fun fitLongestSide(bitmap: Bitmap, maxSide: Int): Bitmap {
+    val longest = maxOf(bitmap.width, bitmap.height)
+    if (longest <= maxSide || longest <= 0) return bitmap
+    val scale = maxSide.toFloat() / longest
+    val scaled = Bitmap.createScaledBitmap(
+        bitmap,
+        (bitmap.width * scale).roundToInt().coerceAtLeast(1),
+        (bitmap.height * scale).roundToInt().coerceAtLeast(1),
+        true,
+    )
+    if (scaled != bitmap) bitmap.recycle()
+    return scaled
 }
 
 private class ImageDecoderSource(val file: File) {

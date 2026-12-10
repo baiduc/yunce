@@ -84,12 +84,12 @@ fun LibraryScreen(model: AppModel) {
     var openPicker by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val maxItems = remember {
-        if (Build.VERSION.SDK_INT >= 33) {
-            val limit = MediaStore.getPickImagesMaxLimit()
-            if (limit > 1) limit.coerceAtMost(100) else 2
+        val limit = if (Build.VERSION.SDK_INT >= 33) {
+            MediaStore.getPickImagesMaxLimit()
         } else {
-            50
+            Int.MAX_VALUE
         }
+        if (limit > 1) limit else 2
     }
     val picker = remember { ActivityResultContracts.PickMultipleVisualMedia(maxItems) }
     val pickLauncher = rememberLauncherForActivityResult(picker) { uris ->
@@ -99,7 +99,11 @@ fun LibraryScreen(model: AppModel) {
         ActivityResultContracts.RequestMultiplePermissions(),
     ) {
         model.libraryLimited = Access.isLimited(context)
-        openPicker = true
+        if (Access.canRead(context) || ActivityResultContracts.PickVisualMedia.isPhotoPickerAvailable(context)) {
+            openPicker = true
+        } else {
+            showDenied = true
+        }
     }
     LaunchedEffect(openPicker) {
         if (!openPicker) return@LaunchedEffect
@@ -175,7 +179,10 @@ fun LibraryScreen(model: AppModel) {
         Box(Modifier.weight(1f)) {
             when {
                 model.isLoading && model.photos.isEmpty() -> {
-                    CircularProgressIndicator(Modifier.align(Alignment.Center), color = colors.live)
+                    Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
+                        CircularProgressIndicator(color = colors.live)
+                        Text("正在同步", color = colors.muted, fontSize = 14.sp, modifier = Modifier.padding(top = 12.dp))
+                    }
                 }
                 model.photos.isEmpty() -> {
                     PullToRefreshBox(

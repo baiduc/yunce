@@ -23,6 +23,22 @@ object Access {
         }
     }
 
+    fun canRead(context: Context): Boolean {
+        return when {
+            Build.VERSION.SDK_INT >= 34 -> {
+                val images = granted(context, Manifest.permission.READ_MEDIA_IMAGES)
+                val videos = granted(context, Manifest.permission.READ_MEDIA_VIDEO)
+                val partial = granted(context, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+                (images && videos) || partial
+            }
+            Build.VERSION.SDK_INT >= 33 -> {
+                granted(context, Manifest.permission.READ_MEDIA_IMAGES) &&
+                    granted(context, Manifest.permission.READ_MEDIA_VIDEO)
+            }
+            else -> granted(context, Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+    }
+
     fun needsWritePermission(context: Context): Boolean {
         return Build.VERSION.SDK_INT <= 28 &&
             !granted(context, Manifest.permission.WRITE_EXTERNAL_STORAGE)

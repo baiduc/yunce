@@ -795,8 +795,32 @@ class UploadSealed(Exception):
 
 
 def sync_file(path: Path) -> None:
-    with path.open("rb") as handle:
-        os.fsync(handle.fileno())
+    # 只读句柄在 Windows 上不能 fsync，会报 Bad file descriptor。
+    fd = os.open(path, os.O_RDWR)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def unseal_upload(folder: Path) -> None:
+    meta_path = folder / "meta.json"
+    if not meta_path.exists():
+        return
+    with upload_lock:
+        if not meta_path.exists():
+            return
+        meta = read_upload_meta(folder)
+        if not meta.get("sealed"):
+            return
+        meta.pop("sealed", None)
+        write_upload_meta(folder, meta)
+
+
+def log_step(upload_id: str, label: str, action) -> None:
+    started = time.perf_counter()
+    action()
+    log.info("上传 %s %s %.1f 秒", upload_id[:8], label, time.perf_counter() - started)
 
 
 def commit_received(folder: Path, meta: dict, role: str, size: int) -> None:
@@ -920,6 +944,11 @@ async def append_upload(upload_id: str, role: str, request: Request):
                         committed_ref[0] = local_committed
             committed_ref[0] = local_committed
             written_ref[0] = written
+        except UploadSealed:
+            raise
+        except Exception:
+            log.exception("上传 %s %s 写盘失败，已写 %s / %s", short, role, written, length)
+            raise
         finally:
             writer_done.set()
 
@@ -950,15 +979,90 @@ async def append_upload(upload_id: str, role: str, request: Request):
         except Exception:
             pass
 
+    disk_wait_logged = False
+    last_byte_at = time.perf_counter()
+
     async def push(item: bytes | None) -> bool:
+        nonlocal disk_wait_logged
+        waited = False
         while not writer_done.is_set():
             try:
                 block_queue.put_nowait(item)
-                return True
             except queue.Full:
-                await asyncio.sleep(0.02)
+                waited = True
+                if not disk_wait_logged:
+                    disk_wait_logged = True
+                    log.info(
+                        "上传 %s %s 卡住：磁盘还没写完，队列满了 %s 块，网络先停住。已读 %s / %s，已写 %s",
+                        short,
+                        role,
+                        block_queue.maxsize,
+                        got,
+                        length,
+                        written_ref[0],
+                    )
+                await asyncio.sleep(0.05)
+                continue
+            if waited and disk_wait_logged:
+                log.info(
+                    "上传 %s %s 写盘追上了，继续收。已读 %s / %s，已写 %s",
+                    short,
+                    role,
+                    got,
+                    length,
+                    written_ref[0],
+                )
+                disk_wait_logged = False
+            return True
         return False
 
+    beat_stop = asyncio.Event()
+
+    async def beat() -> None:
+        previous = -1
+        while True:
+            try:
+                await asyncio.wait_for(beat_stop.wait(), timeout=3)
+                return
+            except asyncio.TimeoutError:
+                pass
+            read = got
+            written = written_ref[0]
+            queued = block_queue.qsize()
+            idle = time.perf_counter() - last_byte_at
+            if read == previous:
+                if read >= length and written < read:
+                    why = "正文已收完，还在写盘"
+                elif queued >= max(block_queue.maxsize - 1, 1):
+                    why = "队列满了，卡在写盘"
+                elif writer_done.is_set():
+                    why = "写入已结束，准备回复"
+                else:
+                    why = "网络没有新数据进来"
+                log.info(
+                    "上传 %s %s 进度停住 %.1f 秒：已读 %s / %s，已写 %s，队列 %s 块（%s）",
+                    short,
+                    role,
+                    idle,
+                    read,
+                    length,
+                    written,
+                    queued,
+                    why,
+                )
+            else:
+                log.info(
+                    "上传 %s %s 仍在收：已读 %s / %s，已写 %s，队列 %s 块",
+                    short,
+                    role,
+                    read,
+                    length,
+                    written,
+                    queued,
+                )
+            previous = read
+
+    beat_task = asyncio.create_task(beat())
     try:
         async for block in request.stream():
             if not block:
@@ -966,8 +1070,17 @@ async def append_upload(upload_id: str, role: str, request: Request):
             if got + len(block) > length:
                 raise HTTPException(400, "分段长度对不上")
             if not await push(block):
+                log.info(
+                    "上传 %s %s 写盘提前结束，网络读到 %s / %s，已写 %s",
+                    short,
+                    role,
+                    got,
+                    length,
+                    written_ref[0],
+                )
                 break
             got += len(block)
+            last_byte_at = time.perf_counter()
         network_at = time.perf_counter()
         if not writer_done.is_set():
             await push(None)
@@ -1001,26 +1114,31 @@ async def append_upload(upload_id: str, role: str, request: Request):
         log.info("上传 %s %s 回复收到 %s，总耗时 %.1f 秒", short, role, final, time.perf_counter() - started)
         return {"received": final}
     except UploadSealed:
+        log.info("上传 %s %s 会话已经封上，停在已写 %s / %s", short, role, written_ref[0], length)
         await stop_spool()
         with upload_lock:
             truncate_part(folder, role, committed_ref[0])
         return offset_conflict(committed_ref[0])
     except HTTPException:
+        log.info("上传 %s %s 拒绝继续，已读 %s / %s，已写 %s", short, role, got, length, written_ref[0])
         await stop_spool()
         with upload_lock:
             truncate_part(folder, role, committed_ref[0])
         raise
     except ClientDisconnect:
+        log.info("上传 %s %s 手机断开，已读 %s / %s，已写 %s", short, role, got, length, written_ref[0])
         await stop_spool()
         with upload_lock:
             truncate_part(folder, role, committed_ref[0])
         return partial_received(committed_ref[0])
     except Exception:
+        log.exception("上传 %s %s 失败，已读 %s / %s，已写 %s", short, role, got, length, written_ref[0])
         await stop_spool()
         with upload_lock:
             truncate_part(folder, role, committed_ref[0])
         raise
     finally:
+        beat_stop.set()
         try:
             await stop_spool()
         finally:
@@ -1074,19 +1192,19 @@ def finish_upload(upload_id: str, body: UploadFinish, response: Response):
         hasher.update(b"\0")
         image_path = photo_dir / f"image.{extension(image_name, 'jpg')}"
         if image_size:
-            sync_file(upload_part(folder, "image"))
-            hash_file(upload_part(folder, "image"), hasher)
-            shutil.copyfile(upload_part(folder, "image"), image_path)
+            log_step(upload_id, "照片落盘", lambda: sync_file(upload_part(folder, "image")))
+            log_step(upload_id, "照片校验", lambda: hash_file(upload_part(folder, "image"), hasher))
+            log_step(upload_id, "照片保存", lambda: shutil.copyfile(upload_part(folder, "image"), image_path))
         hasher.update(b"\0")
         video_path = photo_dir / f"video.{extension(video_name, 'mov')}"
         if video_size:
-            sync_file(upload_part(folder, "video"))
-            hash_file(upload_part(folder, "video"), hasher)
-            shutil.copyfile(upload_part(folder, "video"), video_path)
+            log_step(upload_id, "视频落盘", lambda: sync_file(upload_part(folder, "video")))
+            log_step(upload_id, "视频校验", lambda: hash_file(upload_part(folder, "video"), hasher))
+            log_step(upload_id, "视频保存", lambda: shutil.copyfile(upload_part(folder, "video"), video_path))
         thumb_path = photo_dir / "thumb.jpg"
         if thumb_size:
-            sync_file(upload_part(folder, "thumbnail"))
-            shutil.copyfile(upload_part(folder, "thumbnail"), thumb_path)
+            log_step(upload_id, "预览落盘", lambda: sync_file(upload_part(folder, "thumbnail")))
+            log_step(upload_id, "预览保存", lambda: shutil.copyfile(upload_part(folder, "thumbnail"), thumb_path))
 
         if kind == "live" and (image_size == 0 or video_size == 0):
             raise HTTPException(400, "实况图需要同时上传静图和配套视频")
@@ -1178,9 +1296,13 @@ def finish_upload(upload_id: str, body: UploadFinish, response: Response):
             log.info("上传 %s 确认时发现已有原片，用了 %.1f 秒", upload_id[:8], time.perf_counter() - confirm_started)
             return photo_out(existing, deduped=True)
     except HTTPException:
+        if not created:
+            unseal_upload(folder)
         raise
     except Exception as error:
         log.exception("upload failed")
+        if not created:
+            unseal_upload(folder)
         raise HTTPException(500, "保存照片时出错") from error
     finally:
         if not created:

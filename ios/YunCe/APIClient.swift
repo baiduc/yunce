@@ -362,7 +362,8 @@ final class APIClient {
         session: String,
         bundle: ExportBundle,
         base: URL,
-        progress: @escaping (Int64, Int64, Bool) -> Void
+        progress: @escaping (Int64, Int64, Bool) -> Void,
+        trace: @escaping (String) -> Void = { _ in }
     ) async throws -> CloudPhoto {
         let imageSize = Self.length(bundle.imageURL)
         let videoSize = Self.length(bundle.videoURL)
@@ -382,6 +383,9 @@ final class APIClient {
             total: total,
             progress: progress
         )
+        if opened.image > 0 || opened.video > 0 || opened.thumbnail > 0 {
+            trace("接着传：照片 \(byteText(opened.image))，视频 \(byteText(opened.video))，预览 \(byteText(opened.thumbnail))")
+        }
         cursor.image = try await pump(
             session: session,
             base: base,
@@ -389,6 +393,7 @@ final class APIClient {
             file: bundle.imageURL,
             size: imageSize,
             offset: cursor.image,
+            trace: trace,
             report: { cursor.image = $0; cursor.report() }
         )
         cursor.video = try await pump(
@@ -398,6 +403,7 @@ final class APIClient {
             file: bundle.videoURL,
             size: videoSize,
             offset: cursor.video,
+            trace: trace,
             report: { cursor.video = $0; cursor.report() }
         )
         cursor.thumbnail = try await pump(
@@ -407,10 +413,15 @@ final class APIClient {
             file: bundle.thumbnailURL,
             size: thumbSize,
             offset: cursor.thumbnail,
+            trace: trace,
             report: { cursor.thumbnail = $0; cursor.report() }
         )
         cursor.report(committed: true)
-        return try await finishUpload(session: session, bundle: bundle, base: base)
+        trace("文件已交完，开始等电脑保存")
+        let saving = Date()
+        let photo = try await finishUpload(session: session, bundle: bundle, base: base)
+        trace("电脑保存完成，用了 \(spanText(Date().timeIntervalSince(saving)))")
+        return photo
     }
 
     func upload(bundle: ExportBundle, base: URL, progress: @escaping (Int64, Int64) -> Void) async throws -> CloudPhoto {
@@ -536,6 +547,7 @@ final class APIClient {
         file: URL?,
         size: Int64,
         offset start: Int64,
+        trace: @escaping (String) -> Void,
         report: @escaping (Int64) -> Void
     ) async throws -> Int64 {
         guard let file, size > 0 else {
@@ -552,7 +564,8 @@ final class APIClient {
                 role: role,
                 file: file,
                 offset: startAt,
-                total: size
+                total: size,
+                trace: trace
             ) { handed in
                 report(min(startAt + handed, size))
             }
@@ -572,6 +585,7 @@ final class APIClient {
         file: URL,
         offset: Int64,
         total: Int64,
+        trace: @escaping (String) -> Void,
         handed: @escaping (Int64) -> Void
     ) async throws -> Int64 {
         let length = total - offset
@@ -581,21 +595,42 @@ final class APIClient {
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         request.setValue(String(length), forHTTPHeaderField: "Content-Length")
         request.setValue("bytes \(offset)-\(end)/\(total)", forHTTPHeaderField: "Content-Range")
+        let label = Self.roleLabel(role)
+        let resumed = offset > 0 ? "，从 \(byteText(offset)) 继续" : ""
+        trace("开始发送\(label) \(byteText(length))\(resumed)")
+        let started = Date()
         let status: Int
         let payload: Data
-        if offset == 0 {
-            (status, payload) = try await transfers.exchangeFile(request: request, file: file) { sent, _ in
-                handed(min(max(sent, 0), length))
+        do {
+            if offset == 0 {
+                (status, payload) = try await transfers.exchangeFile(
+                    request: request,
+                    file: file,
+                    label: label,
+                    length: length,
+                    trace: trace
+                ) { sent, _ in
+                    handed(min(max(sent, 0), length))
+                }
+            } else {
+                (status, payload) = try await transfers.exchangeStream(
+                    request: request,
+                    label: label,
+                    length: length,
+                    trace: trace
+                ) {
+                    SliceFeeder(url: file, offset: offset, length: length)
+                } progress: { sent, _ in
+                    handed(min(max(sent, 0), length))
+                }
             }
-        } else {
-            (status, payload) = try await transfers.exchangeStream(request: request) {
-                SliceFeeder(url: file, offset: offset, length: length)
-            } progress: { sent, _ in
-                handed(min(max(sent, 0), length))
-            }
+        } catch {
+            trace("\(label) 发送中断：\(error.localizedDescription)，已进行 \(spanText(Date().timeIntervalSince(started)))")
+            throw error
         }
         let object = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any]
         let received = Self.number(object?["received"])
+        trace("电脑回复\(label)，状态 \(status)，确认收到 \(byteText(received))，这一段用了 \(spanText(Date().timeIntervalSince(started)))")
         if status == 409, object?["received"] != nil {
             return received
         }
@@ -644,6 +679,15 @@ final class APIClient {
 
     private static func number(_ value: Any?) -> Int64 {
         (value as? NSNumber)?.int64Value ?? 0
+    }
+
+    private static func roleLabel(_ role: String) -> String {
+        switch role {
+        case "image": return "照片"
+        case "video": return "视频"
+        case "thumbnail": return "预览"
+        default: return role
+        }
     }
 
     private static func fileSize(_ url: URL) -> Int64? {
@@ -754,6 +798,17 @@ private final class SliceFeeder: @unchecked Sendable {
     }
 }
 
+private func byteText(_ bytes: Int64) -> String {
+    ByteCountFormatter.string(fromByteCount: max(bytes, 0), countStyle: .file)
+}
+
+private func spanText(_ seconds: TimeInterval) -> String {
+    if seconds >= 10 {
+        return String(format: "%.0f 秒", seconds)
+    }
+    return String(format: "%.1f 秒", seconds)
+}
+
 private final class ByteProgress: @unchecked Sendable {
     private let lock = NSLock()
     private var last: Int64 = -1
@@ -847,6 +902,9 @@ private final class TransferCenter: NSObject, URLSessionDataDelegate, URLSession
     func exchangeFile(
         request: URLRequest,
         file: URL,
+        label: String = "",
+        length: Int64 = 0,
+        trace: @escaping (String) -> Void = { _ in },
         progress: @escaping (Int64, Int64) -> Void
     ) async throws -> (Int, Data) {
         let holder = UploadTaskHolder()
@@ -863,6 +921,7 @@ private final class TransferCenter: NSObject, URLSessionDataDelegate, URLSession
                 store(box, for: task)
                 task.resume()
                 self.watch(task, gate)
+                self.narrate(task, label: label, length: length, trace: trace)
             }
         } onCancel: {
             holder.task?.cancel()
@@ -871,6 +930,9 @@ private final class TransferCenter: NSObject, URLSessionDataDelegate, URLSession
 
     func exchangeStream(
         request: URLRequest,
+        label: String = "",
+        length: Int64 = 0,
+        trace: @escaping (String) -> Void = { _ in },
         makeFeeder: @escaping () -> SliceFeeder?,
         progress: @escaping (Int64, Int64) -> Void
     ) async throws -> (Int, Data) {
@@ -895,10 +957,58 @@ private final class TransferCenter: NSObject, URLSessionDataDelegate, URLSession
                 store(box, for: task)
                 task.resume()
                 self.watch(task, gate)
+                self.narrate(task, label: label, length: length, trace: trace)
             }
         } onCancel: {
             holder.stop?()
             holder.task?.cancel()
+        }
+    }
+
+    private func narrate(
+        _ task: URLSessionTask,
+        label: String,
+        length: Int64,
+        trace: @escaping (String) -> Void
+    ) {
+        guard !label.isEmpty else { return }
+        Task {
+            var mark = task.countOfBytesSent
+            var markAt = Date()
+            while task.state == .running || task.state == .suspended {
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                if task.state != .running && task.state != .suspended { return }
+                let sent = task.countOfBytesSent
+                let now = Date()
+                let expected = task.countOfBytesExpectedToSend
+                let total = expected > 0 ? expected : length
+                let state = Self.describe(task)
+                let idle = now.timeIntervalSince(markAt)
+                if sent != mark {
+                    trace("\(label) 仍在发出：系统已发送 \(byteText(sent)) / \(byteText(total))，这 \(spanText(idle)) 增加了 \(byteText(sent - mark))，\(state)")
+                    mark = sent
+                    markAt = now
+                } else if length > 0 && sent >= length {
+                    trace("\(label) 字节已经交完 \(byteText(sent))，进度不动是在等电脑回复，已等 \(spanText(idle))，\(state)")
+                } else {
+                    trace("\(label) 停住：系统已发送 \(byteText(sent)) / \(byteText(total))，\(spanText(idle)) 没有新字节，\(state)")
+                }
+            }
+        }
+    }
+
+    private static func describe(_ task: URLSessionTask) -> String {
+        switch task.state {
+        case .running:
+            return "状态 正在发送"
+        case .suspended:
+            return "状态 暂停，可能在等网络"
+        case .canceling:
+            return "状态 正在取消"
+        case .completed:
+            return "状态 已结束"
+        @unknown default:
+            return "状态 未知"
         }
     }
 

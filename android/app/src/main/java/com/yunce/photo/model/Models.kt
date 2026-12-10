@@ -175,6 +175,17 @@ object YunCeFormat {
         return SimpleDateFormat(pattern, Locale.CHINA).format(Date(date))
     }
 
+    fun viewerDate(date: Long, now: Long = System.currentTimeMillis()): Pair<String, String> {
+        val title = when {
+            startOfDay(date) == startOfDay(now) -> "今天"
+            startOfDay(date) == startOfDay(yesterdayOf(now)) -> "昨天"
+            yearOf(date) == yearOf(now) -> SimpleDateFormat("M月d日", Locale.CHINA).format(Date(date))
+            else -> SimpleDateFormat("y年M月d日", Locale.CHINA).format(Date(date))
+        }
+        val time = SimpleDateFormat("a h:mm", Locale.CHINA).format(Date(date))
+        return title to time
+    }
+
     fun duration(seconds: Double): String {
         if (seconds < 60) return String.format(Locale.CHINA, "%.1f 秒", seconds)
         val whole = seconds.roundToInt()
@@ -240,6 +251,13 @@ object YunCeFormat {
         }
         return "$lat，$lon"
     }
+}
+
+private fun yesterdayOf(now: Long): Long {
+    return Calendar.getInstance().apply {
+        timeInMillis = now
+        add(Calendar.DATE, -1)
+    }.timeInMillis
 }
 
 fun startOfDay(time: Long): Long {

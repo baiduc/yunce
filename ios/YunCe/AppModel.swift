@@ -662,6 +662,11 @@ final class AppModel {
                     Task { @MainActor in
                         self.noteBytes(jobID, token: token, sent: sent, expected: expected, committed: committed)
                     }
+                } trace: { message in
+                    Task { @MainActor in
+                        guard self.runTokens[jobID] == token else { return }
+                        self.log("\(self.jobTitle(jobID))：\(message)")
+                    }
                 }
             } catch is UploadSessionMismatch {
                 if restarted {
@@ -876,8 +881,8 @@ final class AppModel {
 
     private func log(_ message: String) {
         logs.append(UploadLogLine(time: Date(), message: message))
-        if logs.count > 400 {
-            logs.removeFirst(logs.count - 400)
+        if logs.count > 800 {
+            logs.removeFirst(logs.count - 800)
         }
     }
 

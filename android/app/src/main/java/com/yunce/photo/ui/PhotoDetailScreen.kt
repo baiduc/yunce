@@ -8,6 +8,10 @@ import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -29,7 +33,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Info
-import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -56,6 +59,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -90,12 +95,13 @@ import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.math.abs
+import kotlin.math.max
 import kotlin.math.min
 
 private fun liveBufferedEnough(player: Player): Boolean {
     val duration = player.duration
     if (duration == C.TIME_UNSET || duration <= 0L) return false
-    val need = min(duration, 2_500L)
+    val need = min(duration, 3_000L)
     return player.bufferedPosition + 200 >= need
 }
 
@@ -103,7 +109,7 @@ private fun liveBufferFraction(player: Player): Float? {
     if (liveBufferedEnough(player)) return null
     val duration = player.duration
     if (duration == C.TIME_UNSET || duration <= 0L) return 0f
-    val need = min(duration, 2_500L).toFloat()
+    val need = min(duration, 3_000L).toFloat()
     return (player.bufferedPosition.toFloat() / need).coerceIn(0f, 0.99f)
 }
 
@@ -115,14 +121,15 @@ private fun previewCaption(
     liveBuffer: Float?,
 ): String? {
     if (kind != PhotoKind.Image && kind != PhotoKind.Live) return null
-    val liveLoading = kind == PhotoKind.Live && liveBuffer != null
+    val buffer = liveBuffer
+    val liveLoading = kind == PhotoKind.Live && buffer != null
     val parts = mutableListOf<String>()
     if (originalShown) parts += "原图" else if (thumbShown) parts += "缩略图"
     if (!originalShown && imageProgress != null) {
         parts += "原图 ${(imageProgress * 100).toInt().coerceIn(0, 100)}%"
     }
-    if (liveLoading && liveBuffer != null) {
-        parts += "实况 ${(liveBuffer * 100).toInt().coerceIn(0, 99)}%"
+    if (buffer != null && kind == PhotoKind.Live) {
+        parts += "实况 ${(buffer * 100).toInt().coerceIn(0, 99)}%"
     }
     val stillSettled = originalShown || (thumbShown && imageProgress == null)
     if (kind == PhotoKind.Live && !liveLoading && stillSettled) {
@@ -177,6 +184,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
     var duration by remember { mutableFloatStateOf(0f) }
     var scrubbing by remember { mutableStateOf(false) }
     var scrub by remember { mutableFloatStateOf(0f) }
+    var resumeAfterScrub by remember { mutableStateOf(false) }
     val player = remember {
         val control = DefaultLoadControl.Builder()
             .setBufferDurationsMs(1_500, 8_000, 400, 800)
@@ -227,7 +235,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                         if (imageProgressFor == subject.id) imageProgress = value.toFloat()
                     }
                     if (currentId != subject.id) return@LaunchedEffect
-                    val decoded = withContext(Dispatchers.IO) { decodePreview(file, 1800)?.asImageBitmap() }
+                    val decoded = withContext(Dispatchers.IO) { decodePreview(file, 4096)?.asImageBitmap() }
                     if (currentId != subject.id) return@LaunchedEffect
                     if (decoded != null) {
                         still = decoded
@@ -271,7 +279,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                         if (imageProgressFor == subject.id) imageProgress = value.toFloat()
                     }
                     if (currentId != subject.id) return@LaunchedEffect
-                    val decoded = withContext(Dispatchers.IO) { decodePreview(image, 1800)?.asImageBitmap() }
+                    val decoded = withContext(Dispatchers.IO) { decodePreview(image, 4096)?.asImageBitmap() }
                     if (currentId != subject.id) return@LaunchedEffect
                     if (decoded != null) {
                         still = decoded
@@ -367,63 +375,118 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
         return model.photos.getOrNull(next)
     }
 
+    fun playVideo() {
+        val length = player.duration
+        if (length > 0 && player.currentPosition >= length - 150) player.seekTo(0)
+        player.play()
+    }
+
+    fun turnPage(direction: Int, width: Float) {
+        val next = neighbor(direction)
+        if (next == null) {
+            if (direction > 0) model.loadMore()
+            slide = 0f
+            pull = 0f
+            return
+        }
+        scope.launch {
+            val distance = width.coerceAtLeast(1f)
+            val target = if (direction > 0) -distance else distance
+            val from = slide
+            val startedAt = System.nanoTime()
+            while (true) {
+                val t = ((System.nanoTime() - startedAt) / 1_000_000f / 160f).coerceIn(0f, 1f)
+                slide = from + (target - from) * t
+                if (t >= 1f) break
+                delay(16)
+            }
+            currentId = next.id
+            resetMotion()
+        }
+    }
+
+    var pendingWriteSave by remember { mutableStateOf(false) }
+    val writeLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) pendingWriteSave = true else failure = "保存到相册失败：没有写入相册的权限"
+    }
+    LaunchedEffect(pendingWriteSave) {
+        if (!pendingWriteSave) return@LaunchedEffect
+        pendingWriteSave = false
+        val subject = model.photos.firstOrNull { it.id == currentId } ?: initial
+        saving = true
+        failure = null
+        try {
+            model.saveToLibrary(subject) {
+                progress = it.toFloat()
+                status = "正在保存到相册"
+            }
+            status = ""
+            notice = if (subject.kind == PhotoKind.Live) "已保存到相册，按住即可播放实况" else "已保存到相册"
+            haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+        } catch (_: CancellationException) {
+        } catch (error: Exception) {
+            status = ""
+            failure = error.message
+        } finally {
+            saving = false
+        }
+    }
+
     val cover = (1f - pull / with(density) { 480.dp.toPx() }).coerceIn(0.2f, 1f)
     Box(
         Modifier
             .fillMaxSize()
             .background(colors.bg.copy(alpha = cover))
             .pointerInput(currentId) {
-                val slop = viewConfiguration.touchSlop
+                val lockPx = 12.dp.toPx()
+                val turnPx = 64.dp.toPx()
+                val dismissPx = 120.dp.toPx()
                 var lastTap = 0L
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     val start = down.position
                     var mode = 0
+                    var axis = 0
+                    var total = Offset.Zero
                     var pinchStart = 0f
                     val began = System.currentTimeMillis()
                     val panOrigin = pan
                     val zoomOrigin = zoom
+                    val viewWidth = size.width.toFloat()
                     while (true) {
                         val event = awaitPointerEvent()
                         val pressed = event.changes.filter { it.pressed }
                         if (pressed.isEmpty()) {
                             if (mode == 2) hold(false)
-                            else if (mode == 1) finishDrag(slide, pull, zoom > 1.04f, pan, size.width.toFloat()) { action ->
-                                when (action) {
-                                    is DragEnd.Dismiss -> onDismiss()
-                                    is DragEnd.Turn -> {
-                                        val next = neighbor(action.direction)
-                                        if (next == null) {
-                                            if (action.direction > 0) model.loadMore()
-                                            slide = 0f
-                                            pull = 0f
-                                        } else {
-                                            currentId = next.id
-                                            resetMotion()
-                                        }
-                                    }
-                                    DragEnd.Snap -> {
-                                        slide = 0f
-                                        pull = 0f
-                                    }
-                                    is DragEnd.Pan -> pan = action.offset
+                            else if (mode == 1) {
+                                if (zoom > 1.04f) {
+                                    pan = clampedPan(panOrigin + total, zoom, viewWidth)
+                                } else if (axis == 2 && total.y > dismissPx && total.y > abs(total.x)) {
+                                    onDismiss()
+                                } else if (axis == 1 && abs(total.x) > turnPx && abs(total.x) > abs(total.y)) {
+                                    turnPage(if (total.x < 0) 1 else -1, viewWidth)
+                                } else {
+                                    slide = 0f
+                                    pull = 0f
                                 }
-                            }
-                            else if (mode == 0 || mode == 3) {
-                                if (mode == 0) {
-                                    val now = System.currentTimeMillis()
-                                    if (now - lastTap < 280) {
-                                        lastTap = 0
-                                        if (zoom > 1.04f) {
-                                            zoom = 1f
-                                            pan = Offset.Zero
-                                        } else {
-                                            zoom = 2.8f
-                                        }
+                            } else if (mode == 3) {
+                                if (zoom < 1.05f) {
+                                    zoom = 1f
+                                    pan = Offset.Zero
+                                }
+                            } else if (mode == 0) {
+                                val now = System.currentTimeMillis()
+                                if (now - lastTap < 280) {
+                                    lastTap = 0
+                                    if (zoom > 1.04f) {
+                                        zoom = 1f
+                                        pan = Offset.Zero
                                     } else {
-                                        lastTap = now
-                                        chrome = !chrome
+                                        zoom = 2.8f
                                     }
+                                } else {
+                                    lastTap = now
+                                    chrome = !chrome
                                 }
                             }
                             break
@@ -441,21 +504,22 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                             pressed.forEach { it.consume() }
                             continue
                         }
-                        val total = pressed[0].position - start
-                        if (mode == 0 && total.getDistance() > slop) {
+                        total = pressed[0].position - start
+                        if (mode == 0 && total.getDistance() > lockPx) {
                             mode = 1
-                        } else if (mode == 0 && item.kind == PhotoKind.Live && System.currentTimeMillis() - began > 160) {
+                            axis = if (abs(total.x) > abs(total.y)) 1 else 2
+                        } else if (mode == 0 && item.kind == PhotoKind.Live && System.currentTimeMillis() - began > 200) {
                             mode = 2
                             hold(true)
                         }
                         if (mode == 1) {
                             if (zoom > 1.04f) {
-                                pan = panOrigin + total
-                            } else if (abs(total.x) > abs(total.y)) {
+                                pan = clampedPan(panOrigin + total, zoom, viewWidth)
+                            } else if (axis == 1) {
                                 pull = 0f
                                 val next = if (total.x < 0) neighbor(1) else neighbor(-1)
                                 slide = if (next == null) total.x * 0.28f else total.x
-                            } else if (total.y > 0) {
+                            } else if (axis == 2 && total.y > 0) {
                                 slide = 0f
                                 pull = total.y
                             }
@@ -503,8 +567,8 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                 CircularProgressIndicator(color = colors.ink)
             }
         }
-        if (item.kind == PhotoKind.Video && videoUrl != null && failure == null && started && !playing && !buffering) {
-            IconButton(onClick = { player.play() }, modifier = Modifier.align(Alignment.Center)) {
+        if (item.kind == PhotoKind.Video && videoUrl != null && failure == null && started && !playing && !buffering && !scrubbing) {
+            IconButton(onClick = { playVideo() }, modifier = Modifier.align(Alignment.Center)) {
                 Box(
                     Modifier.size(68.dp).clip(CircleShape).background(colors.bg.copy(alpha = 0.72f)),
                     contentAlignment = Alignment.Center,
@@ -512,29 +576,49 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                     Icon(Icons.Filled.PlayArrow, contentDescription = "播放", tint = colors.ink)
                 }
             }
-        } else if ((item.kind == PhotoKind.Video && buffering) || (item.kind == PhotoKind.Live && holding && !liveSurface)) {
+        } else if (item.kind == PhotoKind.Video && buffering) {
             CircularProgressIndicator(Modifier.align(Alignment.Center).size(36.dp), color = colors.ink)
         }
-        if (chrome) {
+        AnimatedVisibility(
+            visible = chrome,
+            enter = fadeIn(tween(120)),
+            exit = fadeOut(tween(120)),
+            modifier = Modifier.fillMaxSize(),
+        ) {
             Column(Modifier.fillMaxSize().safeDrawingPadding()) {
-                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    RoundAction(Icons.Filled.Close, "关闭", onClick = onDismiss)
-                    Spacer(Modifier.weight(1f))
-                    if (item.kind == PhotoKind.Live) {
-                        Row(
-                            Modifier.clip(CircleShape).background(colors.bg.copy(alpha = 0.72f)).padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            LiveMark(14.dp)
-                            Spacer(Modifier.width(6.dp))
-                            Text("实况", color = colors.ink, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+                    val parts = YunCeFormat.viewerDate(item.displayDate)
+                    Column(
+                        Modifier.align(Alignment.Center).padding(horizontal = 88.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Text(parts.first, color = colors.ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        Text(parts.second, color = colors.muted, fontSize = 12.sp, maxLines = 1)
+                    }
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        RoundAction(Icons.Filled.Close, "关闭", onClick = onDismiss)
+                        Spacer(Modifier.weight(1f))
+                        if (item.kind == PhotoKind.Live) {
+                            Row(
+                                Modifier.clip(CircleShape).background(colors.bg.copy(alpha = 0.72f)).padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                LiveMark(14.dp)
+                                Spacer(Modifier.width(6.dp))
+                                Text("实况", color = colors.ink, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        } else {
+                            Spacer(Modifier.size(36.dp))
                         }
                     }
-                    Spacer(Modifier.weight(1f))
-                    Spacer(Modifier.size(36.dp))
                 }
                 Spacer(Modifier.weight(1f))
-                Column(Modifier.fillMaxWidth().background(colors.bg.copy(alpha = 0.92f)).padding(start = 18.dp, end = 18.dp, top = 18.dp, bottom = 108.dp)) {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .background(Brush.verticalGradient(listOf(Color.Transparent, colors.bg.copy(alpha = 0.92f))))
+                        .padding(start = 18.dp, end = 18.dp, top = 18.dp, bottom = 12.dp),
+                ) {
                     when {
                         notice != null -> Text(notice!!, color = colors.ink, fontSize = 14.sp, fontWeight = FontWeight.Medium, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
                         failure != null -> {
@@ -561,19 +645,27 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                     if (item.kind == PhotoKind.Video && videoUrl != null && failure == null && status.isEmpty()) {
                         val span = duration.coerceAtLeast(1f)
                         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 8.dp)) {
-                            IconButton(onClick = { if (player.isPlaying) player.pause() else player.play() }) {
+                            IconButton(onClick = { if (player.isPlaying) player.pause() else playVideo() }) {
                                 Icon(if (playing) PauseIcon else Icons.Filled.PlayArrow, contentDescription = if (playing) "暂停" else "播放", tint = colors.ink)
                             }
                             Text(YunCeFormat.videoClock((if (scrubbing) scrub else position) / 1000.0), color = colors.muted, fontSize = 12.sp)
                             Slider(
                                 value = (if (scrubbing) scrub else position).coerceIn(0f, span),
                                 onValueChange = {
-                                    scrubbing = true
+                                    if (!scrubbing) {
+                                        val length = player.duration
+                                        val atEnd = length > 0 && player.currentPosition >= length - 150
+                                        resumeAfterScrub = player.isPlaying && !atEnd
+                                        player.pause()
+                                        scrubbing = true
+                                    }
                                     scrub = it
                                 },
                                 onValueChangeFinished = {
                                     player.seekTo(scrub.toLong())
                                     scrubbing = false
+                                    if (resumeAfterScrub) player.play()
+                                    resumeAfterScrub = false
                                 },
                                 valueRange = 0f..span,
                                 modifier = Modifier.weight(1f),
@@ -581,58 +673,26 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                             Text(YunCeFormat.videoClock(duration / 1000.0), color = colors.muted, fontSize = 12.sp)
                         }
                     }
+                    Row(
+                        Modifier.fillMaxWidth().padding(top = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                    ) {
+                        RoundAction(
+                            icon = DownloadIcon,
+                            label = "保存到相册",
+                            enabled = !saving,
+                            onClick = {
+                                if (Access.needsWritePermission(context)) {
+                                    writeLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                                } else {
+                                    pendingWriteSave = true
+                                }
+                            },
+                        )
+                        RoundAction(Icons.Filled.Delete, "删除") { confirmDelete = true }
+                        RoundAction(Icons.Filled.Info, "详情") { showInfo = true }
+                    }
                 }
-            }
-        }
-    }
-
-    var pendingWriteSave by remember { mutableStateOf(false) }
-    val writeLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) pendingWriteSave = true else failure = "保存到相册失败：没有写入相册的权限"
-    }
-    LaunchedEffect(pendingWriteSave) {
-        if (!pendingWriteSave) return@LaunchedEffect
-        pendingWriteSave = false
-        val subject = model.photos.firstOrNull { it.id == currentId } ?: initial
-        saving = true
-        failure = null
-        try {
-            model.saveToLibrary(subject) {
-                progress = it.toFloat()
-                status = "正在保存到相册"
-            }
-            status = ""
-            notice = if (subject.kind == PhotoKind.Live) "已保存到相册，按住即可播放实况" else "已保存到相册"
-            haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
-        } catch (_: CancellationException) {
-        } catch (error: Exception) {
-            status = ""
-            failure = error.message
-        } finally {
-            saving = false
-        }
-    }
-    // The save control is rebuilt below so the permission request stays valid.
-    Box(Modifier.fillMaxSize().safeDrawingPadding(), contentAlignment = Alignment.BottomCenter) {
-        if (chrome) {
-            Row(
-                Modifier.fillMaxWidth().padding(bottom = 28.dp),
-                horizontalArrangement = Arrangement.SpaceEvenly,
-            ) {
-                RoundAction(
-                    icon = Icons.Filled.KeyboardArrowDown,
-                    label = "保存到相册",
-                    enabled = !saving,
-                    onClick = {
-                        if (Access.needsWritePermission(context)) {
-                            writeLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                        } else {
-                            pendingWriteSave = true
-                        }
-                    },
-                )
-                RoundAction(Icons.Filled.Delete, "删除") { confirmDelete = true }
-                RoundAction(Icons.Filled.Info, "详情") { showInfo = true }
             }
         }
     }
@@ -663,34 +723,13 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
     }
 }
 
-private sealed interface DragEnd {
-    data object Dismiss : DragEnd
-    data class Turn(val direction: Int) : DragEnd
-    data object Snap : DragEnd
-    data class Pan(val offset: Offset) : DragEnd
-}
-
-private fun finishDrag(
-    slide: Float,
-    pull: Float,
-    zoomed: Boolean,
-    pan: Offset,
-    width: Float,
-    emit: (DragEnd) -> Unit,
-) {
-    if (zoomed) {
-        emit(DragEnd.Pan(pan))
-        return
-    }
-    if (pull > width * 0.18f && pull > abs(slide)) {
-        emit(DragEnd.Dismiss)
-        return
-    }
-    if (abs(slide) > width * 0.2f && abs(slide) > pull) {
-        emit(DragEnd.Turn(if (slide < 0) 1 else -1))
-        return
-    }
-    emit(DragEnd.Snap)
+private fun clampedPan(proposed: Offset, zoom: Float, width: Float): Offset {
+    val limitX = max(0f, (zoom - 1f) * width / 2f)
+    val limitY = max(0f, (zoom - 1f) * width * 1.4f / 2f)
+    return Offset(
+        proposed.x.coerceIn(-limitX, limitX),
+        proposed.y.coerceIn(-limitY, limitY),
+    )
 }
 
 @Composable
@@ -752,6 +791,8 @@ private fun PhotoInfoSheet(photo: CloudPhoto, onDismiss: () -> Unit) {
                 TextButton(onClick = onDismiss) { Text("完成", color = colors.ink) }
             }
             if (latitude != null && longitude != null) {
+                PlaceMap(latitude, longitude)
+                Spacer(Modifier.height(12.dp))
                 val label = place ?: YunCeFormat.coordinateText(latitude, longitude)
                 Text("位置", color = colors.muted, fontSize = 12.sp)
                 Text(label, color = colors.ink, modifier = Modifier.padding(bottom = 4.dp))
@@ -762,8 +803,14 @@ private fun PhotoInfoSheet(photo: CloudPhoto, onDismiss: () -> Unit) {
                 }) { Text("在地图中打开", color = colors.ink) }
             }
             InfoLine("类型", photo.kind.title)
-            if (photo.width > 0 && photo.height > 0) InfoLine("尺寸", "${photo.width} × ${photo.height}")
-            InfoLine("大小", YunCeFormat.fileSize(photo.byteSize))
+            if (photo.width > 0 && photo.height > 0) {
+                Row(Modifier.fillMaxWidth()) {
+                    Column(Modifier.weight(1f)) { InfoLine("尺寸", "${photo.width} × ${photo.height}") }
+                    Column(Modifier.weight(1f)) { InfoLine("大小", YunCeFormat.fileSize(photo.byteSize)) }
+                }
+            } else {
+                InfoLine("大小", YunCeFormat.fileSize(photo.byteSize))
+            }
             if (photo.duration != null && photo.duration > 0) InfoLine("时长", YunCeFormat.duration(photo.duration))
             InfoLine("时间", YunCeFormat.fullDate(photo.displayDate, weekday = true))
             if (photo.imageFilename != null) InfoLine("静图", photo.imageFilename)
@@ -771,6 +818,58 @@ private fun PhotoInfoSheet(photo: CloudPhoto, onDismiss: () -> Unit) {
             Spacer(Modifier.height(28.dp))
         }
     }
+}
+
+@Composable
+private fun PlaceMap(latitude: Double, longitude: Double) {
+    androidx.compose.runtime.key(latitude, longitude) {
+        PlaceMapView(latitude, longitude)
+    }
+}
+
+@Composable
+private fun PlaceMapView(latitude: Double, longitude: Double) {
+    val mapHolder = remember { androidx.compose.runtime.mutableStateOf<org.osmdroid.views.MapView?>(null) }
+    DisposableEffect(Unit) {
+        onDispose {
+            mapHolder.value?.onPause()
+            mapHolder.value?.onDetach()
+            mapHolder.value = null
+        }
+    }
+    AndroidView(
+        factory = { viewContext ->
+            org.osmdroid.views.MapView(viewContext).apply {
+                setTileSource(org.osmdroid.tileprovider.tilesource.TileSourceFactory.MAPNIK)
+                setMultiTouchControls(true)
+                val center = org.osmdroid.util.GeoPoint(latitude, longitude)
+                val marker = org.osmdroid.views.overlay.Marker(this)
+                marker.position = center
+                marker.setAnchor(org.osmdroid.views.overlay.Marker.ANCHOR_CENTER, org.osmdroid.views.overlay.Marker.ANCHOR_BOTTOM)
+                marker.title = "拍摄位置"
+                marker.setDefaultIcon()
+                overlays.add(marker)
+                var fitted = false
+                addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
+                    if (fitted || view.width <= 0 || view.height <= 0) return@addOnLayoutChangeListener
+                    fitted = true
+                    zoomToBoundingBox(mapSpan(latitude, longitude), false)
+                }
+                onResume()
+                mapHolder.value = this
+            }
+        },
+        modifier = Modifier.fillMaxWidth().height(220.dp).clip(RoundedCornerShape(16.dp)),
+    )
+}
+
+private fun mapSpan(latitude: Double, longitude: Double): org.osmdroid.util.BoundingBox {
+    val north = latitude + 400.0 / 111_320.0
+    val south = latitude - 400.0 / 111_320.0
+    val lonScale = (111_320.0 * kotlin.math.cos(Math.toRadians(latitude))).coerceAtLeast(1.0)
+    val east = longitude + 400.0 / lonScale
+    val west = longitude - 400.0 / lonScale
+    return org.osmdroid.util.BoundingBox(north, east, south, west)
 }
 
 @Composable

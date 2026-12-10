@@ -194,6 +194,39 @@ fun CircleIconButton(
     }
 }
 
+val DownloadIcon: ImageVector = ImageVector.Builder(
+    name = "Download",
+    defaultWidth = 24.dp,
+    defaultHeight = 24.dp,
+    viewportWidth = 24f,
+    viewportHeight = 24f,
+).apply {
+    addPath(
+        pathData = PathBuilder().apply {
+            moveTo(11f, 3f)
+            horizontalLineTo(13f)
+            verticalLineTo(11f)
+            lineTo(16.2f, 7.8f)
+            lineTo(17.6f, 9.2f)
+            lineTo(12f, 14.8f)
+            lineTo(6.4f, 9.2f)
+            lineTo(7.8f, 7.8f)
+            lineTo(11f, 11f)
+            close()
+            moveTo(4f, 17f)
+            horizontalLineTo(6f)
+            verticalLineTo(19f)
+            horizontalLineTo(18f)
+            verticalLineTo(17f)
+            horizontalLineTo(20f)
+            verticalLineTo(21f)
+            horizontalLineTo(4f)
+            close()
+        }.nodes,
+        fill = SolidColor(Color.Black),
+    )
+}.build()
+
 val PauseIcon: ImageVector = ImageVector.Builder(
     name = "Pause",
     defaultWidth = 24.dp,

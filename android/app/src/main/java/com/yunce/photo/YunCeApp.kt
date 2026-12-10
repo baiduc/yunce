@@ -12,6 +12,8 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import com.yunce.photo.model.AppModel
+import org.osmdroid.config.Configuration
+import java.io.File
 
 class YunCeApp : Application() {
     lateinit var model: AppModel
@@ -19,6 +21,12 @@ class YunCeApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        val maps = Configuration.getInstance()
+        maps.userAgentValue = packageName
+        maps.osmdroidBasePath = File(cacheDir, "osmdroid")
+        maps.osmdroidTileCache = File(cacheDir, "osmdroid/tiles")
+        maps.osmdroidBasePath.mkdirs()
+        maps.osmdroidTileCache.mkdirs()
         Notifications.createChannel(this)
         model = AppModel(this)
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {

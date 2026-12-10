@@ -867,8 +867,8 @@ class AppModel(private val app: Application) {
 
     private fun log(message: String) {
         logs.add(UploadLogLine(UUID.randomUUID().toString(), System.currentTimeMillis(), message))
-        if (logs.size > 400) {
-            val extra = logs.size - 400
+        if (logs.size > 800) {
+            val extra = logs.size - 800
             repeat(extra) { if (logs.isNotEmpty()) logs.removeAt(0) }
         }
     }

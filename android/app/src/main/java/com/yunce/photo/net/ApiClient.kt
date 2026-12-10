@@ -235,6 +235,11 @@ class ApiClient {
         val at = LongArray(3) { index -> opened[index].coerceAtMost(sizes[index]) }
         fun report(committed: Boolean) = progress(at.sum(), total, committed)
         report(true)
+        if (at.any { it > 0L }) {
+            trace(
+                "接着传：照片 ${YunCeFormat.fileSize(at[0])}，视频 ${YunCeFormat.fileSize(at[1])}，预览 ${YunCeFormat.fileSize(at[2])}",
+            )
+        }
         for (index in roles.indices) {
             at[index] = sendRole(sessionId, base, roles[index], files[index], sizes[index], at[index], trace) { offset, committed ->
                 at[index] = offset
@@ -242,7 +247,11 @@ class ApiClient {
             }
         }
         report(true)
-        finishSession(sessionId, bundle, base)
+        trace("文件已交完，开始等电脑保存")
+        val saveStarted = System.nanoTime()
+        val photo = finishSession(sessionId, bundle, base)
+        trace("电脑保存完成，用了 ${seconds((System.nanoTime() - saveStarted) / 1_000_000)}")
+        photo
     }
 
     private fun openSession(sessionId: String, base: String, sizes: LongArray): LongArray {
@@ -288,8 +297,12 @@ class ApiClient {
             val startAt = offset
             val length = size - startAt
             val end = size - 1
-            trace("开始发送$label ${YunCeFormat.fileSize(length)}")
+            val from = if (startAt > 0L) "，从 ${YunCeFormat.fileSize(startAt)} 继续" else ""
+            trace("开始发送$label ${YunCeFormat.fileSize(length)}$from")
             val bodyDone = AtomicBoolean(false)
+            val flushing = AtomicBoolean(false)
+            val handedNow = AtomicLong(0L)
+            val movedAt = AtomicLong(System.nanoTime())
             val waitStarted = AtomicLong(System.nanoTime())
             val body = object : RequestBody() {
                 override fun contentType() = "application/octet-stream".toMediaType()
@@ -297,25 +310,38 @@ class ApiClient {
                 override fun writeTo(sink: BufferedSink) {
                     RandomAccessFile(file, "r").use { input ->
                         input.seek(startAt)
-                        val buffer = ByteArray(256 * 1024)
+                        val buffer = ByteArray(32 * 1024)
                         var left = length
                         var handed = 0L
+                        var reported = -1L
+                        var pacedAt = 0L
                         while (left > 0) {
                             val count = input.read(buffer, 0, minOf(buffer.size.toLong(), left).toInt())
                             if (count <= 0) break
                             val flushStarted = System.nanoTime()
+                            flushing.set(true)
                             sink.write(buffer, 0, count)
                             sink.flush()
+                            flushing.set(false)
                             val flushMs = (System.nanoTime() - flushStarted) / 1_000_000
                             left -= count
                             handed += count
+                            handedNow.set(handed)
+                            movedAt.set(System.nanoTime())
                             if (flushMs >= 1000) {
-                                trace("写出 ${YunCeFormat.fileSize(count.toLong())} 用了 ${seconds(flushMs)}，已写出 ${YunCeFormat.fileSize(handed)}")
+                                trace("写出 ${YunCeFormat.fileSize(count.toLong())} 用了 ${seconds(flushMs)}，已写出 ${YunCeFormat.fileSize(handed)} / ${YunCeFormat.fileSize(length)}")
                             }
-                            onOffset(startAt + handed, false)
+                            val now = System.nanoTime()
+                            val due = handed >= length || reported < 0L || now - pacedAt >= 100_000_000L
+                            if (due) {
+                                reported = handed
+                                pacedAt = now
+                                onOffset(startAt + handed, false)
+                            }
                         }
+                        if (handed != reported) onOffset(startAt + handed, false)
                     }
-                    trace("$label 已写进网络 ${YunCeFormat.fileSize(length)}，开始等电脑回复")
+                    trace("$label 已写进网络 ${YunCeFormat.fileSize(handedNow.get())} / ${YunCeFormat.fileSize(length)}，开始等电脑回复")
                     bodyDone.set(true)
                     waitStarted.set(System.nanoTime())
                 }
@@ -333,11 +359,17 @@ class ApiClient {
                     while (waiting.get()) {
                         Thread.sleep(3000)
                         if (!waiting.get()) return@Thread
-                        val waited = (System.nanoTime() - waitStarted.get()) / 1_000_000_000
+                        val sent = handedNow.get()
+                        val idle = (System.nanoTime() - movedAt.get()) / 1_000_000_000
                         if (bodyDone.get()) {
-                            trace("仍在等电脑回复${label}，已等 $waited 秒，进度停在已写出的位置")
+                            val waited = (System.nanoTime() - waitStarted.get()) / 1_000_000_000
+                            trace("${label}字节已经交完 ${YunCeFormat.fileSize(sent)} / ${YunCeFormat.fileSize(length)}，进度不动是在等电脑回复，已等 $waited 秒")
+                        } else if (flushing.get()) {
+                            trace("${label}卡在把数据写进网络：已写出 ${YunCeFormat.fileSize(sent)} / ${YunCeFormat.fileSize(length)}，这次写出已经停了 $idle 秒")
+                        } else if (sent == 0L) {
+                            trace("${label}还没写出任何字节，已等 $idle 秒")
                         } else {
-                            trace("仍在把${label}写进网络，已用 $waited 秒，进度停在上次写出的位置")
+                            trace("${label}仍在写出：已写出 ${YunCeFormat.fileSize(sent)} / ${YunCeFormat.fileSize(length)}，距上次写出 $idle 秒")
                         }
                     }
                 } catch (_: InterruptedException) {
