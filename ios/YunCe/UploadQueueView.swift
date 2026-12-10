@@ -190,10 +190,14 @@ struct UploadQueueView: View {
     private var combinedSpeed: String {
         let running = model.uploads.filter { model.isRunning($0.id) }
         let rate = running.reduce(0) { $0 + $1.speedBytes }
-        if running.contains(where: { $0.phase == "正在上传" }) {
+        if rate > 1 { return YunCeFormat.speed(rate) }
+        if running.contains(where: { $0.phase == "正在上传" && $0.bytesSent > 0 }) {
             return YunCeFormat.speed(rate)
         }
-        return rate > 1 ? YunCeFormat.speed(rate) : "正在读取原文件"
+        if running.contains(where: { $0.phase == "正在上传" }) {
+            return "正在上传"
+        }
+        return "正在读取原文件"
     }
 
     private func detail(_ job: UploadJob) -> String {

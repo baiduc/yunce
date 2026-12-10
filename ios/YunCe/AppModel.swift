@@ -658,9 +658,9 @@ final class AppModel {
         var restarted = false
         while true {
             do {
-                return try await client.uploadParts(session: session, bundle: bundle, base: base) { sent, expected in
+                return try await client.uploadParts(session: session, bundle: bundle, base: base) { sent, expected, committed in
                     Task { @MainActor in
-                        self.noteBytes(jobID, token: token, sent: sent, expected: expected)
+                        self.noteBytes(jobID, token: token, sent: sent, expected: expected, committed: committed)
                     }
                 }
             } catch is UploadSessionMismatch {
@@ -747,18 +747,28 @@ final class AppModel {
         )
     }
 
-    private func noteBytes(_ id: UUID, token: Int, sent: Int64, expected: Int64) {
+    private func noteBytes(_ id: UUID, token: Int, sent: Int64, expected: Int64, committed: Bool) {
         guard runTokens[id] == token, let index = uploads.firstIndex(where: { $0.id == id }) else { return }
-        if speedMarks[id] == nil {
-            speedMarks[id] = (Date(), sent)
-        }
-        if expected > 0 && sent >= expected {
+        guard uploads[index].phase != "正在确认" else { return }
+        if committed && expected > 0 && sent >= expected {
             beginConfirming(id, index: index, sent: sent, expected: expected)
             return
         }
-        guard uploads[index].phase != "正在确认" else { return }
+        let now = Date()
+        if speedMarks[id] == nil {
+            speedMarks[id] = (now, sent)
+        } else if let mark = speedMarks[id], sent > mark.bytes {
+            let elapsed = now.timeIntervalSince(mark.time)
+            if elapsed >= 0.25 {
+                let rate = Double(sent - mark.bytes) / elapsed
+                uploads[index].speedBytes = rate
+                uploads[index].speedText = YunCeFormat.speed(rate)
+                speedMarks[id] = (now, sent)
+            }
+        }
         let fraction = expected > 0 ? min(max(Double(sent) / Double(expected), 0), 1) : uploads[index].progress
-        uploads[index].bytesSent = sent
+        let shown = max(uploads[index].bytesSent, sent)
+        uploads[index].bytesSent = shown
         uploads[index].bytesExpected = max(expected, 0)
         uploads[index].phase = "正在上传"
         uploads[index].progress = fraction
@@ -792,10 +802,9 @@ final class AppModel {
             let sent = uploads[index].bytesSent
             let mark = speedMarks[id] ?? (now, sent)
             let elapsed = now.timeIntervalSince(mark.time)
-            guard elapsed >= 0.9 else { continue }
-            let rate = Double(max(0, sent - mark.bytes)) / elapsed
-            uploads[index].speedBytes = rate
-            uploads[index].speedText = YunCeFormat.speed(rate)
+            guard elapsed >= 2, sent > 0, sent == mark.bytes else { continue }
+            uploads[index].speedBytes = 0
+            uploads[index].speedText = YunCeFormat.speed(0)
             speedMarks[id] = (now, sent)
         }
     }

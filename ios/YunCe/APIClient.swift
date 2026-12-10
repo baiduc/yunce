@@ -111,9 +111,9 @@ private final class UploadCursor {
     var video: Int64
     var thumbnail: Int64
     var total: Int64
-    var progress: (Int64, Int64) -> Void
+    var progress: (Int64, Int64, Bool) -> Void
 
-    init(image: Int64, video: Int64, thumbnail: Int64, total: Int64, progress: @escaping (Int64, Int64) -> Void) {
+    init(image: Int64, video: Int64, thumbnail: Int64, total: Int64, progress: @escaping (Int64, Int64, Bool) -> Void) {
         self.image = image
         self.video = video
         self.thumbnail = thumbnail
@@ -121,8 +121,8 @@ private final class UploadCursor {
         self.progress = progress
     }
 
-    func report() {
-        progress(image + video + thumbnail, total)
+    func report(committed: Bool = false) {
+        progress(image + video + thumbnail, total, committed)
     }
 }
 
@@ -362,7 +362,7 @@ final class APIClient {
         session: String,
         bundle: ExportBundle,
         base: URL,
-        progress: @escaping (Int64, Int64) -> Void
+        progress: @escaping (Int64, Int64, Bool) -> Void
     ) async throws -> CloudPhoto {
         let imageSize = Self.length(bundle.imageURL)
         let videoSize = Self.length(bundle.videoURL)
@@ -409,7 +409,7 @@ final class APIClient {
             offset: cursor.thumbnail,
             report: { cursor.thumbnail = $0; cursor.report() }
         )
-        cursor.report()
+        cursor.report(committed: true)
         return try await finishUpload(session: session, bundle: bundle, base: base)
     }
 
@@ -652,6 +652,7 @@ private final class UploadTaskHolder: @unchecked Sendable {
 
 private final class SliceFeeder: @unchecked Sendable {
     let input: InputStream
+    var onProgress: ((Int64) -> Void)?
     private let output: OutputStream
     private let url: URL
     private let offset: UInt64
@@ -676,6 +677,7 @@ private final class SliceFeeder: @unchecked Sendable {
         let url = self.url
         let offset = self.offset
         let length = self.length
+        let onProgress = self.onProgress
         Thread.detachNewThread { [weak self] in
             output.schedule(in: .current, forMode: .default)
             output.open()
@@ -688,9 +690,11 @@ private final class SliceFeeder: @unchecked Sendable {
                 return
             }
             var left = length
+            var handed: Int64 = 0
+            var reported: Int64 = 0
             while left > 0 {
                 if self?.isStopped() == true { return }
-                let data = handle.readData(ofLength: Int(min(Int64(1024 * 1024), left)))
+                let data = handle.readData(ofLength: Int(min(Int64(64 * 1024), left)))
                 if data.isEmpty { return }
                 var sent = 0
                 var stalls = 0
@@ -701,6 +705,11 @@ private final class SliceFeeder: @unchecked Sendable {
                         let count = output.write(base.advanced(by: sent), maxLength: data.count - sent)
                         if count > 0 {
                             sent += count
+                            handed += Int64(count)
+                            if handed - reported >= 32 * 1024 || handed == length {
+                                reported = handed
+                                onProgress?(handed)
+                            }
                             stalls = 0
                             continue
                         }
@@ -809,10 +818,12 @@ private final class TransferCenter: NSObject, URLSessionDataDelegate, URLSession
                 let task = session.uploadTask(withStreamedRequest: request)
                 holder.task = task
                 let box = TransferBox()
-                box.uploadProgress = progress
                 box.rawCompletion = { continuation.resume(with: $0) }
                 box.makeStream = { [weak box] in
                     let feeder = makeFeeder()
+                    feeder?.onProgress = { sent in
+                        progress(sent, 0)
+                    }
                     box?.stopStream = { feeder?.stop() }
                     holder.stop = { feeder?.stop() }
                     feeder?.start()

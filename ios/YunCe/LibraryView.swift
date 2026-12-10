@@ -327,7 +327,8 @@ struct LibraryView: View {
             return text.isEmpty ? nil : text
         }
         let rate = running.reduce(0) { $0 + $1.speedBytes }
-        if running.contains(where: { $0.phase == "正在上传" }) || rate > 1 {
+        if rate > 1 { return YunCeFormat.speed(rate) }
+        if running.contains(where: { $0.phase == "正在上传" && $0.bytesSent > 0 }) {
             return YunCeFormat.speed(rate)
         }
         return nil

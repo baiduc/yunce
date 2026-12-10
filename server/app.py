@@ -894,7 +894,7 @@ async def append_upload(upload_id: str, role: str, request: Request):
                 write_seconds += time.perf_counter() - write_started
                 got += len(block)
                 if have + got - committed >= COMMIT_EVERY:
-                    await asyncio.to_thread(sync_output, output)
+                    await asyncio.to_thread(output.flush)
                     new_size = have + got
                     with upload_lock:
                         fresh = read_upload_meta(folder)
@@ -902,6 +902,7 @@ async def append_upload(upload_id: str, role: str, request: Request):
                             raise HTTPException(409, "偏移对不上")
                         commit_received(folder, fresh, role, new_size)
                     committed = new_size
+            await asyncio.to_thread(sync_output, output)
         log.info(
             "上传 %s %s 正文收完 %s/%s 字节，写盘 %.1f 秒，至此 %.1f 秒",
             short,
