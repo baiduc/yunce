@@ -237,7 +237,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                 PhotoKind.Video -> {
                     liveVideo = null
                     liveFor = null
-                    val url = model.remoteUrl(subject, MediaRole.Video)
+                    val url = model.videoPlaybackUrl(subject)
                     if (url == null) {
                         remoteVideo = null
                         videoFor = null
@@ -252,7 +252,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                 PhotoKind.Live -> {
                     remoteVideo = null
                     videoFor = null
-                    val url = model.remoteUrl(subject, MediaRole.Video)
+                    val url = model.videoPlaybackUrl(subject)
                     if (url == null) {
                         liveVideo = null
                         liveFor = null

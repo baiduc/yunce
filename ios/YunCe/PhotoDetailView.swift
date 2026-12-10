@@ -563,7 +563,7 @@ struct PhotoDetailView: View {
             playbackAttempt += 1
             liveRemote = nil
             liveFor = nil
-            guard let url = model.remoteURL(subject, role: .video) else {
+            guard let url = model.videoPlaybackURL(subject) else {
                 videoURL = nil
                 videoFor = nil
                 failure = "还没有连上电脑"
@@ -575,7 +575,7 @@ struct PhotoDetailView: View {
         case .live:
             videoURL = nil
             videoFor = nil
-            guard let remote = model.remoteURL(subject, role: .video) else {
+            guard let remote = model.videoPlaybackURL(subject) else {
                 liveRemote = nil
                 liveFor = nil
                 failure = "还没有连上电脑"

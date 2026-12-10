@@ -430,6 +430,25 @@ class AppModel(private val app: Application) {
         return "$base/v1/photos/${photo.id}/${role.path}"
     }
 
+    fun videoPlaybackUrl(photo: CloudPhoto): String? {
+        val local = cache.file(photo.id, MediaRole.Video.filename(photo))
+        if (local.isFile && local.length() > 0) return local.toURI().toString()
+        val remote = remoteUrl(photo, MediaRole.Video) ?: return null
+        cacheVideo(photo)
+        return remote
+    }
+
+    fun cacheVideo(photo: CloudPhoto) {
+        scope.launch {
+            try {
+                file(photo, MediaRole.Video) {}
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     private suspend fun fetch(reset: Boolean, generation: Int) {
         val base = sessionUrl()
         if (base == null) {

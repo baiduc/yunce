@@ -777,6 +777,25 @@ final class AppModel {
         sessionContext()?.appending(path: "v1/photos/\(photo.id)/\(role.pathComponent)")
     }
 
+    func videoPlaybackURL(_ photo: CloudPhoto) -> URL? {
+        let local = MediaCache.file(id: photo.id, name: MediaRole.video.filename(for: photo))
+        if FileManager.default.fileExists(atPath: local.path) {
+            let size = (try? FileManager.default.attributesOfItem(atPath: local.path))?[.size] as? NSNumber
+            if let size, size.int64Value > 0 {
+                return local
+            }
+        }
+        guard let remote = remoteURL(photo, role: .video) else { return nil }
+        cacheVideo(photo)
+        return remote
+    }
+
+    func cacheVideo(_ photo: CloudPhoto) {
+        Task {
+            try? await file(photo, role: .video) { _ in }
+        }
+    }
+
     private func sessionContext() -> URL? {
         ServerURL.normalize(serverURL)
     }
