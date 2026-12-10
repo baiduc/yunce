@@ -608,7 +608,12 @@ class AppModel(private val app: Application) {
                     val session = current ?: break
                     try {
                         uploaded = withContext(Dispatchers.IO) {
-                            client.uploadResumable(session, exported, base) { sent, expected, committed ->
+                            client.uploadResumable(
+                                session,
+                                exported,
+                                base,
+                                trace = { message -> scope.launch { log("${jobTitle(jobId)}：$message") } },
+                            ) { sent, expected, committed ->
                                 scope.launch { noteBytes(jobId, token, sent, expected, committed) }
                             }
                         }

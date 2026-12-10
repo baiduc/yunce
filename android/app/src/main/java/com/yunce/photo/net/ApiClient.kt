@@ -32,6 +32,7 @@ import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.cancellation.CancellationException
 
@@ -219,6 +220,7 @@ class ApiClient {
         sessionId: String,
         bundle: ExportBundle,
         base: String,
+        trace: (String) -> Unit = {},
         progress: (sent: Long, expected: Long, committed: Boolean) -> Unit,
     ): CloudPhoto = attempt {
         val sizes = longArrayOf(
@@ -234,7 +236,7 @@ class ApiClient {
         fun report(committed: Boolean) = progress(at.sum(), total, committed)
         report(true)
         for (index in roles.indices) {
-            at[index] = sendRole(sessionId, base, roles[index], files[index], sizes[index], at[index]) { offset, committed ->
+            at[index] = sendRole(sessionId, base, roles[index], files[index], sizes[index], at[index], trace) { offset, committed ->
                 at[index] = offset
                 report(committed)
             }
@@ -272,6 +274,7 @@ class ApiClient {
         file: File?,
         size: Long,
         start: Long,
+        trace: (String) -> Unit,
         onOffset: (Long, Boolean) -> Unit,
     ): Long {
         if (file == null || size <= 0L) {
@@ -280,10 +283,14 @@ class ApiClient {
         }
         var offset = start
         onOffset(offset, true)
+        val label = roleLabel(role)
         while (offset < size) {
             val startAt = offset
             val length = size - startAt
             val end = size - 1
+            trace("开始发送$label ${YunCeFormat.fileSize(length)}")
+            val bodyDone = AtomicBoolean(false)
+            val waitStarted = AtomicLong(System.nanoTime())
             val body = object : RequestBody() {
                 override fun contentType() = "application/octet-stream".toMediaType()
                 override fun contentLength() = length
@@ -296,13 +303,21 @@ class ApiClient {
                         while (left > 0) {
                             val count = input.read(buffer, 0, minOf(buffer.size.toLong(), left).toInt())
                             if (count <= 0) break
+                            val flushStarted = System.nanoTime()
                             sink.write(buffer, 0, count)
                             sink.flush()
+                            val flushMs = (System.nanoTime() - flushStarted) / 1_000_000
                             left -= count
                             handed += count
+                            if (flushMs >= 1000) {
+                                trace("写出 ${YunCeFormat.fileSize(count.toLong())} 用了 ${seconds(flushMs)}，已写出 ${YunCeFormat.fileSize(handed)}")
+                            }
                             onOffset(startAt + handed, false)
                         }
                     }
+                    trace("$label 已写进网络 ${YunCeFormat.fileSize(length)}，开始等电脑回复")
+                    bodyDone.set(true)
+                    waitStarted.set(System.nanoTime())
                 }
             }
             val request = Request.Builder()
@@ -312,6 +327,25 @@ class ApiClient {
                 .header("Content-Range", "bytes $startAt-$end/$size")
                 .header("Accept", "application/json")
                 .build()
+            val waiting = AtomicBoolean(true)
+            val watcher = Thread {
+                try {
+                    while (waiting.get()) {
+                        Thread.sleep(3000)
+                        if (!waiting.get()) return@Thread
+                        val waited = (System.nanoTime() - waitStarted.get()) / 1_000_000_000
+                        if (bodyDone.get()) {
+                            trace("仍在等电脑回复${label}，已等 $waited 秒，进度停在已写出的位置")
+                        } else {
+                            trace("仍在把${label}写进网络，已用 $waited 秒，进度停在上次写出的位置")
+                        }
+                    }
+                } catch (_: InterruptedException) {
+                }
+            }
+            watcher.isDaemon = true
+            watcher.start()
+            try {
             transferClient.newCall(request).execute().use { response ->
                 val payload = response.body?.string().orEmpty()
                 val json = runCatching { JSONObject(payload) }.getOrNull()
@@ -325,9 +359,28 @@ class ApiClient {
                     throw ApiException.Server(response.code, ApiException.explain(payload, response.code))
                 }
             }
+            } finally {
+                waiting.set(false)
+                watcher.interrupt()
+            }
+            val replyMs = if (bodyDone.get()) (System.nanoTime() - waitStarted.get()) / 1_000_000 else 0L
+            trace("电脑回复$label，等了 ${seconds(replyMs)}，确认收到 ${YunCeFormat.fileSize(offset)}")
             onOffset(offset, true)
         }
         return offset
+    }
+
+    private fun roleLabel(role: String): String = when (role) {
+        "image" -> "照片"
+        "video" -> "视频"
+        "thumbnail" -> "预览"
+        else -> role
+    }
+
+    private fun seconds(ms: Long): String {
+        val whole = ms / 1000
+        val tenth = (ms % 1000) / 100
+        return if (whole >= 10) "$whole 秒" else "$whole.$tenth 秒"
     }
 
     private fun finishSession(sessionId: String, bundle: ExportBundle, base: String): CloudPhoto {

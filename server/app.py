@@ -18,6 +18,7 @@ import socket
 import sqlite3
 import sys
 import threading
+import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -117,6 +118,27 @@ class PhotoPage(BaseModel):
 
 def data_root() -> Path:
     return Path(os.environ.get("YUNCE_DATA", Path(__file__).resolve().parent / "data"))
+
+
+def configure_logging() -> None:
+    if getattr(configure_logging, "ready", False):
+        return
+    configure_logging.ready = True
+    root = data_root()
+    root.mkdir(parents=True, exist_ok=True)
+    formatter = logging.Formatter("%(asctime)s %(message)s", datefmt="%H:%M:%S")
+    file_handler = logging.FileHandler(root / "yunce.log", encoding="utf-8")
+    file_handler.setFormatter(formatter)
+    stream_handler = logging.StreamHandler()
+    stream_handler.setFormatter(formatter)
+    log.setLevel(logging.INFO)
+    log.handlers.clear()
+    log.addHandler(file_handler)
+    log.addHandler(stream_handler)
+    log.propagate = False
+
+
+configure_logging()
 
 
 def service_port() -> int:
@@ -835,6 +857,10 @@ async def append_upload(upload_id: str, role: str, request: Request):
 
     folder = upload_root() / upload_id
     key = (upload_id, role)
+    short = upload_id[:8]
+    started = time.perf_counter()
+    log.info("上传 %s %s 到达，要从 %s 收 %s 字节", short, role, start, length)
+    lock_started = time.perf_counter()
     with upload_lock:
         if not (folder / "meta.json").exists():
             raise HTTPException(404, "上传会话不存在")
@@ -849,9 +875,13 @@ async def append_upload(upload_id: str, role: str, request: Request):
             return offset_conflict(have)
         upload_busy.add(key)
         committed = have
+    lock_wait = time.perf_counter() - lock_started
+    if lock_wait >= 0.2:
+        log.info("上传 %s %s 等锁 %.1f 秒", short, role, lock_wait)
 
     part = upload_part(folder, role)
     got = 0
+    write_seconds = 0.0
     try:
         with part.open("ab") as output:
             async for block in request.stream():
@@ -859,7 +889,9 @@ async def append_upload(upload_id: str, role: str, request: Request):
                     continue
                 if got + len(block) > length:
                     raise HTTPException(400, "分段长度对不上")
+                write_started = time.perf_counter()
                 await asyncio.to_thread(output.write, block)
+                write_seconds += time.perf_counter() - write_started
                 got += len(block)
                 if have + got - committed >= COMMIT_EVERY:
                     await asyncio.to_thread(sync_output, output)
@@ -870,9 +902,19 @@ async def append_upload(upload_id: str, role: str, request: Request):
                             raise HTTPException(409, "偏移对不上")
                         commit_received(folder, fresh, role, new_size)
                     committed = new_size
+        log.info(
+            "上传 %s %s 正文收完 %s/%s 字节，写盘 %.1f 秒，至此 %.1f 秒",
+            short,
+            role,
+            got,
+            length,
+            write_seconds,
+            time.perf_counter() - started,
+        )
         if got != length:
             with upload_lock:
                 truncate_part(folder, role, committed)
+            log.info("上传 %s %s 没收全，停在 %s", short, role, committed)
             return partial_received(committed)
         final = have + got
         with upload_lock:
@@ -885,6 +927,7 @@ async def append_upload(upload_id: str, role: str, request: Request):
                 truncate_part(folder, role, committed)
                 raise HTTPException(500, "写入这一段失败")
             commit_received(folder, fresh, role, final)
+        log.info("上传 %s %s 回复收到 %s，总耗时 %.1f 秒", short, role, final, time.perf_counter() - started)
         return {"received": final}
     except HTTPException:
         with upload_lock:
@@ -925,6 +968,8 @@ def finish_upload(upload_id: str, body: UploadFinish, response: Response):
             raise HTTPException(409, "还有数据没传完")
         meta["sealed"] = True
         write_upload_meta(folder, meta)
+    log.info("上传 %s 开始确认", upload_id[:8])
+    confirm_started = time.perf_counter()
 
     taken = parse_taken_at(body.taken_at)
     latitude, longitude = parse_coordinates(body.latitude, body.longitude)
@@ -1011,6 +1056,7 @@ def finish_upload(upload_id: str, body: UploadFinish, response: Response):
             created = True
             shutil.rmtree(folder, ignore_errors=True)
             response.status_code = 201
+            log.info("上传 %s 确认完成，用了 %.1f 秒", upload_id[:8], time.perf_counter() - confirm_started)
             return PhotoOut(
                 id=photo_id,
                 kind=kind,
@@ -1044,6 +1090,7 @@ def finish_upload(upload_id: str, body: UploadFinish, response: Response):
             created = True
             shutil.rmtree(folder, ignore_errors=True)
             response.status_code = 200
+            log.info("上传 %s 确认时发现已有原片，用了 %.1f 秒", upload_id[:8], time.perf_counter() - confirm_started)
             return photo_out(existing, deduped=True)
     except HTTPException:
         raise
