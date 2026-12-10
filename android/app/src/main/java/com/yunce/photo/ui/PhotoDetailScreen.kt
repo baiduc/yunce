@@ -166,6 +166,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                     remoteVideo = model.remoteUrl(subject, MediaRole.Video)
                 }
                 PhotoKind.Live -> {
+                    model.loadThumb(subject.id)
                     status = "正在取回静图"
                     val image = model.file(subject, MediaRole.Image) { progress = it.toFloat() }
                     if (currentId != subject.id) return@LaunchedEffect
@@ -340,7 +341,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                 },
             contentAlignment = Alignment.Center,
         ) {
-            val bitmap = still ?: if (item.kind == PhotoKind.Video) model.thumbnails.images[item.id] else null
+            val bitmap = still ?: model.thumbnails.images[item.id]
             if (bitmap != null) {
                 androidx.compose.foundation.Image(
                     bitmap,

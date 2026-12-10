@@ -641,19 +641,19 @@ struct LiveStreamPlayer: UIViewRepresentable {
         Coordinator(self)
     }
 
-    func makeUIView(context: Context) -> PlayerSurface {
-        let view = PlayerSurface()
+    func makeUIView(context: Context) -> LiveStage {
+        let view = LiveStage()
         context.coordinator.attach(to: view)
         return view
     }
 
-    func updateUIView(_ view: PlayerSurface, context: Context) {
+    func updateUIView(_ view: LiveStage, context: Context) {
         context.coordinator.parent = self
         context.coordinator.refreshStill()
     }
 
-    static func dismantleUIView(_ view: PlayerSurface, coordinator: Coordinator) {
-        view.playerLayer.player?.pause()
+    static func dismantleUIView(_ view: LiveStage, coordinator: Coordinator) {
+        view.playerView.playerLayer.player?.pause()
         coordinator.invalidate()
     }
 
@@ -661,19 +661,18 @@ struct LiveStreamPlayer: UIViewRepresentable {
         var parent: LiveStreamPlayer
         private var loaded: URL?
         private var statusObs: NSKeyValueObservation?
-        private var posterView: UIImageView?
         private var pressing = false
         private var startPoint: CGPoint = .zero
         private var lastTap: TimeInterval = 0
-        private weak var surface: PlayerSurface?
+        private weak var stage: LiveStage?
         private weak var player: AVPlayer?
 
         init(_ parent: LiveStreamPlayer) {
             self.parent = parent
         }
 
-        func attach(to view: PlayerSurface) {
-            surface = view
+        func attach(to view: LiveStage) {
+            stage = view
             installGestures(on: view)
             guard loaded != parent.url else {
                 refreshStill()
@@ -683,14 +682,14 @@ struct LiveStreamPlayer: UIViewRepresentable {
             loaded = parent.url
             pressing = false
             refreshStill()
-            view.playerLayer.opacity = 0
+            view.playerView.isHidden = true
             let asset = AVURLAsset(url: parent.url)
             let item = AVPlayerItem(asset: asset)
             item.preferredForwardBufferDuration = 1
             let player = AVPlayer(playerItem: item)
             player.automaticallyWaitsToMinimizeStalling = false
             self.player = player
-            view.playerLayer.player = player
+            view.playerView.playerLayer.player = player
             statusObs = item.observe(\.status, options: [.new]) { [weak self] item, _ in
                 guard item.status == .failed else { return }
                 let message = item.error?.localizedDescription ?? "实况视频打不开"
@@ -699,22 +698,11 @@ struct LiveStreamPlayer: UIViewRepresentable {
         }
 
         func refreshStill() {
-            guard let view = surface else { return }
-            if posterView == nil, let image = parent.still {
-                let imageView = UIImageView(image: image)
-                imageView.contentMode = .scaleAspectFit
-                imageView.frame = view.bounds
-                imageView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-                view.addSubview(imageView)
-                posterView = imageView
-            } else if let image = parent.still {
-                posterView?.image = image
-            }
+            stage?.stillView.image = parent.still
         }
 
         private func settle() {
-            posterView?.isHidden = false
-            surface?.playerLayer.opacity = 0
+            stage?.playerView.isHidden = true
             player?.pause()
             player?.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
         }
@@ -727,11 +715,11 @@ struct LiveStreamPlayer: UIViewRepresentable {
             statusObs?.invalidate()
             statusObs = nil
             player?.pause()
-            surface?.playerLayer.player = nil
+            stage?.playerView.playerLayer.player = nil
             player = nil
         }
 
-        private func installGestures(on view: PlayerSurface) {
+        private func installGestures(on view: LiveStage) {
             guard !(view.gestureRecognizers ?? []).contains(where: { $0.name == "yunce.live.press" }) else { return }
             let press = UILongPressGestureRecognizer(target: self, action: #selector(pressed(_:)))
             press.name = "yunce.live.press"
@@ -758,8 +746,7 @@ struct LiveStreamPlayer: UIViewRepresentable {
             switch press.state {
             case .began:
                 pressing = true
-                posterView?.isHidden = true
-                surface?.playerLayer.opacity = 1
+                stage?.playerView.isHidden = false
                 player?.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
                 player?.play()
             case .ended, .cancelled, .failed:
@@ -822,6 +809,33 @@ struct LiveStreamPlayer: UIViewRepresentable {
             }
             return true
         }
+    }
+}
+
+final class LiveStage: UIView {
+    let stillView = UIImageView()
+    let playerView = PlayerSurface()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        stillView.contentMode = .scaleAspectFit
+        stillView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        playerView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        playerView.isHidden = true
+        addSubview(stillView)
+        addSubview(playerView)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        stillView.frame = bounds
+        playerView.frame = bounds
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
     }
 }
 

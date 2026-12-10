@@ -33,7 +33,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -63,30 +62,22 @@ fun ConnectScreen(model: AppModel) {
     val colors = palette()
     val context = LocalContext.current
     var address by remember { mutableStateOf("") }
-    var error by remember { mutableStateOf<String?>(null) }
     var scanning by remember { mutableStateOf(false) }
     var cameraDenied by remember { mutableStateOf(false) }
-    var pendingCode by remember { mutableStateOf<String?>(null) }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         cameraDenied = !granted
         if (granted) scanning = true
-    }
-
-    LaunchedEffect(pendingCode) {
-        val code = pendingCode ?: return@LaunchedEffect
-        pendingCode = null
-        error = model.connect(code)
     }
 
     if (scanning) {
         ScanCover(
             onCode = { code ->
                 scanning = false
-                pendingCode = code
+                model.beginConnect(code)
             },
             onClose = {
                 scanning = false
-                error = null
+                model.connectError = null
             },
         )
         return
@@ -119,8 +110,8 @@ fun ConnectScreen(model: AppModel) {
             Text("正在尝试", color = colors.live, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
             Text(linking, color = colors.ink, fontSize = 14.sp)
         } else {
-            if (error != null) {
-                Text(error!!, color = colors.danger, fontSize = 14.sp)
+            if (model.connectError != null) {
+                Text(model.connectError!!, color = colors.danger, fontSize = 14.sp)
                 Spacer(Modifier.height(12.dp))
             }
             YunCeField(
@@ -129,7 +120,7 @@ fun ConnectScreen(model: AppModel) {
                 placeholder = "192.168.1.8:8787",
                 onSubmit = {
                     val text = address.trim()
-                    if (text.isNotEmpty() && model.linking == null) pendingCode = text
+                    if (text.isNotEmpty() && model.linking == null) model.beginConnect(text)
                 },
             )
             Spacer(Modifier.height(14.dp))
@@ -138,7 +129,7 @@ fun ConnectScreen(model: AppModel) {
                 enabled = address.isNotBlank(),
                 onClick = {
                     val text = address.trim()
-                    if (text.isNotEmpty() && model.linking == null) pendingCode = text
+                    if (text.isNotEmpty() && model.linking == null) model.beginConnect(text)
                 },
             )
             Spacer(Modifier.height(14.dp))
@@ -152,7 +143,7 @@ fun ConnectScreen(model: AppModel) {
                     context.startActivity(intent)
                 })
             } else {
-                LiveButton(text = if (error == null) "扫码" else "重新扫码", onClick = {
+                LiveButton(text = if (model.connectError == null) "扫码" else "重新扫码", onClick = {
                     when (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA)) {
                         PackageManager.PERMISSION_GRANTED -> scanning = true
                         else -> permission.launch(Manifest.permission.CAMERA)

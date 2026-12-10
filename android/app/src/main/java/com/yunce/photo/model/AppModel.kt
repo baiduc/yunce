@@ -111,6 +111,7 @@ class AppModel(private val app: Application) {
     var phase by mutableStateOf(Phase.Booting)
     var serverURL by mutableStateOf("")
     var linking by mutableStateOf<String?>(null)
+    var connectError by mutableStateOf<String?>(null)
     val photos = androidx.compose.runtime.mutableStateListOf<CloudPhoto>()
     var total by mutableIntStateOf(0)
     var liveCount by mutableIntStateOf(0)
@@ -177,30 +178,39 @@ class AppModel(private val app: Application) {
         if (hasPendingUpload()) ensureDrain()
     }
 
-    suspend fun connect(code: String): String? {
-        if (connecting) return null
+    fun beginConnect(code: String) {
+        if (connecting) return
+        connecting = true
+        connectError = null
+        scope.launch {
+            try {
+                connectError = runConnect(code)
+            } finally {
+                linking = null
+                connecting = false
+            }
+        }
+    }
+
+    private suspend fun runConnect(code: String): String? {
         val urls = ServerUrl.candidates(code)
         if (urls.isEmpty()) return "请扫描电脑页面上的二维码，或输入页面上的地址。"
-        connecting = true
         linking = urls.joinToString("\n")
-        try {
-            val winner = withContext(Dispatchers.IO) { client.firstReachable(urls) }
-            if (winner == null) {
-                return "试过 ${urls.size} 个地址，都连不上。确认电脑上的云册已启动，手机和电脑在同一个 Wi-Fi。"
-            }
-            serverURL = winner
-            app.yunceStore.edit { it[serverKey] = winner }
-            phase = Phase.Library
-            reload()
-            return null
+        val winner = try {
+            withContext(Dispatchers.IO) { client.firstReachable(urls) }
         } catch (error: CancellationException) {
             throw error
         } catch (_: Exception) {
             return "试过 ${urls.size} 个地址，都连不上。确认电脑上的云册已启动，手机和电脑在同一个 Wi-Fi。"
-        } finally {
-            linking = null
-            connecting = false
         }
+        if (winner == null) {
+            return "试过 ${urls.size} 个地址，都连不上。确认电脑上的云册已启动，手机和电脑在同一个 Wi-Fi。"
+        }
+        serverURL = winner
+        app.yunceStore.edit { it[serverKey] = winner }
+        phase = Phase.Library
+        reload()
+        return null
     }
 
     fun forgetServer() {
