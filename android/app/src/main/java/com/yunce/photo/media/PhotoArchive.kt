@@ -4,6 +4,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
@@ -447,7 +448,7 @@ object PhotoArchive {
             var sample = 1
             while (bounds.outWidth / sample > 960 || bounds.outHeight / sample > 960) sample *= 2
             val options = BitmapFactory.Options().apply { inSampleSize = sample }
-            BitmapFactory.decodeFile(file.path, options)
+            BitmapFactory.decodeFile(file.path, options)?.let { applyExifOrientation(file, it) }
         } ?: return false
         val framed = centerFill(bitmap, 480)
         return try {
@@ -570,7 +571,35 @@ fun decodePreview(file: File, maxSide: Int): Bitmap? {
     while (bounds.outWidth / sample > maxSide * 2 || bounds.outHeight / sample > maxSide * 2) sample *= 2
     val options = BitmapFactory.Options().apply { inSampleSize = sample.coerceAtLeast(1) }
     val decoded = BitmapFactory.decodeFile(file.path, options) ?: return null
-    return fitLongestSide(decoded, maxSide)
+    return fitLongestSide(applyExifOrientation(file, decoded), maxSide)
+}
+
+private fun applyExifOrientation(file: File, bitmap: Bitmap): Bitmap {
+    val orientation = try {
+        ExifInterface(file).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+    } catch (_: Exception) {
+        return bitmap
+    }
+    val matrix = Matrix()
+    when (orientation) {
+        ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.setScale(-1f, 1f)
+        ExifInterface.ORIENTATION_ROTATE_180 -> matrix.setRotate(180f)
+        ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.setScale(1f, -1f)
+        ExifInterface.ORIENTATION_TRANSPOSE -> {
+            matrix.setRotate(90f)
+            matrix.postScale(-1f, 1f)
+        }
+        ExifInterface.ORIENTATION_ROTATE_90 -> matrix.setRotate(90f)
+        ExifInterface.ORIENTATION_TRANSVERSE -> {
+            matrix.setRotate(270f)
+            matrix.postScale(-1f, 1f)
+        }
+        ExifInterface.ORIENTATION_ROTATE_270 -> matrix.setRotate(270f)
+        else -> return bitmap
+    }
+    val turned = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+    if (turned != bitmap) bitmap.recycle()
+    return turned
 }
 
 private fun fitLongestSide(bitmap: Bitmap, maxSide: Int): Bitmap {

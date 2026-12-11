@@ -3,11 +3,8 @@ package com.yunce.photo.ui
 import android.Manifest
 import android.content.Intent
 import android.net.Uri
-import android.os.Build
-import android.provider.MediaStore
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -50,6 +47,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -81,40 +79,23 @@ fun LibraryScreen(model: AppModel) {
     var showUploads by remember { mutableStateOf(false) }
     var showDenied by remember { mutableStateOf(false) }
     var pendingDelete by remember { mutableStateOf<CloudPhoto?>(null) }
-    var openPicker by remember { mutableStateOf(false) }
+    var showDevice by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-    val maxItems = remember {
-        val limit = if (Build.VERSION.SDK_INT >= 33) {
-            MediaStore.getPickImagesMaxLimit()
-        } else {
-            Int.MAX_VALUE
-        }
-        if (limit > 1) limit else 2
-    }
-    val picker = remember { ActivityResultContracts.PickMultipleVisualMedia(maxItems) }
-    val pickLauncher = rememberLauncherForActivityResult(picker) { uris ->
-        if (uris.isNotEmpty()) model.enqueue(uris.map { it.toString() })
-    }
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) {
         model.libraryLimited = Access.isLimited(context)
-        if (Access.canRead(context) || ActivityResultContracts.PickVisualMedia.isPhotoPickerAvailable(context)) {
-            openPicker = true
-        } else {
-            showDenied = true
-        }
-    }
-    LaunchedEffect(openPicker) {
-        if (!openPicker) return@LaunchedEffect
-        openPicker = false
-        pickLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+        if (Access.hasFullLibrary(context)) showDevice = true else showDenied = true
     }
 
-    if (opened != null) {
-        Box(Modifier.fillMaxSize()) {
-            PhotoDetailScreen(model, opened!!) { opened = null }
-        }
+    if (showDevice) {
+        DeviceLibraryScreen(
+            onCancel = { showDevice = false },
+            onUpload = { uris ->
+                showDevice = false
+                if (uris.isNotEmpty()) model.enqueue(uris.map { it.toString() })
+            },
+        )
         return
     }
 
@@ -132,12 +113,12 @@ fun LibraryScreen(model: AppModel) {
                 )
             }
             CircleIconButton(Icons.Filled.Add, "上传照片") {
-                val needed = Access.requestForUpload(context)
-                if (needed.isEmpty()) {
-                    model.libraryLimited = Access.isLimited(context)
-                    openPicker = true
+                model.libraryLimited = Access.isLimited(context)
+                if (Access.hasFullLibrary(context)) {
+                    showDevice = true
                 } else {
-                    permissionLauncher.launch(needed)
+                    val needed = Access.requestForUpload(context)
+                    if (needed.isEmpty()) showDenied = true else permissionLauncher.launch(needed)
                 }
             }
             Spacer(Modifier.size(8.dp))
@@ -210,6 +191,11 @@ fun LibraryScreen(model: AppModel) {
         }
     }
 
+    if (opened != null) {
+        Box(Modifier.fillMaxSize().zIndex(1f)) {
+            PhotoDetailScreen(model, opened!!) { opened = null }
+        }
+    }
     if (showSettings) SettingsScreen(model) { showSettings = false }
     if (showUploads) UploadQueueScreen(model) { showUploads = false }
     if (pendingDelete != null) {
@@ -239,7 +225,7 @@ fun LibraryScreen(model: AppModel) {
         AlertDialog(
             onDismissRequest = { showDenied = false },
             title = { Text("需要相册权限") },
-            text = { Text("实况图要连同原始视频一起上传，需要读取相册里的原文件。") },
+            text = { Text("需要允许云册访问全部照片和视频。只允许最近或选中的几张时，更早的照片读不到。") },
             confirmButton = {
                 TextButton(onClick = {
                     showDenied = false

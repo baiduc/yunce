@@ -23,6 +23,16 @@ object Access {
         }
     }
 
+    fun hasFullLibrary(context: Context): Boolean {
+        return when {
+            Build.VERSION.SDK_INT >= 33 -> {
+                granted(context, Manifest.permission.READ_MEDIA_IMAGES) &&
+                    granted(context, Manifest.permission.READ_MEDIA_VIDEO)
+            }
+            else -> granted(context, Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+    }
+
     fun canRead(context: Context): Boolean {
         return when {
             Build.VERSION.SDK_INT >= 34 -> {

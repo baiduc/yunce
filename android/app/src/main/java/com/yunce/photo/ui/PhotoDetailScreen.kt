@@ -3,6 +3,7 @@ package com.yunce.photo.ui
 import android.Manifest
 import android.content.Intent
 import android.location.Geocoder
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.BackHandler
@@ -15,7 +16,11 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import android.graphics.Matrix
+import android.graphics.RectF
+import android.view.TextureView
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -64,7 +69,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -77,6 +84,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -89,10 +97,12 @@ import com.yunce.photo.model.MediaRole
 import com.yunce.photo.model.PhotoKind
 import com.yunce.photo.model.YunCeFormat
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
+import java.io.File
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.math.abs
 import kotlin.math.max
@@ -140,7 +150,7 @@ private fun previewCaption(
     return parts.joinToString(" · ")
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalComposeUiApi::class)
 @Composable
 fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Unit) {
     val colors = palette()
@@ -165,6 +175,8 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
     var imageProgress by remember { mutableStateOf<Float?>(null) }
     var imageProgressFor by remember { mutableStateOf<String?>(null) }
     var liveBuffer by remember { mutableStateOf<Float?>(null) }
+    var liveRotation by remember { mutableIntStateOf(0) }
+    val frameTarget = remember { LiveFrameTarget() }
     var status by remember { mutableStateOf("") }
     var failure by remember { mutableStateOf<String?>(null) }
     var notice by remember { mutableStateOf<String?>(null) }
@@ -187,12 +199,28 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
     var resumeAfterScrub by remember { mutableStateOf(false) }
     val player = remember {
         val control = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(1_500, 8_000, 400, 800)
+            .setBufferDurationsMs(500, 30_000, 200, 400)
+            .setBackBuffer(30_000, true)
             .build()
         ExoPlayer.Builder(context).setLoadControl(control).build()
     }
-    DisposableEffect(Unit) {
-        onDispose { player.release() }
+    var videoTick by remember { mutableIntStateOf(0) }
+    var livePlayback by remember { mutableStateOf(false) }
+    DisposableEffect(player) {
+        val listener = object : Player.Listener {
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                videoTick += 1
+            }
+
+            override fun onRenderedFirstFrame() {
+                videoTick += 1
+            }
+        }
+        player.addListener(listener)
+        onDispose {
+            player.removeListener(listener)
+            player.release()
+        }
     }
     BackHandler(onBack = onDismiss)
 
@@ -212,8 +240,10 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
         status = ""
         imageProgress = null
         liveBuffer = null
+        liveRotation = 0
         holding = false
         liveSurface = false
+        livePlayback = false
         introDone = false
         playing = false
         started = false
@@ -261,23 +291,30 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                 PhotoKind.Live -> {
                     remoteVideo = null
                     videoFor = null
-                    val url = model.videoPlaybackUrl(subject)
-                    if (url == null) {
+                    if (model.remoteUrl(subject, MediaRole.Video) == null) {
                         liveVideo = null
                         liveFor = null
-                        playToken += 1
                         failure = "还没有连上电脑"
                         return@LaunchedEffect
                     }
-                    liveVideo = url
+                    liveVideo = null
                     liveFor = subject.id
                     liveBuffer = 0f
-                    playToken += 1
                     imageProgressFor = subject.id
                     imageProgress = 0f
-                    val image = model.file(subject, MediaRole.Image) { value ->
-                        if (imageProgressFor == subject.id) imageProgress = value.toFloat()
+                    val imageJob = async {
+                        model.file(subject, MediaRole.Image) { value ->
+                            if (imageProgressFor == subject.id) imageProgress = value.toFloat()
+                        }
                     }
+                    val videoJob = async {
+                        model.file(subject, MediaRole.Video) { value ->
+                            if (currentId == subject.id && liveVideo == null) {
+                                liveBuffer = if (value >= 1.0) null else value.toFloat().coerceIn(0f, 0.99f)
+                            }
+                        }
+                    }
+                    val image = imageJob.await()
                     if (currentId != subject.id) return@LaunchedEffect
                     val decoded = withContext(Dispatchers.IO) { decodePreview(image, 4096)?.asImageBitmap() }
                     if (currentId != subject.id) return@LaunchedEffect
@@ -286,6 +323,12 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                         stillFor = subject.id
                     }
                     if (imageProgressFor == subject.id) imageProgress = null
+                    val video = videoJob.await()
+                    if (currentId != subject.id) return@LaunchedEffect
+                    liveRotation = withContext(Dispatchers.IO) { readVideoRotation(video) }
+                    liveVideo = video.toURI().toString()
+                    liveBuffer = null
+                    playToken += 1
                 }
             }
             status = ""
@@ -301,6 +344,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
         val video = if (videoFor == currentId) remoteVideo else null
         val live = if (liveFor == currentId) liveVideo else null
         if (video != null) {
+            livePlayback = false
             player.setMediaItem(MediaItem.fromUri(video))
             player.prepare()
             player.playWhenReady = true
@@ -309,36 +353,27 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
         val url = live ?: return@LaunchedEffect
         introDone = false
         liveSurface = false
+        livePlayback = true
         player.setMediaItem(MediaItem.fromUri(url))
         player.prepare()
         player.playWhenReady = false
-        var seenHold = holdSerial
-        while (true) {
-            if (player.playbackState == Player.STATE_ENDED) {
-                player.pause()
-                player.seekTo(0)
-                liveSurface = false
+        while (player.mediaItemCount > 0 && livePlayback) {
+            val state = player.playbackState
+            if (state == Player.STATE_ENDED && !holding) {
                 introDone = true
-                seenHold = holdSerial
-                delay(80)
-                continue
-            }
-            val pressed = holding && holdSerial != seenHold
-            if (pressed && liveBufferedEnough(player)) {
-                seenHold = holdSerial
-                introDone = true
-                player.seekTo(0)
+                if (liveSurface) {
+                    liveSurface = false
+                    player.pause()
+                    player.seekTo(0)
+                }
+            } else if (holding && !player.isPlaying && state != Player.STATE_ENDED && state != Player.STATE_IDLE) {
                 liveSurface = true
                 player.play()
-            } else if (!holding && !introDone && liveBufferedEnough(player) && !player.isPlaying) {
-                seenHold = holdSerial
+            } else if (!holding && !introDone && state == Player.STATE_READY && !player.isPlaying) {
                 introDone = true
-                player.seekTo(0)
                 liveSurface = true
                 player.play()
             }
-            val buffered = liveBufferFraction(player)
-            if (liveBuffer != buffered) liveBuffer = buffered
             delay(80)
         }
     }
@@ -359,8 +394,13 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
 
     fun hold(active: Boolean) {
         holding = active
+        if (!livePlayback) return
         if (active) {
             holdSerial += 1
+            introDone = true
+            liveSurface = true
+            player.seekTo(0)
+            player.play()
         } else {
             player.pause()
             player.seekTo(0)
@@ -449,14 +489,28 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                     var axis = 0
                     var total = Offset.Zero
                     var pinchStart = 0f
-                    val began = System.currentTimeMillis()
+                    var fingerDown = true
                     val panOrigin = pan
                     val zoomOrigin = zoom
                     val viewWidth = size.width.toFloat()
+                    val holdJob = if (item.kind == PhotoKind.Live) {
+                        scope.launch {
+                            delay(200)
+                            if (fingerDown && mode == 0) {
+                                mode = 2
+                                hold(true)
+                            }
+                        }
+                    } else {
+                        null
+                    }
+                    try {
                     while (true) {
                         val event = awaitPointerEvent()
                         val pressed = event.changes.filter { it.pressed }
                         if (pressed.isEmpty()) {
+                            fingerDown = false
+                            holdJob?.cancel()
                             if (mode == 2) hold(false)
                             else if (mode == 1) {
                                 if (zoom > 1.04f) {
@@ -492,6 +546,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                             break
                         }
                         if (pressed.size >= 2) {
+                            holdJob?.cancel()
                             if (mode == 2) hold(false)
                             val distance = (pressed[0].position - pressed[1].position).getDistance().coerceAtLeast(1f)
                             if (mode != 3) {
@@ -506,11 +561,9 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                         }
                         total = pressed[0].position - start
                         if (mode == 0 && total.getDistance() > lockPx) {
+                            holdJob?.cancel()
                             mode = 1
                             axis = if (abs(total.x) > abs(total.y)) 1 else 2
-                        } else if (mode == 0 && item.kind == PhotoKind.Live && System.currentTimeMillis() - began > 200) {
-                            mode = 2
-                            hold(true)
                         }
                         if (mode == 1) {
                             if (zoom > 1.04f) {
@@ -525,6 +578,11 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                             }
                             pressed[0].consume()
                         }
+                    }
+                    } finally {
+                        fingerDown = false
+                        holdJob?.cancel()
+                        if (mode == 2) hold(false)
                     }
                 }
             },
@@ -542,29 +600,89 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
             contentAlignment = Alignment.Center,
         ) {
             val bitmap = (if (stillFor == item.id) still else null) ?: model.thumbnails.images[item.id]
-            if (bitmap != null) {
-                androidx.compose.foundation.Image(
-                    bitmap,
-                    contentDescription = null,
-                    modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Fit,
-                )
+            val frameRatio = when {
+                bitmap != null && bitmap.height > 0 -> bitmap.width.toFloat() / bitmap.height
+                player.videoSize.height > 0 -> player.videoSize.width.toFloat() / player.videoSize.height
+                else -> 0f
             }
-            if (showVideo) {
-                AndroidView(
-                    factory = { viewContext ->
-                        PlayerView(viewContext).apply {
-                            useController = false
-                            this.player = player
-                            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                            setShutterBackgroundColor(android.graphics.Color.TRANSPARENT)
-                        }
-                    },
-                    update = { it.player = player },
-                    modifier = Modifier.fillMaxSize(),
-                )
-            } else if (bitmap == null && failure == null) {
-                CircularProgressIndicator(color = colors.ink)
+            val frameModifier = if (item.kind == PhotoKind.Live && frameRatio > 0f) {
+                Modifier.aspectRatio(frameRatio)
+            } else {
+                Modifier.fillMaxSize()
+            }
+            Box(frameModifier, contentAlignment = Alignment.Center) {
+                if (bitmap != null) {
+                    androidx.compose.foundation.Image(
+                        bitmap,
+                        contentDescription = null,
+                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Fit,
+                    )
+                }
+                if (item.kind == PhotoKind.Live && liveUrl != null) {
+                    val tick = videoTick
+                    val showLiveFrame = liveSurface
+                    frameTarget.stillWidth = bitmap?.width ?: 0
+                    frameTarget.stillHeight = bitmap?.height ?: 0
+                    frameTarget.rotation = liveRotation
+                    AndroidView(
+                        factory = { viewContext ->
+                            TextureView(viewContext).apply {
+                                isOpaque = false
+                                isClickable = false
+                                isFocusable = false
+                                alpha = 0f
+                                setOnTouchListener { _, _ -> false }
+                                player.setVideoTextureView(this)
+                                val upstream = surfaceTextureListener
+                                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                    override fun onSurfaceTextureAvailable(surface: android.graphics.SurfaceTexture, width: Int, height: Int) {
+                                        upstream?.onSurfaceTextureAvailable(surface, width, height)
+                                        orientLiveVideo(this@apply, player, frameTarget)
+                                    }
+
+                                    override fun onSurfaceTextureSizeChanged(surface: android.graphics.SurfaceTexture, width: Int, height: Int) {
+                                        upstream?.onSurfaceTextureSizeChanged(surface, width, height)
+                                        orientLiveVideo(this@apply, player, frameTarget)
+                                    }
+
+                                    override fun onSurfaceTextureDestroyed(surface: android.graphics.SurfaceTexture): Boolean {
+                                        return upstream?.onSurfaceTextureDestroyed(surface) ?: true
+                                    }
+
+                                    override fun onSurfaceTextureUpdated(surface: android.graphics.SurfaceTexture) {
+                                        upstream?.onSurfaceTextureUpdated(surface)
+                                    }
+                                }
+                                addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
+                                    orientLiveVideo(view as TextureView, player, frameTarget)
+                                }
+                            }
+                        },
+                        update = { view ->
+                            view.alpha = if (showLiveFrame) 1f else 0f
+                            if (tick >= 0) orientLiveVideo(view, player, frameTarget)
+                        },
+                        onRelease = { player.clearVideoTextureView(it) },
+                        modifier = Modifier.fillMaxSize().pointerInteropFilter { false },
+                    )
+                } else if (showVideo) {
+                    AndroidView(
+                        factory = { viewContext ->
+                            PlayerView(viewContext).apply {
+                                useController = false
+                                this.player = player
+                                resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                                setShutterBackgroundColor(android.graphics.Color.TRANSPARENT)
+                            }
+                        },
+                        update = { it.player = player },
+                        onRelease = { it.player = null },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else if (bitmap == null && failure == null) {
+                    CircularProgressIndicator(color = colors.ink)
+                }
             }
         }
         if (item.kind == PhotoKind.Video && videoUrl != null && failure == null && started && !playing && !buffering && !scrubbing) {
@@ -721,6 +839,82 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
     if (showInfo) {
         PhotoInfoSheet(item) { showInfo = false }
     }
+}
+
+private class LiveFrameTarget {
+    var stillWidth: Int = 0
+    var stillHeight: Int = 0
+    var rotation: Int = 0
+}
+
+private fun readVideoRotation(file: File): Int {
+    val retriever = MediaMetadataRetriever()
+    return try {
+        retriever.setDataSource(file.absolutePath)
+        val angle = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+        normalizeDegrees(angle)
+    } catch (_: Exception) {
+        0
+    } finally {
+        try {
+            retriever.release()
+        } catch (_: Exception) {
+        }
+    }
+}
+
+private fun normalizeDegrees(value: Int): Int = ((value % 360) + 360) % 360
+
+private fun orientLiveVideo(view: TextureView, player: ExoPlayer, target: LiveFrameTarget) {
+    val width = view.width.toFloat()
+    val height = view.height.toFloat()
+    if (width <= 0f || height <= 0f) return
+    val rotation = liveVideoRotation(player, target)
+    val matrix = Matrix()
+    if (rotation != 0) {
+        val pivotX = width / 2f
+        val pivotY = height / 2f
+        matrix.postRotate(rotation.toFloat(), pivotX, pivotY)
+        val rotated = RectF()
+        matrix.mapRect(rotated, RectF(0f, 0f, width, height))
+        matrix.postScale(width / rotated.width(), height / rotated.height(), pivotX, pivotY)
+    }
+    view.setTransform(matrix)
+}
+
+private fun liveVideoRotation(player: ExoPlayer, target: LiveFrameTarget): Int {
+    val format = player.videoFormat
+    val fromPlayer = normalizeDegrees(format?.rotationDegrees ?: 0)
+    val angle = if (fromPlayer != 0) fromPlayer else normalizeDegrees(target.rotation)
+    if (angle == 0) return inferredRotation(player, target)
+    if ((angle != 90 && angle != 270) || format == null || format.width <= 0 || format.height <= 0) return angle
+    val size = player.videoSize
+    if (size.width <= 0 || size.height <= 0) return angle
+    val reportedLandscape = size.width > size.height
+    val codedLandscape = format.width > format.height
+    val decoderAlreadyTurned = reportedLandscape == codedLandscape
+    return if (decoderAlreadyTurned) 0 else angle
+}
+
+private fun inferredRotation(player: ExoPlayer, target: LiveFrameTarget): Int {
+    val stillW = target.stillWidth
+    val stillH = target.stillHeight
+    if (stillW <= 0 || stillH <= 0) return 0
+    val format = player.videoFormat
+    val bufferW: Int
+    val bufferH: Int
+    if (format != null && format.width > 0 && format.height > 0) {
+        bufferW = format.width
+        bufferH = format.height
+    } else if (player.videoSize.width > 0 && player.videoSize.height > 0) {
+        bufferW = player.videoSize.width
+        bufferH = player.videoSize.height
+    } else {
+        return 0
+    }
+    val stillPortrait = stillH > stillW
+    val bufferPortrait = bufferH > bufferW
+    return if (stillPortrait != bufferPortrait) 90 else 0
 }
 
 private fun clampedPan(proposed: Offset, zoom: Float, width: Float): Offset {
