@@ -22,12 +22,15 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -42,6 +45,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -67,19 +71,28 @@ fun DeviceLibraryScreen(onCancel: () -> Unit, onUpload: (List<Uri>) -> Unit) {
     }
     val media = items.orEmpty()
     val allSelected = media.isNotEmpty() && selected.size == media.size
+    val selectionLabel = when {
+        media.isEmpty() -> ""
+        selected.isEmpty() -> "共 ${media.size} 项"
+        else -> "已选 ${selected.size}"
+    }
     Column(Modifier.fillMaxSize().safeDrawingPadding().background(colors.bg)) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = onCancel) { Text("取消", color = colors.ink) }
-            Text(
-                "全部照片",
-                color = colors.ink,
-                fontSize = 17.sp,
-                fontWeight = FontWeight.SemiBold,
-                textAlign = TextAlign.Center,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
+            Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(
+                    "全部照片",
+                    color = colors.ink,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    textAlign = TextAlign.Center,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (selectionLabel.isNotEmpty()) {
+                    Text(selectionLabel, color = colors.muted, fontSize = 12.sp, maxLines = 1)
+                }
+            }
             TextButton(
                 onClick = {
                     selected = if (allSelected) emptySet() else media.map { it.uri }.toSet()
@@ -88,42 +101,48 @@ fun DeviceLibraryScreen(onCancel: () -> Unit, onUpload: (List<Uri>) -> Unit) {
             ) {
                 Text(if (allSelected) "取消全选" else "全选", color = if (media.isEmpty()) colors.muted else colors.ink)
             }
-            TextButton(
-                onClick = { onUpload(media.map { it.uri }.filter { it in selected }) },
-                enabled = selected.isNotEmpty(),
-            ) {
-                Text(if (selected.isEmpty()) "上传" else "上传 ${selected.size}", color = if (selected.isEmpty()) colors.muted else colors.ink)
-            }
         }
-        when (val media = items) {
-            null -> {
-                Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-                    CircularProgressIndicator(color = colors.live)
-                    Text("正在读取", color = colors.muted, fontSize = 14.sp, modifier = Modifier.padding(top = 12.dp))
-                }
-            }
-            emptyList<DeviceMedia>() -> {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("相册里没有照片或视频", color = colors.muted, fontSize = 15.sp)
-                }
-            }
-            else -> {
-                LazyVerticalGrid(
-                    columns = GridCells.Adaptive(108.dp),
-                    modifier = Modifier.fillMaxSize(),
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    items(media, key = { it.uri.toString() }) { item ->
-                        DeviceCell(
-                            item = item,
-                            selected = item.uri in selected,
-                            onClick = {
-                                selected = if (item.uri in selected) selected - item.uri else selected + item.uri
-                            },
-                        )
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            when (val loaded = items) {
+                null -> {
+                    Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+                        CircularProgressIndicator(color = colors.live)
+                        Text("正在读取", color = colors.muted, fontSize = 14.sp, modifier = Modifier.padding(top = 12.dp))
                     }
                 }
+                emptyList<DeviceMedia>() -> {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text("相册里没有照片或视频", color = colors.muted, fontSize = 15.sp)
+                    }
+                }
+                else -> {
+                    LazyVerticalGrid(
+                        columns = GridCells.Adaptive(108.dp),
+                        modifier = Modifier.fillMaxSize(),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        items(loaded, key = { it.uri.toString() }) { item ->
+                            DeviceCell(
+                                item = item,
+                                selected = item.uri in selected,
+                                onClick = {
+                                    selected = if (item.uri in selected) selected - item.uri else selected + item.uri
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        if (media.isNotEmpty()) {
+            Box(Modifier.fillMaxWidth().height(1.dp).background(colors.line))
+            Box(Modifier.padding(horizontal = 18.dp, vertical = 12.dp)) {
+                LiveButton(
+                    text = if (selected.isEmpty()) "上传" else "上传 ${selected.size} 项",
+                    enabled = selected.isNotEmpty(),
+                    onClick = { onUpload(media.map { it.uri }.filter { it in selected }) },
+                )
             }
         }
     }
@@ -149,26 +168,35 @@ private fun DeviceCell(item: DeviceMedia, selected: Boolean, onClick: () -> Unit
         if (image != null) {
             Image(image.asImageBitmap(), contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
         }
+        if (selected) {
+            Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.32f)))
+        }
         if (item.video) {
             Icon(
                 Icons.Filled.PlayArrow,
                 contentDescription = null,
                 tint = colors.ink,
-                modifier = Modifier.align(Alignment.BottomStart).padding(4.dp).size(16.dp),
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(6.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(colors.bg.copy(alpha = 0.82f))
+                    .padding(5.dp)
+                    .size(12.dp),
             )
         }
         Box(
             Modifier
                 .align(Alignment.TopEnd)
                 .padding(6.dp)
-                .size(22.dp)
+                .size(24.dp)
                 .clip(CircleShape)
-                .background(if (selected) colors.ink else colors.bg.copy(alpha = 0.72f))
-                .border(1.5.dp, if (selected) colors.ink else colors.line, CircleShape),
+                .background(if (selected) colors.ink else Color.White.copy(alpha = 0.92f))
+                .border(1.5.dp, if (selected) colors.ink else Color.Black.copy(alpha = 0.45f), CircleShape),
             contentAlignment = Alignment.Center,
         ) {
             if (selected) {
-                Text("✓", color = colors.onLive, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Icon(Icons.Filled.Check, contentDescription = null, tint = colors.onLive, modifier = Modifier.size(16.dp))
             }
         }
     }

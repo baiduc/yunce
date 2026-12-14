@@ -412,61 +412,85 @@ private struct DeviceLibraryView: View {
     private var media: [DeviceMedia] { items ?? [] }
     private var allSelected: Bool { !media.isEmpty && selected.count == media.count }
 
+    private var selectionLabel: String {
+        if media.isEmpty { return "" }
+        if selected.isEmpty { return "共 \(media.count) 项" }
+        return "已选 \(selected.count)"
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
                 Button("取消", action: onCancel)
                     .foregroundStyle(Theme.ink)
-                Text("全部照片")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(Theme.ink)
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity)
+                VStack(spacing: 2) {
+                    Text("全部照片")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(Theme.ink)
+                        .lineLimit(1)
+                    if !selectionLabel.isEmpty {
+                        Text(selectionLabel)
+                            .font(.caption)
+                            .foregroundStyle(Theme.muted)
+                            .lineLimit(1)
+                    }
+                }
+                .frame(maxWidth: .infinity)
                 Button(allSelected ? "取消全选" : "全选") {
                     selected = allSelected ? [] : Set(media.map(\.id))
                 }
                 .disabled(media.isEmpty)
                 .foregroundStyle(media.isEmpty ? Theme.muted : Theme.ink)
-                Button(selected.isEmpty ? "上传" : "上传 \(selected.count)") {
-                    onUpload(media.filter { selected.contains($0.id) }.map(\.id))
-                }
-                .disabled(selected.isEmpty)
-                .foregroundStyle(selected.isEmpty ? Theme.muted : Theme.ink)
             }
             .buttonStyle(.plain)
             .font(.body)
             .padding(.horizontal, 8)
-            .padding(.vertical, 4)
+            .padding(.vertical, 6)
 
-            if items == nil {
-                Spacer()
-                ProgressView()
-                    .tint(Theme.live)
-                Text("正在读取")
-                    .font(.subheadline)
-                    .foregroundStyle(Theme.muted)
-                    .padding(.top, 12)
-                Spacer()
-            } else if media.isEmpty {
-                Spacer()
-                Text("相册里没有照片或视频")
-                    .font(.system(size: 15))
-                    .foregroundStyle(Theme.muted)
-                Spacer()
-            } else {
-                ScrollView {
-                    LazyVGrid(columns: columns, spacing: 2) {
-                        ForEach(media) { item in
-                            DeviceCell(item: item, selected: selected.contains(item.id)) {
-                                if selected.contains(item.id) {
-                                    selected.remove(item.id)
-                                } else {
-                                    selected.insert(item.id)
+            Group {
+                if items == nil {
+                    VStack(spacing: 12) {
+                        ProgressView()
+                            .tint(Theme.live)
+                        Text("正在读取")
+                            .font(.subheadline)
+                            .foregroundStyle(Theme.muted)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if media.isEmpty {
+                    Text("相册里没有照片或视频")
+                        .font(.system(size: 15))
+                        .foregroundStyle(Theme.muted)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        LazyVGrid(columns: columns, spacing: 2) {
+                            ForEach(media) { item in
+                                DeviceCell(item: item, selected: selected.contains(item.id)) {
+                                    if selected.contains(item.id) {
+                                        selected.remove(item.id)
+                                    } else {
+                                        selected.insert(item.id)
+                                    }
                                 }
                             }
                         }
                     }
                 }
+            }
+            .frame(maxHeight: .infinity)
+
+            if !media.isEmpty {
+                Rectangle()
+                    .fill(Theme.line)
+                    .frame(height: 1)
+                Button(selected.isEmpty ? "上传" : "上传 \(selected.count) 项") {
+                    onUpload(media.filter { selected.contains($0.id) }.map(\.id))
+                }
+                .buttonStyle(LiveButtonStyle(enabled: !selected.isEmpty))
+                .disabled(selected.isEmpty)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 12)
             }
         }
         .background(Theme.bg)
@@ -497,30 +521,38 @@ private struct DeviceCell: View {
                 }
             }
             .clipped()
+            .overlay {
+                if selected {
+                    Color.black.opacity(0.32)
+                }
+            }
             .overlay(alignment: .bottomLeading) {
                 if item.video {
                     Image(systemName: "play.fill")
-                        .font(.system(size: 12, weight: .bold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(Theme.ink)
-                        .padding(4)
+                        .padding(5)
+                        .background(Theme.bg.opacity(0.82), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .padding(6)
                 }
             }
             .overlay(alignment: .topTrailing) {
                 ZStack {
                     Circle()
-                        .fill(selected ? Theme.ink : Theme.bg.opacity(0.72))
+                        .fill(selected ? Theme.ink : Color.white.opacity(0.92))
                     Circle()
-                        .stroke(selected ? Theme.ink : Theme.line, lineWidth: 1.5)
+                        .stroke(selected ? Theme.ink : Color.black.opacity(0.45), lineWidth: 1.5)
                     if selected {
-                        Text("✓")
+                        Image(systemName: "checkmark")
                             .font(.system(size: 12, weight: .bold))
                             .foregroundStyle(Theme.onLive)
                     }
                 }
-                .frame(width: 22, height: 22)
+                .frame(width: 24, height: 24)
                 .padding(6)
             }
             .contentShape(Rectangle())
+            .accessibilityLabel(selected ? "已选择" : "未选择")
             .onTapGesture(perform: onTap)
             .task(id: item.id) {
                 image = await DeviceThumb.load(item.id)
