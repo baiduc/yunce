@@ -47,6 +47,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
@@ -64,6 +65,8 @@ fun DeviceLibraryScreen(onCancel: () -> Unit, onUpload: (List<Uri>) -> Unit) {
     LaunchedEffect(Unit) {
         items = withContext(Dispatchers.IO) { loadDeviceMedia(context) }
     }
+    val media = items.orEmpty()
+    val allSelected = media.isNotEmpty() && selected.size == media.size
     Column(Modifier.fillMaxSize().safeDrawingPadding().background(colors.bg)) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = onCancel) { Text("取消", color = colors.ink) }
@@ -73,10 +76,20 @@ fun DeviceLibraryScreen(onCancel: () -> Unit, onUpload: (List<Uri>) -> Unit) {
                 fontSize = 17.sp,
                 fontWeight = FontWeight.SemiBold,
                 textAlign = TextAlign.Center,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
             TextButton(
-                onClick = { onUpload(items.orEmpty().map { it.uri }.filter { it in selected }) },
+                onClick = {
+                    selected = if (allSelected) emptySet() else media.map { it.uri }.toSet()
+                },
+                enabled = media.isNotEmpty(),
+            ) {
+                Text(if (allSelected) "取消全选" else "全选", color = if (media.isEmpty()) colors.muted else colors.ink)
+            }
+            TextButton(
+                onClick = { onUpload(media.map { it.uri }.filter { it in selected }) },
                 enabled = selected.isNotEmpty(),
             ) {
                 Text(if (selected.isEmpty()) "上传" else "上传 ${selected.size}", color = if (selected.isEmpty()) colors.muted else colors.ink)

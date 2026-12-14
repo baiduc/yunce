@@ -1,5 +1,4 @@
 import Photos
-import PhotosUI
 import SwiftUI
 
 struct LibraryView: View {
@@ -30,13 +29,16 @@ struct LibraryView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if !model.uploads.isEmpty { bottomBar }
         }
-        .sheet(isPresented: $showPicker) {
-            PhotoPicker(isPresented: $showPicker) { ids in
-                model.enqueue(localIdentifiers: ids)
-            } onRejected: {
-                model.banner = "没有拿到相册权限，实况图没法按原文件上传。"
-            }
-            .ignoresSafeArea()
+        .fullScreenCover(isPresented: $showPicker) {
+            DeviceLibraryView(
+                onCancel: { showPicker = false },
+                onUpload: { ids in
+                    showPicker = false
+                    if !ids.isEmpty {
+                        model.enqueue(localIdentifiers: ids)
+                    }
+                }
+            )
         }
         .sheet(isPresented: $showSettings) {
             SettingsView()
@@ -375,43 +377,212 @@ struct LibraryView: View {
     }
 }
 
-private struct PhotoPicker: UIViewControllerRepresentable {
-    @Binding var isPresented: Bool
-    var onPicked: ([String]) -> Void
-    var onRejected: () -> Void
+private struct DeviceMedia: Identifiable, Hashable, Sendable {
+    let id: String
+    let video: Bool
+}
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(self)
+private func loadDeviceMedia() -> [DeviceMedia] {
+    let options = PHFetchOptions()
+    options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+    options.predicate = NSPredicate(
+        format: "mediaType == %d OR mediaType == %d",
+        PHAssetMediaType.image.rawValue,
+        PHAssetMediaType.video.rawValue
+    )
+    let result = PHAsset.fetchAssets(with: options)
+    var found: [DeviceMedia] = []
+    found.reserveCapacity(result.count)
+    result.enumerateObjects { asset, _, _ in
+        found.append(DeviceMedia(id: asset.localIdentifier, video: asset.mediaType == .video))
     }
+    return found
+}
 
-    func makeUIViewController(context: Context) -> PHPickerViewController {
-        var configuration = PHPickerConfiguration(photoLibrary: .shared())
-        configuration.selectionLimit = 0
-        configuration.preferredAssetRepresentationMode = .current
-        let picker = PHPickerViewController(configuration: configuration)
-        picker.delegate = context.coordinator
-        return picker
-    }
+private struct DeviceLibraryView: View {
+    var onCancel: () -> Void
+    var onUpload: ([String]) -> Void
 
-    func updateUIViewController(_ uiViewController: PHPickerViewController, context: Context) {
-        context.coordinator.parent = self
-    }
+    @State private var items: [DeviceMedia]?
+    @State private var selected: Set<String> = []
 
-    final class Coordinator: NSObject, PHPickerViewControllerDelegate {
-        var parent: PhotoPicker
+    private let columns = [GridItem(.adaptive(minimum: 108), spacing: 2)]
+    private var media: [DeviceMedia] { items ?? [] }
+    private var allSelected: Bool { !media.isEmpty && selected.count == media.count }
 
-        init(_ parent: PhotoPicker) {
-            self.parent = parent
-        }
-
-        func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
-            let ids = results.compactMap(\.assetIdentifier)
-            if !results.isEmpty && ids.isEmpty {
-                parent.onRejected()
-            } else if !ids.isEmpty {
-                parent.onPicked(ids)
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                Button("取消", action: onCancel)
+                    .foregroundStyle(Theme.ink)
+                Text("全部照片")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(Theme.ink)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity)
+                Button(allSelected ? "取消全选" : "全选") {
+                    selected = allSelected ? [] : Set(media.map(\.id))
+                }
+                .disabled(media.isEmpty)
+                .foregroundStyle(media.isEmpty ? Theme.muted : Theme.ink)
+                Button(selected.isEmpty ? "上传" : "上传 \(selected.count)") {
+                    onUpload(media.filter { selected.contains($0.id) }.map(\.id))
+                }
+                .disabled(selected.isEmpty)
+                .foregroundStyle(selected.isEmpty ? Theme.muted : Theme.ink)
             }
-            parent.isPresented = false
+            .buttonStyle(.plain)
+            .font(.body)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+
+            if items == nil {
+                Spacer()
+                ProgressView()
+                    .tint(Theme.live)
+                Text("正在读取")
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.muted)
+                    .padding(.top, 12)
+                Spacer()
+            } else if media.isEmpty {
+                Spacer()
+                Text("相册里没有照片或视频")
+                    .font(.system(size: 15))
+                    .foregroundStyle(Theme.muted)
+                Spacer()
+            } else {
+                ScrollView {
+                    LazyVGrid(columns: columns, spacing: 2) {
+                        ForEach(media) { item in
+                            DeviceCell(item: item, selected: selected.contains(item.id)) {
+                                if selected.contains(item.id) {
+                                    selected.remove(item.id)
+                                } else {
+                                    selected.insert(item.id)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
+        .background(Theme.bg)
+        .task {
+            let loaded = await Task.detached(priority: .userInitiated) {
+                loadDeviceMedia()
+            }.value
+            items = loaded
+        }
+    }
+}
+
+private struct DeviceCell: View {
+    let item: DeviceMedia
+    let selected: Bool
+    let onTap: () -> Void
+    @State private var image: UIImage?
+
+    var body: some View {
+        Rectangle()
+            .fill(Theme.elevated)
+            .aspectRatio(1, contentMode: .fit)
+            .overlay {
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                }
+            }
+            .clipped()
+            .overlay(alignment: .bottomLeading) {
+                if item.video {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(Theme.ink)
+                        .padding(4)
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                ZStack {
+                    Circle()
+                        .fill(selected ? Theme.ink : Theme.bg.opacity(0.72))
+                    Circle()
+                        .stroke(selected ? Theme.ink : Theme.line, lineWidth: 1.5)
+                    if selected {
+                        Text("✓")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(Theme.onLive)
+                    }
+                }
+                .frame(width: 22, height: 22)
+                .padding(6)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture(perform: onTap)
+            .task(id: item.id) {
+                image = await DeviceThumb.load(item.id)
+            }
+    }
+}
+
+private enum DeviceThumb {
+    static func load(_ id: String) async -> UIImage? {
+        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject else {
+            return nil
+        }
+        let request = ImageRequest()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let options = PHImageRequestOptions()
+                options.deliveryMode = .highQualityFormat
+                options.resizeMode = .fast
+                options.isNetworkAccessAllowed = true
+                let requestID = PHImageManager.default().requestImage(
+                    for: asset,
+                    targetSize: CGSize(width: 360, height: 360),
+                    contentMode: .aspectFill,
+                    options: options
+                ) { image, info in
+                    if (info?[PHImageCancelledKey] as? Bool) == true {
+                        request.resume(continuation, nil)
+                        return
+                    }
+                    request.resume(continuation, image)
+                }
+                request.store(requestID)
+            }
+        } onCancel: {
+            request.cancel()
+        }
+    }
+}
+
+private final class ImageRequest: @unchecked Sendable {
+    private let lock = NSLock()
+    private var requestID: PHImageRequestID = PHInvalidImageRequestID
+    private var resumed = false
+
+    func store(_ id: PHImageRequestID) {
+        lock.lock()
+        requestID = id
+        lock.unlock()
+    }
+
+    func cancel() {
+        lock.lock()
+        let id = requestID
+        lock.unlock()
+        if id != PHInvalidImageRequestID {
+            PHImageManager.default().cancelImageRequest(id)
+        }
+    }
+
+    func resume(_ continuation: CheckedContinuation<UIImage?, Never>, _ image: UIImage?) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !resumed else { return }
+        resumed = true
+        continuation.resume(returning: image)
     }
 }
