@@ -52,7 +52,7 @@ enum ArchiveError: LocalizedError {
 
 /// 实况图必须原样带走静图和 paired video。
 /// 不要转码、不要只传 JPEG，否则存回相册后就不再是实况图。
-@MainActor
+/// 读取和导出都离开主线程。全选时这些调用若占着主线程，导出完成回调进不来，任务和手机会一起停住。
 enum PhotoArchive {
     static func previewTitle(for localIdentifier: String) -> String {
         guard let asset = fetch(localIdentifier) else { return "照片" }
@@ -69,6 +69,24 @@ enum PhotoArchive {
         localIdentifier: String,
         progress: @escaping (String, Double) -> Void
     ) async throws -> ExportBundle {
+        let relay = ProgressRelay(progress)
+        let task = Task.detached(priority: .userInitiated) {
+            try await Self.exportOffMain(localIdentifier: localIdentifier) { phase, value in
+                relay.send(phase, value)
+            }
+        }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private static func exportOffMain(
+        localIdentifier: String,
+        progress: @escaping (String, Double) -> Void
+    ) async throws -> ExportBundle {
+        try Task.checkCancellation()
         guard let asset = fetch(localIdentifier) else { throw ArchiveError.missingAsset }
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("YunCeExport", isDirectory: true)
@@ -157,7 +175,7 @@ enum PhotoArchive {
                 originalSize = videoURL.map { fileSize($0) } ?? 0
             }
             if originalSize >= 300 * 1024 {
-                progress("正在生成预览", 0.94)
+                report(progress, "正在生成预览", 0.94)
                 let thumb = directory.appendingPathComponent("thumbnail.jpg")
                 if let data = try? await thumbnailData(asset) {
                     try data.write(to: thumb, options: .atomic)
@@ -168,7 +186,7 @@ enum PhotoArchive {
             let contentID = await contentIdentifier(image: imageURL, video: videoURL)
             let located = await PhotoLocation.read(image: imageURL, video: videoURL)
                 ?? PhotoLocation.coordinate(asset.location)
-            progress("正在准备上传", 1)
+            report(progress, "正在准备上传", 1)
             return ExportBundle(
                 directory: directory,
                 kind: kind,
@@ -276,13 +294,13 @@ enum PhotoArchive {
         }
         let options = PHAssetResourceRequestOptions()
         options.isNetworkAccessAllowed = true
+        let pace = ReportPace()
         options.progressHandler = { value in
             let mapped = range.lowerBound + (range.upperBound - range.lowerBound) * min(max(value, 0), 1)
-            Task { @MainActor in
-                progress(phase, mapped)
-            }
+            guard pace.ready(mapped) else { return }
+            report(progress, phase, mapped)
         }
-        progress(phase, range.lowerBound)
+        report(progress, phase, range.lowerBound)
         try Task.checkCancellation()
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             PHAssetResourceManager.default().writeData(for: resource, toFile: url, options: options) { error in
@@ -336,13 +354,23 @@ enum PhotoArchive {
                     gate.fail(error)
                     return
                 }
-                guard let image, let data = image.jpegData(compressionQuality: 0.82) else {
+                guard let image else {
                     gate.fail(ArchiveError.missingImage)
                     return
                 }
-                gate.succeed(data)
+                DispatchQueue.global(qos: .userInitiated).async {
+                    guard let data = image.jpegData(compressionQuality: 0.82) else {
+                        gate.fail(ArchiveError.missingImage)
+                        return
+                    }
+                    gate.succeed(data)
+                }
             }
         }
+    }
+
+    private static func report(_ progress: @escaping (String, Double) -> Void, _ phase: String, _ value: Double) {
+        progress(phase, value)
     }
 
     private static func contentIdentifier(image: URL?, video: URL?) async -> String? {
@@ -468,6 +496,35 @@ enum PhotoLocation {
     private static func fileExists(_ url: URL) -> Bool {
         let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         return size > 0
+    }
+}
+
+private final class ProgressRelay: @unchecked Sendable {
+    private let progress: (String, Double) -> Void
+
+    init(_ progress: @escaping (String, Double) -> Void) {
+        self.progress = progress
+    }
+
+    func send(_ phase: String, _ value: Double) {
+        let progress = self.progress
+        Task { @MainActor in
+            progress(phase, value)
+        }
+    }
+}
+
+private final class ReportPace: @unchecked Sendable {
+    private let lock = NSLock()
+    private var last = CFAbsoluteTimeGetCurrent() - 1
+
+    func ready(_ value: Double) -> Bool {
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        defer { lock.unlock() }
+        if value < 0.999, now - last < 0.15 { return false }
+        last = now
+        return true
     }
 }
 

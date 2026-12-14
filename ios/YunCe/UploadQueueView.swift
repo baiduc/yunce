@@ -7,10 +7,23 @@ struct UploadQueueView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
+                LazyVStack(alignment: .leading, spacing: 14) {
                     summary
-                    tasks
+                        .padding(.bottom, 8)
+                    Text("任务")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.live)
+                    if model.uploads.isEmpty {
+                        Text("从相册选好的照片会出现在这里。")
+                            .font(.subheadline)
+                            .foregroundStyle(Theme.muted)
+                    } else {
+                        ForEach(model.uploads) { job in
+                            taskRow(job)
+                        }
+                    }
                     logSection
+                        .padding(.top, 8)
                 }
                 .padding(22)
             }
@@ -82,23 +95,6 @@ struct UploadQueueView: View {
                 .foregroundStyle(Theme.muted)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var tasks: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("任务")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(Theme.live)
-            if model.uploads.isEmpty {
-                Text("从相册选好的照片会出现在这里。")
-                    .font(.subheadline)
-                    .foregroundStyle(Theme.muted)
-            } else {
-                ForEach(model.uploads) { job in
-                    taskRow(job)
-                }
-            }
-        }
     }
 
     private func taskRow(_ job: UploadJob) -> some View {

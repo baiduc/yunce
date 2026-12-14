@@ -34,8 +34,10 @@ struct LibraryView: View {
                 onCancel: { showPicker = false },
                 onUpload: { ids in
                     showPicker = false
-                    if !ids.isEmpty {
-                        model.enqueue(localIdentifiers: ids)
+                    guard !ids.isEmpty else { return }
+                    let queued = ids
+                    Task { @MainActor in
+                        model.enqueue(localIdentifiers: queued)
                     }
                 }
             )

@@ -290,20 +290,36 @@ final class AppModel {
     }
 
     func enqueue(localIdentifiers: [String]) {
+        var indexByID: [String: Int] = [:]
+        indexByID.reserveCapacity(uploads.count)
+        for (index, job) in uploads.enumerated() where indexByID[job.localIdentifier] == nil {
+            indexByID[job.localIdentifier] = index
+        }
+        var queued = Set(queue)
+        var seen = Set<String>()
+        seen.reserveCapacity(localIdentifiers.count)
         var accepted: [String] = []
+        accepted.reserveCapacity(localIdentifiers.count)
         for id in localIdentifiers {
-            if let failed = uploads.first(where: { $0.localIdentifier == id && $0.error != nil }) {
-                retry(failed)
+            if !seen.insert(id).inserted { continue }
+            if let index = indexByID[id] {
+                guard uploads[index].error != nil else { continue }
+                let jobID = uploads[index].id
+                uploads[index].error = nil
+                uploads[index].phase = "等待上传"
+                if queued.insert(jobID).inserted {
+                    queue.append(jobID)
+                }
                 continue
             }
-            if uploads.contains(where: { $0.localIdentifier == id }) { continue }
-            if accepted.contains(id) { continue }
             accepted.append(id)
         }
         guard !accepted.isEmpty else {
             ensureDrain()
             return
         }
+        var jobs: [UploadJob] = []
+        jobs.reserveCapacity(accepted.count)
         for id in accepted {
             let job = UploadJob(
                 id: UUID(),
@@ -313,19 +329,44 @@ final class AppModel {
                 progress: 0,
                 error: nil
             )
-            uploads.append(job)
+            jobs.append(job)
             queue.append(job.id)
         }
+        uploads.append(contentsOf: jobs)
         log("加入队列 \(accepted.count) 项，当前等待 \(waitingCount) 项")
         ensureDrain()
-        let ids = accepted
-        Task { @MainActor in
-            for id in ids {
-                await Task.yield()
-                let title = PhotoArchive.previewTitle(for: id)
-                guard let index = self.uploads.firstIndex(where: { $0.localIdentifier == id }) else { continue }
-                self.uploads[index].title = title
+        resolveTitles(accepted)
+    }
+
+    private func resolveTitles(_ ids: [String]) {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            var batch: [(String, String)] = []
+            batch.reserveCapacity(80)
+            func publish() {
+                guard !batch.isEmpty else { return }
+                let ready = batch
+                batch.removeAll(keepingCapacity: true)
+                Task { @MainActor [weak self] in
+                    self?.applyTitles(ready)
+                }
             }
+            for id in ids {
+                batch.append((id, PhotoArchive.previewTitle(for: id)))
+                if batch.count >= 80 { publish() }
+            }
+            publish()
+        }
+    }
+
+    private func applyTitles(_ pairs: [(String, String)]) {
+        var indexByID: [String: Int] = [:]
+        indexByID.reserveCapacity(uploads.count)
+        for (index, job) in uploads.enumerated() {
+            indexByID[job.localIdentifier] = index
+        }
+        for (id, title) in pairs {
+            guard let index = indexByID[id], uploads[index].title != title else { continue }
+            uploads[index].title = title
         }
     }
 
