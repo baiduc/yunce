@@ -40,6 +40,7 @@ upload_busy: set[tuple[str, str]] = set()
 conn: sqlite3.Connection | None = None
 MAX_BYTES = 4 * 1024 * 1024 * 1024
 COMMIT_EVERY = 4 * 1024 * 1024
+UPLOAD_IDLE_SECONDS = 30
 UPLOAD_ROLES = ("image", "video", "thumbnail")
 UPLOAD_ID = re.compile(r"^[A-Za-z0-9-]{8,80}$")
 CONTENT_RANGE = re.compile(r"^bytes (\d+)-(\d+)/(\d+)$")
@@ -1068,17 +1069,20 @@ async def append_upload(upload_id: str, role: str, request: Request):
     beat_stop = asyncio.Event()
 
     async def beat() -> None:
-        previous = -1
+        previous = 0
+        sampled_at = started
         while True:
             try:
-                await asyncio.wait_for(beat_stop.wait(), timeout=3)
+                await asyncio.wait_for(beat_stop.wait(), timeout=1)
                 return
             except asyncio.TimeoutError:
                 pass
+            now = time.perf_counter()
             read = got
             written = written_ref[0]
             queued = block_queue.qsize()
-            idle = time.perf_counter() - last_byte_at
+            idle = now - last_byte_at
+            rate = (read - previous) / (now - sampled_at)
             if read == previous:
                 if read >= length and written < read:
                     why = "正文已收完，还在写盘"
@@ -1089,7 +1093,7 @@ async def append_upload(upload_id: str, role: str, request: Request):
                 else:
                     why = "网络没有新数据进来"
                 log.info(
-                    "上传 %s %s 进度停住 %.1f 秒：已读 %s / %s，已写 %s，队列 %s 块（%s）",
+                    "上传 %s %s 接收 0 B/s，进度停住 %.1f 秒：已读 %s / %s，已写 %s，队列 %s 块（%s）",
                     short,
                     role,
                     idle,
@@ -1101,23 +1105,41 @@ async def append_upload(upload_id: str, role: str, request: Request):
                 )
             else:
                 log.info(
-                    "上传 %s %s 仍在收：已读 %s / %s，已写 %s，队列 %s 块",
+                    "上传 %s %s 接收 %.0f B/s：已读 %s / %s，已写 %s，队列 %s 块",
                     short,
                     role,
+                    rate,
                     read,
                     length,
                     written,
                     queued,
                 )
             previous = read
+            sampled_at = now
 
     beat_task = asyncio.create_task(beat())
     try:
-        async for block in request.stream():
+        # 只给等待下一批数据计时，持续有数据的大文件不受总时长限制。
+        stream = request.stream()
+        timed_out = False
+        disconnected = False
+        while True:
+            try:
+                block = await asyncio.wait_for(anext(stream), timeout=UPLOAD_IDLE_SECONDS)
+            except StopAsyncIteration:
+                break
+            except asyncio.TimeoutError:
+                timed_out = True
+                break
+            except ClientDisconnect:
+                disconnected = True
+                break
             if not block:
                 continue
             if got + len(block) > length:
                 raise HTTPException(400, "分段长度对不上")
+            got += len(block)
+            last_byte_at = time.perf_counter()
             if not await push(block):
                 log.info(
                     "上传 %s %s 写盘提前结束，网络读到 %s / %s，已写 %s",
@@ -1128,8 +1150,6 @@ async def append_upload(upload_id: str, role: str, request: Request):
                     written_ref[0],
                 )
                 break
-            got += len(block)
-            last_byte_at = time.perf_counter()
         network_at = time.perf_counter()
         if not writer_done.is_set():
             await push(None)
@@ -1143,7 +1163,8 @@ async def append_upload(upload_id: str, role: str, request: Request):
             network_at - started,
             time.perf_counter() - network_at,
         )
-        if got != length or written_ref[0] != got:
+        # 正常结束必须收足声明长度。超时和断开时也保留已核对的前缀，避免反复从 0 重传。
+        if written_ref[0] != got or (got != length and not (timed_out or disconnected)):
             await stop_spool()
             with upload_lock:
                 truncate_part(folder, role, committed_ref[0])
@@ -1160,6 +1181,17 @@ async def append_upload(upload_id: str, role: str, request: Request):
                 truncate_part(folder, role, committed_ref[0])
                 raise HTTPException(500, "写入这一段失败")
             commit_received(folder, fresh, role, final)
+        if disconnected:
+            log.info("上传 %s %s 手机断开，已读 %s / %s，断点 %s", short, role, got, length, final)
+            return partial_received(final)
+        if timed_out:
+            # 已接收的前缀已核对并提交；未读完正文的连接不能复用。
+            log.info("上传 %s %s 连续 %s 秒未收到数据，断点 %s", short, role, UPLOAD_IDLE_SECONDS, final)
+            return JSONResponse(
+                {"received": final, "detail": "接收超时，可以断点续传"},
+                status_code=408,
+                headers={"Connection": "close"},
+            )
         log.info("上传 %s %s 回复收到 %s，总耗时 %.1f 秒", short, role, final, time.perf_counter() - started)
         return {"received": final}
     except UploadSealed:
@@ -1174,12 +1206,6 @@ async def append_upload(upload_id: str, role: str, request: Request):
         with upload_lock:
             truncate_part(folder, role, committed_ref[0])
         raise
-    except ClientDisconnect:
-        log.info("上传 %s %s 手机断开，已读 %s / %s，已写 %s", short, role, got, length, written_ref[0])
-        await stop_spool()
-        with upload_lock:
-            truncate_part(folder, role, committed_ref[0])
-        return partial_received(committed_ref[0])
     except Exception:
         log.exception("上传 %s %s 失败，已读 %s / %s，已写 %s", short, role, got, length, written_ref[0])
         await stop_spool()

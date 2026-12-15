@@ -60,6 +60,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.runtime.snapshotFlow
 import com.yunce.photo.media.Access
 import kotlinx.coroutines.launch
 import com.yunce.photo.model.AppModel
@@ -278,8 +280,22 @@ private fun LibraryGrid(
     onDelete: (CloudPhoto) -> Unit,
 ) {
     val colors = palette()
-    BoxWithGrid { columns ->
-        LazyVerticalGrid(columns = GridCells.Fixed(columns), modifier = Modifier.fillMaxSize()) {
+    val gridState = rememberLazyGridState()
+    LaunchedEffect(gridState) {
+        snapshotFlow {
+            val layout = gridState.layoutInfo
+            val last = layout.visibleItemsInfo.lastOrNull()?.index ?: -1
+            last to layout.totalItemsCount
+        }.collect { (last, total) ->
+            if (last >= 0 && total > 0 && last >= total - 12) model.loadMore()
+        }
+    }
+    BoxWithGrid { columns, gridModifier ->
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(columns),
+            state = gridState,
+            modifier = gridModifier,
+        ) {
             sections.forEach { section ->
                 item(key = "day-${section.day}", span = { GridItemSpan(columns) }) {
                     Text(
@@ -300,7 +316,6 @@ private fun LibraryGrid(
                     Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator(color = colors.live, modifier = Modifier.size(28.dp))
                     }
-                    LaunchedEffect(model.photos.size) { model.loadMore() }
                 }
             }
             if (model.banner != null) {
@@ -313,10 +328,19 @@ private fun LibraryGrid(
 }
 
 @Composable
-private fun BoxWithGrid(content: @Composable (Int) -> Unit) {
+private fun BoxWithGrid(content: @Composable (Int, Modifier) -> Unit) {
     androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize()) {
-        val columns = (maxWidth / 108.dp).toInt().coerceAtLeast(3)
-        content(columns)
+        val columns = if (maxWidth.value.isFinite()) {
+            (maxWidth / 108.dp).toInt().coerceIn(3, 12)
+        } else {
+            3
+        }
+        val gridModifier = if (maxHeight.value.isFinite()) {
+            Modifier.fillMaxWidth().height(maxHeight)
+        } else {
+            Modifier.fillMaxSize()
+        }
+        content(columns, gridModifier)
     }
 }
 
@@ -381,14 +405,14 @@ private fun PhotoCell(
 @Composable
 private fun UploadBar(model: AppModel, onClick: () -> Unit) {
     val colors = palette()
-    val running = model.uploads.filter { model.isRunning(it.id) }
+    val running = model.runningJobs()
     val speed = when {
-        running.size == 1 -> running[0].speedText.ifEmpty { null }
+        running.size == 1 -> model.pace(running[0].id).speedText.ifEmpty { null }
         running.isNotEmpty() -> {
-            val rate = running.sumOf { it.speedBytes }
+            val rate = running.sumOf { model.pace(it.id).speedBytes }
             when {
                 rate > 1 -> YunCeFormat.speed(rate)
-                running.any { it.phase == "正在上传" && it.speedText.isNotEmpty() } -> YunCeFormat.speed(rate)
+                running.any { it.phase == "正在上传" && model.pace(it.id).speedText.isNotEmpty() } -> YunCeFormat.speed(rate)
                 else -> null
             }
         }
@@ -398,10 +422,10 @@ private fun UploadBar(model: AppModel, onClick: () -> Unit) {
         model.runningCount() > 1 -> "同时上传 ${model.runningCount()} 项"
         model.activeJob() != null -> {
             val active = model.activeJob()!!
-            "${active.title} · ${active.phase}"
+            "${model.displayTitle(active)} · ${active.phase}"
         }
         model.waitingCount() > 0 -> "${model.waitingCount()} 项等待上传"
-        model.uploads.any { it.error != null } -> "${model.uploads.count { it.error != null }} 项失败"
+        model.failedCount() > 0 -> "${model.failedCount()} 项失败"
         else -> "查看上传进度"
     }
     Row(

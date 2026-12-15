@@ -250,7 +250,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
         player.stop()
         player.clearMediaItems()
         val subject = model.photos.firstOrNull { it.id == currentId } ?: initial
-        model.loadThumb(subject.id)
+        launch { model.loadThumb(subject.id) }
         try {
             when (subject.kind) {
                 PhotoKind.Image -> {
@@ -883,17 +883,12 @@ private fun orientLiveVideo(view: TextureView, player: ExoPlayer, target: LiveFr
 }
 
 private fun liveVideoRotation(player: ExoPlayer, target: LiveFrameTarget): Int {
-    val format = player.videoFormat
-    val fromPlayer = normalizeDegrees(format?.rotationDegrees ?: 0)
-    val angle = if (fromPlayer != 0) fromPlayer else normalizeDegrees(target.rotation)
-    if (angle == 0) return inferredRotation(player, target)
-    if ((angle != 90 && angle != 270) || format == null || format.width <= 0 || format.height <= 0) return angle
-    val size = player.videoSize
-    if (size.width <= 0 || size.height <= 0) return angle
-    val reportedLandscape = size.width > size.height
-    val codedLandscape = format.width > format.height
-    val decoderAlreadyTurned = reportedLandscape == codedLandscape
-    return if (decoderAlreadyTurned) 0 else angle
+    // The decoder is given the container rotation and draws an upright frame.
+    // Rotating the TextureView by that same angle turns the picture another 90 degrees.
+    if (normalizeDegrees(player.videoFormat?.rotationDegrees ?: 0) != 0) return 0
+    val fromFile = normalizeDegrees(target.rotation)
+    if (fromFile != 0) return fromFile
+    return inferredRotation(player, target)
 }
 
 private fun inferredRotation(player: ExoPlayer, target: LiveFrameTarget): Int {

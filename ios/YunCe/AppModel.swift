@@ -701,7 +701,8 @@ final class AppModel {
         while true {
             do {
                 return try await client.uploadParts(session: session, bundle: bundle, base: base) { sent, expected, committed in
-                    Task { @MainActor in
+                    // 进度和重连后的断点按产生顺序更新，避免旧进度盖过新断点。
+                    DispatchQueue.main.async {
                         self.noteBytes(jobID, token: token, sent: sent, expected: expected, committed: committed)
                     }
                 } trace: { message in
@@ -796,17 +797,19 @@ final class AppModel {
 
     private func noteBytes(_ id: UUID, token: Int, sent: Int64, expected: Int64, committed: Bool) {
         guard runTokens[id] == token, let index = uploads.firstIndex(where: { $0.id == id }) else { return }
-        guard uploads[index].phase != "正在确认" else { return }
+        guard sending.contains(id), uploads[index].error == nil else { return }
         if committed && expected > 0 && sent >= expected {
             beginConfirming(id, index: index, sent: sent, expected: expected)
             return
         }
-        if speedMarks[id] == nil {
+        // 断点可能落后于系统发送计数。保留旧峰值会让重传期间的每秒速率一直为零。
+        if speedMarks[id] == nil || sent < uploads[index].bytesSent {
             speedMarks[id] = (Date(), sent)
+            uploads[index].speedBytes = 0
+            uploads[index].speedText = ""
         }
         let fraction = expected > 0 ? min(max(Double(sent) / Double(expected), 0), 1) : uploads[index].progress
-        let shown = max(uploads[index].bytesSent, sent)
-        uploads[index].bytesSent = shown
+        uploads[index].bytesSent = sent
         uploads[index].bytesExpected = max(expected, 0)
         uploads[index].phase = "正在上传"
         uploads[index].progress = fraction

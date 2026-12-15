@@ -465,40 +465,54 @@ class ApiClient {
         data(request, jsonClient)
     }
 
-    fun download(url: String, destination: File, progress: (Double) -> Unit): File = attempt {
+    fun download(
+        url: String,
+        destination: File,
+        progress: (Double) -> Unit,
+        active: AtomicReference<Call>? = null,
+    ): File = attempt {
         if (destination.isFile && destination.length() > 0) {
             progress(1.0)
             return destination
         }
         destination.parentFile?.mkdirs()
         val request = Request.Builder().url(url).get().header("Accept", "application/json").build()
-        transferClient.newCall(request).execute().use { response ->
-            val payload = response.body ?: throw ApiException.Decoding()
-            if (response.code !in 200..299) {
-                val text = payload.string()
-                throw ApiException.Server(response.code, ApiException.explain(text, response.code))
-            }
-            val total = payload.contentLength()
-            val partial = File(destination.parentFile, destination.name + ".part")
-            partial.outputStream().use { output ->
-                val source = payload.byteStream()
-                val buffer = ByteArray(256 * 1024)
-                var sent = 0L
-                while (true) {
-                    val read = source.read(buffer)
-                    if (read < 0) break
-                    output.write(buffer, 0, read)
-                    sent += read
-                    if (total > 0) progress((sent.toDouble() / total).coerceIn(0.0, 1.0))
+        val call = transferClient.newCall(request)
+        active?.set(call)
+        try {
+            if (call.isCanceled()) throw CancellationException()
+            call.execute().use { response ->
+                val payload = response.body ?: throw ApiException.Decoding()
+                if (response.code !in 200..299) {
+                    val text = payload.string()
+                    throw ApiException.Server(response.code, ApiException.explain(text, response.code))
                 }
+                val total = payload.contentLength()
+                val partial = File(destination.parentFile, destination.name + ".part")
+                partial.outputStream().use { output ->
+                    val source = payload.byteStream()
+                    val buffer = ByteArray(256 * 1024)
+                    var sent = 0L
+                    while (true) {
+                        if (call.isCanceled()) throw CancellationException()
+                        val read = source.read(buffer)
+                        if (read < 0) break
+                        output.write(buffer, 0, read)
+                        sent += read
+                        if (total > 0) progress((sent.toDouble() / total).coerceIn(0.0, 1.0))
+                    }
+                }
+                if (call.isCanceled()) throw CancellationException()
+                if (destination.exists()) destination.delete()
+                if (!partial.renameTo(destination)) {
+                    partial.copyTo(destination, overwrite = true)
+                    partial.delete()
+                }
+                progress(1.0)
+                return destination
             }
-            if (destination.exists()) destination.delete()
-            if (!partial.renameTo(destination)) {
-                partial.copyTo(destination, overwrite = true)
-                partial.delete()
-            }
-            progress(1.0)
-            return destination
+        } finally {
+            active?.compareAndSet(call, null)
         }
     }
 

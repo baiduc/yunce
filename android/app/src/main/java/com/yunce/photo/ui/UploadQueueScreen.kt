@@ -9,6 +9,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -39,84 +41,88 @@ fun UploadQueueScreen(model: AppModel, onDismiss: () -> Unit) {
     val logState = rememberScrollState()
     LaunchedEffect(Unit) { model.resumeUploads() }
     LaunchedEffect(model.logs.size) { logState.scrollTo(logState.maxValue) }
-    val failed = model.uploads.count { it.error != null }
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = colors.bg) {
-        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(22.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                if (model.waitingCount() > 0) {
-                    TextButton(onClick = { model.cancelQueued() }) { Text("取消等待", color = colors.ink) }
-                }
-                Spacer(Modifier.weight(1f))
-                TextButton(onClick = onDismiss) { Text("完成", color = colors.ink) }
-            }
-            Text("上传", color = colors.ink, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.height(12.dp))
-            Summary(model, failed)
-            Spacer(Modifier.height(22.dp))
-            Text("任务", color = colors.live, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.height(8.dp))
-            if (model.uploads.isEmpty()) {
-                Text("从相册选好的照片会出现在这里。", color = colors.muted, fontSize = 14.sp)
-            } else {
-                model.uploads.forEach { job -> TaskRow(model, job) }
-            }
-            Spacer(Modifier.height(22.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("日志", color = colors.live, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                if (model.logs.isNotEmpty()) {
-                    TextButton(onClick = { model.submitLogs() }, enabled = !model.submittingLogs) {
-                        Text(if (model.submittingLogs) "提交中" else "提交", color = colors.ink)
+        LazyColumn(Modifier.fillMaxSize().padding(22.dp)) {
+            item {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (model.waitingCount() > 0) {
+                        TextButton(onClick = { model.cancelQueued() }) { Text("取消等待", color = colors.ink) }
                     }
-                    TextButton(onClick = { model.clearLogs() }) { Text("清空", color = colors.muted) }
+                    Spacer(Modifier.weight(1f))
+                    TextButton(onClick = onDismiss) { Text("完成", color = colors.ink) }
+                }
+                Text("上传", color = colors.ink, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(12.dp))
+                Summary(model)
+                Spacer(Modifier.height(22.dp))
+                Text("任务", color = colors.live, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(8.dp))
+                if (model.uploads.isEmpty()) {
+                    Text("从相册选好的照片会出现在这里。", color = colors.muted, fontSize = 14.sp)
                 }
             }
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 240.dp)
-                    .verticalScroll(logState)
-                    .background(colors.bg),
-            ) {
-                if (model.logs.isEmpty()) {
-                    Text("上传时的步骤会记在这里。", color = colors.muted, fontSize = 12.sp)
-                } else {
-                    model.logs.forEach { line ->
-                        Text(
-                            "${YunCeFormat.clock(line.time)}  ${line.message}",
-                            color = colors.ink.copy(alpha = 0.9f),
-                            fontSize = 12.sp,
-                            fontFamily = FontFamily.Monospace,
-                            modifier = Modifier.padding(vertical = 2.dp),
-                        )
+            items(model.uploads, key = { it.id }) { job -> TaskRow(model, job) }
+            item {
+                Spacer(Modifier.height(22.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("日志", color = colors.live, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                    if (model.logs.isNotEmpty()) {
+                        TextButton(onClick = { model.submitLogs() }, enabled = !model.submittingLogs) {
+                            Text(if (model.submittingLogs) "提交中" else "提交", color = colors.ink)
+                        }
+                        TextButton(onClick = { model.clearLogs() }) { Text("清空", color = colors.muted) }
                     }
                 }
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 240.dp)
+                        .verticalScroll(logState)
+                        .background(colors.bg),
+                ) {
+                    if (model.logs.isEmpty()) {
+                        Text("上传时的步骤会记在这里。", color = colors.muted, fontSize = 12.sp)
+                    } else {
+                        model.logs.forEach { line ->
+                            Text(
+                                "${YunCeFormat.clock(line.time)}  ${line.message}",
+                                color = colors.ink.copy(alpha = 0.9f),
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier.padding(vertical = 2.dp),
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(24.dp))
             }
-            Spacer(Modifier.height(24.dp))
         }
     }
 }
 
 @Composable
-private fun Summary(model: AppModel, failed: Int) {
+private fun Summary(model: AppModel) {
     val colors = palette()
     val active = model.activeJob()
+    val pace = active?.let { model.pace(it.id) }
+    val failed = model.failedCount()
     when {
         model.runningCount() > 1 -> {
             Text("同时上传 ${model.runningCount()} 项", color = colors.ink, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
             Text(combinedSpeed(model), color = colors.live, fontSize = 28.sp, fontWeight = FontWeight.SemiBold)
             Text("每项的速度和进度在下面。", color = colors.muted, fontSize = 13.sp)
         }
-        active != null -> {
-            Text(active.title, color = colors.ink, fontSize = 20.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        active != null && pace != null -> {
+            Text(model.displayTitle(active), color = colors.ink, fontSize = 20.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
             Text(
-                active.speedText.ifEmpty { active.phase },
+                pace.speedText.ifEmpty { active.phase },
                 color = colors.live,
                 fontSize = 28.sp,
                 fontWeight = FontWeight.SemiBold,
             )
-            Text(detail(active), color = colors.muted, fontSize = 13.sp)
+            Text(detail(active, pace), color = colors.muted, fontSize = 13.sp)
             LinearProgressIndicator(
-                progress = { active.progress.toFloat() },
+                progress = { pace.progress.toFloat() },
                 color = colors.live,
                 trackColor = colors.elevated,
                 modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
@@ -142,21 +148,22 @@ private fun Summary(model: AppModel, failed: Int) {
 private fun TaskRow(model: AppModel, job: UploadJob) {
     val colors = palette()
     val running = model.isRunning(job.id)
+    val pace = model.pace(job.id)
     Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(job.title, color = colors.ink, fontSize = 14.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f), maxLines = 1)
+            Text(model.displayTitle(job), color = colors.ink, fontSize = 14.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f), maxLines = 1)
             when {
                 job.error != null -> TextButton(onClick = { model.retry(job) }) { Text("重试", color = colors.live) }
-                running && job.speedText.isNotEmpty() -> Text(job.speedText, color = colors.live, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                else -> Text("${(job.progress * 100).toInt()}%", color = colors.muted, fontSize = 12.sp)
+                running && pace.speedText.isNotEmpty() -> Text(pace.speedText, color = colors.live, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                else -> Text("${(pace.progress * 100).toInt()}%", color = colors.muted, fontSize = 12.sp)
             }
             IconButton(onClick = { model.cancelJob(job.id) }) {
                 Icon(Icons.Filled.Close, contentDescription = if (running) "跳过并上传下一项" else "取消", tint = colors.muted)
             }
         }
-        Text(job.error ?: detail(job), color = if (job.error == null) colors.muted else colors.danger, fontSize = 12.sp, maxLines = 2)
+        Text(job.error ?: detail(job, pace), color = if (job.error == null) colors.muted else colors.danger, fontSize = 12.sp, maxLines = 2)
         LinearProgressIndicator(
-            progress = { job.progress.toFloat() },
+            progress = { pace.progress.toFloat() },
             color = if (job.error == null) colors.live else colors.danger,
             trackColor = colors.elevated,
             modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
@@ -165,18 +172,18 @@ private fun TaskRow(model: AppModel, job: UploadJob) {
 }
 
 private fun combinedSpeed(model: AppModel): String {
-    val running = model.uploads.filter { model.isRunning(it.id) }
-    val rate = running.sumOf { it.speedBytes }
+    val running = model.runningJobs()
+    val rate = running.sumOf { model.pace(it.id).speedBytes }
     if (rate > 1) return YunCeFormat.speed(rate)
-    if (running.any { it.phase == "正在上传" && it.speedText.isNotEmpty() }) return YunCeFormat.speed(rate)
+    if (running.any { it.phase == "正在上传" && model.pace(it.id).speedText.isNotEmpty() }) return YunCeFormat.speed(rate)
     if (running.any { it.phase == "正在上传" }) return "正在上传"
     return "正在读取原文件"
 }
 
-private fun detail(job: UploadJob): String {
-    if (job.bytesExpected > 0) {
-        val sent = YunCeFormat.fileSize(job.bytesSent)
-        val total = YunCeFormat.fileSize(job.bytesExpected)
+private fun detail(job: UploadJob, pace: com.yunce.photo.model.UploadPace): String {
+    if (pace.bytesExpected > 0) {
+        val sent = YunCeFormat.fileSize(pace.bytesSent)
+        val total = YunCeFormat.fileSize(pace.bytesExpected)
         return "${job.phase} · $sent / $total"
     }
     return job.phase

@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import json
 import os
 import shutil
 import sys
 import tempfile
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
@@ -25,6 +28,52 @@ def remove_tree(path: str) -> None:
             return
         except OSError:
             time.sleep(0.2)
+
+
+def check_upload_resume(client, yunce) -> None:
+    from starlette.requests import Request
+
+    # 模拟同一 PUT 传到一半后既不发数据、也不断开，断点不在 4 MiB 边界。
+    prefix = b"video-prefix" * 8192
+    body = prefix + bytes(range(256)) * 24576
+    session = "resume-test"
+    spec = {"id": session, "video": len(body)}
+    path = f"/v1/uploads/{session}/video"
+    assert client.post("/v1/uploads", json=spec).json()["video"] == 0
+
+    async def interrupted_request(start, end, *, disconnect):
+        async def messages():
+            yield {"type": "http.request", "body": body[start:end], "more_body": True}
+            if disconnect:
+                yield {"type": "http.disconnect"}
+            else:
+                await asyncio.Event().wait()
+
+        headers = [(b"content-range", f"bytes {start}-{len(body)-1}/{len(body)}".encode())]
+        request = Request({"type": "http", "headers": headers}, receive=messages().__anext__)
+        return await asyncio.wait_for(yunce.append_upload(session, "video", request), timeout=5)
+
+    with patch.object(yunce, "UPLOAD_IDLE_SECONDS", 0.1):
+        timeout = asyncio.run(interrupted_request(0, len(prefix), disconnect=False))
+    assert timeout.status_code == 408 and timeout.headers["connection"] == "close"
+    assert json.loads(timeout.body)["received"] == len(prefix)
+    assert (session, "video") not in yunce.upload_busy
+
+    offset = client.post("/v1/uploads", json=spec).json()["video"]
+    assert offset == len(prefix)
+    second = offset + 12345
+    asyncio.run(interrupted_request(offset, second, disconnect=True))
+    assert (session, "video") not in yunce.upload_busy
+    offset = client.post("/v1/uploads", json=spec).json()["video"]
+    assert offset == second
+    headers = {"Content-Range": f"bytes {offset}-{len(body)-1}/{len(body)}"}
+    result = client.put(path, content=body[offset:], headers=headers)
+    assert result.status_code == 200 and result.json()["received"] == len(body)
+    done = client.post(f"/v1/uploads/{session}/complete", json={"kind": "video", "video_filename": "test.mov"})
+    assert done.status_code == 201, done.text
+    photo_id = done.json()["id"]
+    assert client.get(f"/v1/photos/{photo_id}/video").content == body
+    assert client.delete(f"/v1/photos/{photo_id}").status_code == 204
 
 
 def main() -> None:
@@ -198,6 +247,7 @@ def main() -> None:
             assert client.get(f"/v1/photos/{live_id}/image").status_code == 404
             assert client.get("/v1/photos").json()["live_count"] == 0
 
+            check_upload_resume(client, yunce)
             blobs = Path(temp) / "blobs"
             for path in blobs.rglob("*"):
                 assert path.resolve().is_relative_to((Path(temp) / "blobs").resolve())

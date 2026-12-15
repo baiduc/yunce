@@ -9,6 +9,17 @@ enum APIError: LocalizedError {
     case transport(URLError)
     case decoding
 
+    var canResumePUT: Bool {
+        switch self {
+        case .transport(let error):
+            return error.code == .timedOut || error.code == .networkConnectionLost
+        case .server(let status, _):
+            return status == 408
+        default:
+            return false
+        }
+    }
+
     var errorDescription: String? {
         switch self {
         case .badURL:
@@ -103,26 +114,6 @@ enum MediaCache {
             return fallback
         }
         return value
-    }
-}
-
-private final class UploadCursor {
-    var image: Int64
-    var video: Int64
-    var thumbnail: Int64
-    var total: Int64
-    var progress: (Int64, Int64, Bool) -> Void
-
-    init(image: Int64, video: Int64, thumbnail: Int64, total: Int64, progress: @escaping (Int64, Int64, Bool) -> Void) {
-        self.image = image
-        self.video = video
-        self.thumbnail = thumbnail
-        self.total = total
-        self.progress = progress
-    }
-
-    func report(committed: Bool = false) {
-        progress(image + video + thumbnail, total, committed)
     }
 }
 
@@ -386,58 +377,48 @@ final class APIClient {
         let videoSize = Self.length(bundle.videoURL)
         let thumbSize = Self.length(bundle.thumbnailURL)
         let total = imageSize + videoSize + thumbSize
-        let opened = try await openUpload(
-            session: session,
-            base: base,
-            image: imageSize,
-            video: videoSize,
-            thumbnail: thumbSize
-        )
-        let cursor = UploadCursor(
-            image: min(opened.image, imageSize),
-            video: min(opened.video, videoSize),
-            thumbnail: min(opened.thumbnail, thumbSize),
-            total: total,
-            progress: progress
-        )
-        if opened.image > 0 || opened.video > 0 || opened.thumbnail > 0 {
-            trace("接着传：照片 \(byteText(opened.image))，视频 \(byteText(opened.video))，预览 \(byteText(opened.thumbnail))")
+        let log: (String) -> Void = { trace("[\(session.prefix(8))] \($0)") }
+        var retries = 0
+        while true {
+            try Task.checkCancellation()
+            // 重连后以电脑确认的位置为准，不能用 URLSession 已送入缓冲区的字节数。
+            let opened = try await openUpload(
+                session: session, base: base, image: imageSize, video: videoSize, thumbnail: thumbSize
+            )
+            let parts = [
+                ("image", bundle.imageURL, imageSize, opened.image),
+                ("video", bundle.videoURL, videoSize, opened.video),
+                ("thumbnail", bundle.thumbnailURL, thumbSize, opened.thumbnail)
+            ]
+            var confirmed = opened.image + opened.video + opened.thumbnail
+            progress(confirmed, total, false)
+            do {
+                for (role, file, size, offset) in parts {
+                    guard let file, offset < size else { continue }
+                    // 每个请求只捕获其他文件的固定字节数，避免异步进度回调改写下一项。
+                    let otherBytes = confirmed - offset
+                    try await pump(
+                        session: session, base: base, role: role, file: file,
+                        size: size, offset: offset, trace: log
+                    ) { bytes in
+                        progress(otherBytes + bytes, total, false)
+                    }
+                    confirmed = otherBytes + size
+                }
+                break
+            } catch let error as APIError where error.canResumePUT && retries < 2 {
+                try Task.checkCancellation()
+                retries += 1
+                log("传输中断，\(retries) 秒后重新核对断点（\(retries)/2）")
+                try await Task.sleep(for: .seconds(retries))
+            }
         }
-        cursor.image = try await pump(
-            session: session,
-            base: base,
-            role: "image",
-            file: bundle.imageURL,
-            size: imageSize,
-            offset: cursor.image,
-            trace: trace,
-            report: { cursor.image = $0; cursor.report() }
-        )
-        cursor.video = try await pump(
-            session: session,
-            base: base,
-            role: "video",
-            file: bundle.videoURL,
-            size: videoSize,
-            offset: cursor.video,
-            trace: trace,
-            report: { cursor.video = $0; cursor.report() }
-        )
-        cursor.thumbnail = try await pump(
-            session: session,
-            base: base,
-            role: "thumbnail",
-            file: bundle.thumbnailURL,
-            size: thumbSize,
-            offset: cursor.thumbnail,
-            trace: trace,
-            report: { cursor.thumbnail = $0; cursor.report() }
-        )
-        cursor.report(committed: true)
-        trace("文件已交完，开始等电脑保存")
+        try Task.checkCancellation()
+        progress(total, total, true)
+        log("文件已交完，开始等电脑保存")
         let saving = Date()
         let photo = try await finishUpload(session: session, bundle: bundle, base: base)
-        trace("电脑保存完成，用了 \(spanText(Date().timeIntervalSince(saving)))")
+        log("电脑保存完成，用了 \(spanText(Date().timeIntervalSince(saving)))")
         return photo
     }
 
@@ -554,26 +535,31 @@ final class APIClient {
               let object = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] else {
             throw APIError.server(status: status, message: APIError.explain(data: payload, status: status))
         }
-        return (Self.number(object["image"]), Self.number(object["video"]), Self.number(object["thumbnail"]))
+        func offset(_ key: String, size: Int64) throws -> Int64 {
+            guard let value = (object[key] as? NSNumber)?.int64Value, (0...size).contains(value)
+            else { throw APIError.decoding }
+            return value
+        }
+        return (
+            try offset("image", size: image),
+            try offset("video", size: video),
+            try offset("thumbnail", size: thumbnail)
+        )
     }
 
     private func pump(
         session: String,
         base: URL,
         role: String,
-        file: URL?,
+        file: URL,
         size: Int64,
         offset start: Int64,
         trace: @escaping (String) -> Void,
         report: @escaping (Int64) -> Void
-    ) async throws -> Int64 {
-        guard let file, size > 0 else {
-            report(0)
-            return 0
-        }
+    ) async throws {
         var offset = start
-        report(offset)
         while offset < size {
+            try Task.checkCancellation()
             let startAt = offset
             let next = try await putRemainder(
                 session: session,
@@ -586,13 +572,12 @@ final class APIClient {
             ) { handed in
                 report(min(startAt + handed, size))
             }
-            if next == offset || next < 0 || next > size {
+            if next <= offset || next > size {
                 throw APIError.server(status: 409, message: "偏移对不上")
             }
             offset = next
             report(offset)
         }
-        return offset
     }
 
     private func putRemainder(
@@ -619,27 +604,10 @@ final class APIClient {
         let status: Int
         let payload: Data
         do {
-            if offset == 0 {
-                (status, payload) = try await transfers.exchangeFile(
-                    request: request,
-                    file: file,
-                    label: label,
-                    length: length,
-                    trace: trace
-                ) { sent, _ in
-                    handed(min(max(sent, 0), length))
-                }
-            } else {
-                (status, payload) = try await transfers.exchangeStream(
-                    request: request,
-                    label: label,
-                    length: length,
-                    trace: trace
-                ) {
-                    SliceFeeder(url: file, offset: offset, length: length)
-                } progress: { sent, _ in
-                    handed(min(max(sent, 0), length))
-                }
+            (status, payload) = try await transfers.exchangeFile(
+                request: request, file: file, offset: offset, label: label, length: length, trace: trace
+            ) { sent, _ in
+                handed(min(max(sent, 0), length))
             }
         } catch {
             trace("\(label) 发送中断：\(error.localizedDescription)，已进行 \(spanText(Date().timeIntervalSince(started)))")
@@ -716,103 +684,6 @@ final class APIClient {
 
 private final class UploadTaskHolder: @unchecked Sendable {
     var task: URLSessionTask?
-    var stop: (() -> Void)?
-}
-
-private final class SliceFeeder: @unchecked Sendable {
-    let input: InputStream
-    var onProgress: ((Int64) -> Void)?
-    private let output: OutputStream
-    private let url: URL
-    private let offset: UInt64
-    private let length: Int64
-    private let lock = NSLock()
-    private var stopped = false
-
-    init?(url: URL, offset: Int64, length: Int64) {
-        var input: InputStream?
-        var output: OutputStream?
-        Stream.getBoundStreams(withBufferSize: 1024 * 1024, inputStream: &input, outputStream: &output)
-        guard let input, let output, offset >= 0, length > 0 else { return nil }
-        self.input = input
-        self.output = output
-        self.url = url
-        self.offset = UInt64(offset)
-        self.length = length
-    }
-
-    func start() {
-        let output = self.output
-        let url = self.url
-        let offset = self.offset
-        let length = self.length
-        let onProgress = self.onProgress
-        Thread.detachNewThread { [weak self] in
-            output.schedule(in: .current, forMode: .default)
-            output.open()
-            defer { self?.stop() }
-            guard let handle = try? FileHandle(forReadingFrom: url) else { return }
-            defer { try? handle.close() }
-            do {
-                try handle.seek(toOffset: offset)
-            } catch {
-                return
-            }
-            var left = length
-            var handed: Int64 = 0
-            var reported: Int64 = 0
-            while left > 0 {
-                if self?.isStopped() == true { return }
-                let data = handle.readData(ofLength: Int(min(Int64(64 * 1024), left)))
-                if data.isEmpty { return }
-                var sent = 0
-                var stalls = 0
-                let finished = data.withUnsafeBytes { raw -> Bool in
-                    guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return false }
-                    while sent < data.count {
-                        if self?.isStopped() == true { return false }
-                        let count = output.write(base.advanced(by: sent), maxLength: data.count - sent)
-                        if count > 0 {
-                            sent += count
-                            handed += Int64(count)
-                            if handed - reported >= 32 * 1024 || handed == length {
-                                reported = handed
-                                onProgress?(handed)
-                            }
-                            stalls = 0
-                            continue
-                        }
-                        if output.streamStatus == .error || output.streamStatus == .closed {
-                            return false
-                        }
-                        stalls += 1
-                        if stalls > 200 { return false }
-                        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
-                    }
-                    return true
-                }
-                if !finished { return }
-                left -= Int64(data.count)
-            }
-        }
-    }
-
-    func stop() {
-        lock.lock()
-        if stopped {
-            lock.unlock()
-            return
-        }
-        stopped = true
-        lock.unlock()
-        output.close()
-    }
-
-    private func isStopped() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return stopped
-    }
 }
 
 private func byteText(_ bytes: Int64) -> String {
@@ -829,7 +700,8 @@ private func spanText(_ seconds: TimeInterval) -> String {
 private final class ByteProgress: @unchecked Sendable {
     private let lock = NSLock()
     private var last: Int64 = -1
-    private var paced = Date.distantPast
+    private var paced: TimeInterval = 0
+    private var closed = false
     private let forward: (Int64, Int64) -> Void
 
     init(_ forward: @escaping (Int64, Int64) -> Void) {
@@ -837,21 +709,26 @@ private final class ByteProgress: @unchecked Sendable {
     }
 
     func submit(sent: Int64, expected: Int64) {
-        let now = Date()
+        let now = ProcessInfo.processInfo.systemUptime
         lock.lock()
-        let due = sent != last && (
+        defer { lock.unlock() }
+        guard !closed, sent > last else { return }
+        let due = (
             last < 0
-                || now.timeIntervalSince(paced) >= 0.1
+                || now - paced >= 0.1
                 || (expected > 0 && sent >= expected)
         )
         if due {
             last = sent
             paced = now
-        }
-        lock.unlock()
-        if due {
             forward(sent, expected)
         }
+    }
+
+    func close() {
+        lock.lock()
+        closed = true
+        lock.unlock()
     }
 }
 
@@ -866,17 +743,19 @@ private final class TransferBox {
     var downloadCompletion: ((Result<URL, Error>) -> Void)?
     var rawCompletion: ((Result<(Int, Data), Error>) -> Void)?
     var makeStream: (() -> InputStream?)?
-    var stopStream: (() -> Void)?
 }
 
 private final class TransferCenter: NSObject, URLSessionDataDelegate, URLSessionDownloadDelegate {
-    private lazy var session: URLSession = {
+    private var session: URLSession!
+
+    override init() {
+        super.init()
         let configuration = URLSessionConfiguration.default
         configuration.timeoutIntervalForRequest = 180
         configuration.timeoutIntervalForResource = 60 * 60
         configuration.waitsForConnectivity = true
-        return URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
-    }()
+        session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
+    }
 
     private let lock = NSLock()
     private var boxes: [Int: TransferBox] = [:]
@@ -919,97 +798,87 @@ private final class TransferCenter: NSObject, URLSessionDataDelegate, URLSession
     func exchangeFile(
         request: URLRequest,
         file: URL,
-        label: String = "",
-        length: Int64 = 0,
-        trace: @escaping (String) -> Void = { _ in },
+        offset: Int64,
+        label: String,
+        length: Int64,
+        trace: @escaping (String) -> Void,
         progress: @escaping (Int64, Int64) -> Void
     ) async throws -> (Int, Data) {
-        let holder = UploadTaskHolder()
+        // 大文件和续传按 URLSession 的需求直接读文件流，不经过定时轮询的中间管道。
+        let streamed = offset > 0 || length >= 1024 * 1024
+        let task = streamed
+            ? session.uploadTask(withStreamedRequest: request)
+            : session.uploadTask(with: request, fromFile: file)
         let gate = ByteProgress(progress)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                let task = session.uploadTask(with: request, fromFile: file)
-                holder.task = task
                 let box = TransferBox()
-                box.rawCompletion = { continuation.resume(with: $0) }
-                box.uploadProgress = { sent, expected in
-                    gate.submit(sent: sent, expected: expected)
+                if streamed {
+                    // URLSession 重新请求正文时必须创建新流，始终从同一个已确认偏移开始。
+                    box.makeStream = {
+                        guard let input = InputStream(url: file) else { return nil }
+                        if offset > 0, !input.setProperty(NSNumber(value: offset), forKey: .fileCurrentOffsetKey) {
+                            return nil
+                        }
+                        return input
+                    }
+                }
+                box.uploadProgress = { sent, _ in
+                    gate.submit(sent: sent, expected: length)
+                }
+                box.rawCompletion = { result in
+                    gate.close()
+                    continuation.resume(with: result)
                 }
                 store(box, for: task)
                 task.resume()
-                self.watch(task, gate)
-                self.narrate(task, label: label, length: length, trace: trace)
+                if Task.isCancelled { task.cancel() }
+                self.watch(task, gate, label: label, length: length, trace: trace)
             }
         } onCancel: {
-            holder.task?.cancel()
+            // 注册回调前不能取消 URLSessionTask，否则完成通知可能先于 continuation 到达。
+            // 注册前的取消由 resume 后的 Task.isCancelled 处理。
+            self.cancelIfRegistered(task)
         }
     }
 
-    func exchangeStream(
-        request: URLRequest,
-        label: String = "",
-        length: Int64 = 0,
-        trace: @escaping (String) -> Void = { _ in },
-        makeFeeder: @escaping () -> SliceFeeder?,
-        progress: @escaping (Int64, Int64) -> Void
-    ) async throws -> (Int, Data) {
-        let holder = UploadTaskHolder()
-        let gate = ByteProgress(progress)
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                let task = session.uploadTask(withStreamedRequest: request)
-                holder.task = task
-                let box = TransferBox()
-                box.rawCompletion = { continuation.resume(with: $0) }
-                box.uploadProgress = { sent, expected in
-                    gate.submit(sent: sent, expected: expected)
-                }
-                box.makeStream = { [weak box] in
-                    let feeder = makeFeeder()
-                    box?.stopStream = { feeder?.stop() }
-                    holder.stop = { feeder?.stop() }
-                    feeder?.start()
-                    return feeder?.input
-                }
-                store(box, for: task)
-                task.resume()
-                self.watch(task, gate)
-                self.narrate(task, label: label, length: length, trace: trace)
-            }
-        } onCancel: {
-            holder.stop?()
-            holder.task?.cancel()
-        }
+    private func cancelIfRegistered(_ task: URLSessionTask) {
+        lock.lock()
+        let registered = boxes[task.taskIdentifier] != nil
+        lock.unlock()
+        if registered { task.cancel() }
     }
 
-    private func narrate(
+    private func watch(
         _ task: URLSessionTask,
+        _ progress: ByteProgress,
         label: String,
         length: Int64,
         trace: @escaping (String) -> Void
     ) {
-        guard !label.isEmpty else { return }
         Task {
-            var mark = task.countOfBytesSent
-            var markAt = Date()
-            while task.state == .running || task.state == .suspended {
-                try? await Task.sleep(nanoseconds: 3_000_000_000)
-                if task.state != .running && task.state != .suspended { return }
-                let sent = task.countOfBytesSent
-                let now = Date()
-                let expected = task.countOfBytesExpectedToSend
-                let total = expected > 0 ? expected : length
-                let state = Self.describe(task)
-                let idle = now.timeIntervalSince(markAt)
-                if sent != mark {
-                    trace("\(label) 仍在发出：系统已发送 \(byteText(sent)) / \(byteText(total))，这 \(spanText(idle)) 增加了 \(byteText(sent - mark))，\(state)")
+            var mark: Int64 = 0
+            var markAt = ProcessInfo.processInfo.systemUptime
+            var movedAt = markAt
+            var sent: Int64 = 0
+            while !Task.isCancelled && (task.state == .running || task.state == .suspended) {
+                let now = ProcessInfo.processInfo.systemUptime
+                let bytes = min(task.countOfBytesSent, length)
+                if bytes > sent {
+                    sent = bytes
+                    movedAt = now
+                }
+                progress.submit(sent: sent, expected: length)
+                let elapsed = now - markAt
+                if elapsed >= 1 {
+                    let rate = Int64(Double(sent - mark) / elapsed)
+                    let state = sent == length ? "等待电脑回复" : Self.describe(task)
+                    let idle = sent == mark ? "，计数未变 \(spanText(now - movedAt))" : ""
+                    trace("\(label) 系统计数 \(rate) B/s，\(sent) / \(length)，\(state)\(idle)")
                     mark = sent
                     markAt = now
-                } else if length > 0 && sent >= length {
-                    trace("\(label) 字节已经交完 \(byteText(sent))，进度不动是在等电脑回复，已等 \(spanText(idle))，\(state)")
-                } else {
-                    trace("\(label) 停住：系统已发送 \(byteText(sent)) / \(byteText(total))，\(spanText(idle)) 没有新字节，\(state)")
                 }
+                try? await Task.sleep(for: .milliseconds(200))
             }
         }
     }
@@ -1026,18 +895,6 @@ private final class TransferCenter: NSObject, URLSessionDataDelegate, URLSession
             return "状态 已结束"
         @unknown default:
             return "状态 未知"
-        }
-    }
-
-    private func watch(_ task: URLSessionTask, _ progress: ByteProgress) {
-        Task {
-            while task.state == .running {
-                progress.submit(sent: task.countOfBytesSent, expected: task.countOfBytesExpectedToSend)
-                try? await Task.sleep(nanoseconds: 200_000_000)
-            }
-            if task.state == .completed {
-                progress.submit(sent: task.countOfBytesSent, expected: task.countOfBytesExpectedToSend)
-            }
         }
     }
 
@@ -1142,8 +999,6 @@ private final class TransferCenter: NSObject, URLSessionDataDelegate, URLSession
         let box = boxes.removeValue(forKey: task.taskIdentifier)
         lock.unlock()
         guard let box else { return }
-        box.stopStream?()
-
         if box.rawCompletion != nil {
             if let error {
                 box.rawCompletion?(.failure(Self.mapped(error)))

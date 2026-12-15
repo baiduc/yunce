@@ -32,9 +32,13 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 import org.json.JSONObject
 import kotlin.coroutines.coroutineContext
 import kotlin.coroutines.cancellation.CancellationException
@@ -47,31 +51,29 @@ private val concurrencyKey = intPreferencesKey("uploadConcurrency")
 enum class Phase { Booting, Connect, Library }
 
 class ThumbnailStore(
-    private val scope: CoroutineScope,
     private val cache: MediaCache,
     private val client: ApiClient,
 ) {
     val images = androidx.compose.runtime.mutableStateMapOf<String, ImageBitmap>()
     private val order = ArrayDeque<String>()
-    private val inflight = mutableSetOf<String>()
     private val failed = mutableSetOf<String>()
+    private val slots = Semaphore(3)
+    private var bytes = 0L
 
-    fun load(photo: CloudPhoto, base: String) {
+    suspend fun load(photo: CloudPhoto, base: String) {
         val id = photo.id
-        if (images.containsKey(id) || inflight.contains(id) || failed.contains(id)) return
-        inflight.add(id)
-        scope.launch {
-            val bitmap = withContext(Dispatchers.IO) {
-                fetch(base, photo, MediaRole.Thumbnail)
-                    ?: if (photo.hasImage) fetch(base, photo, MediaRole.Image) else null
-            }
-            inflight.remove(id)
+        if (images.containsKey(id) || failed.contains(id)) return
+        slots.withPermit {
+            coroutineContext.ensureActive()
+            if (images.containsKey(id) || failed.contains(id)) return@withPermit
+            val bitmap = fetchThumbnail(base, photo)
+            coroutineContext.ensureActive()
             if (bitmap != null) remember(id, bitmap.asImageBitmap()) else failed.add(id)
         }
     }
 
     fun remove(id: String) {
-        images.remove(id)
+        drop(id)
         order.remove(id)
         failed.remove(id)
     }
@@ -80,31 +82,78 @@ class ThumbnailStore(
         images.clear()
         order.clear()
         failed.clear()
+        bytes = 0
     }
 
     fun retryFailed() {
         failed.clear()
     }
 
-    private fun fetch(base: String, photo: CloudPhoto, role: MediaRole): Bitmap? {
+    private suspend fun fetchThumbnail(base: String, photo: CloudPhoto): Bitmap? {
+        val active = AtomicReference<Call?>(null)
         return try {
-            val dest = cache.file(photo.id, role.filename(photo))
-            client.download("$base/v1/photos/${photo.id}/${role.path}", dest) { }
-            decodePreview(dest, 480)
+            withContext(Dispatchers.IO) {
+                coroutineContext.ensureActive()
+                val cancelCall = { active.get()?.cancel() }
+                coroutineContext.job.invokeOnCompletion { cause ->
+                    if (cause is CancellationException) cancelCall()
+                }
+                val thumb = cachedPreview(base, photo, MediaRole.Thumbnail, active)
+                if (thumb != null) return@withContext thumb
+                if (!photo.hasImage) return@withContext null
+                coroutineContext.ensureActive()
+                cachedPreview(base, photo, MediaRole.Image, active)
+            }
+        } catch (error: CancellationException) {
+            throw error
         } catch (_: Exception) {
+            if (!coroutineContext.isActive) throw CancellationException()
             null
         }
     }
 
-    private fun remember(id: String, image: ImageBitmap) {
-        images[id] = image
-        order.addLast(id)
-        if (order.size > 360) {
-            repeat(120) {
-                val key = order.removeFirstOrNull() ?: return
-                images.remove(key)
+    private suspend fun cachedPreview(
+        base: String,
+        photo: CloudPhoto,
+        role: MediaRole,
+        active: AtomicReference<Call?>,
+    ): Bitmap? {
+        val dest = cache.file(photo.id, role.filename(photo))
+        if (!dest.isFile || dest.length() == 0L) {
+            try {
+                client.download("$base/v1/photos/${photo.id}/${role.path}", dest, { _ -> }, active)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                if (!coroutineContext.isActive) throw CancellationException()
+                return null
             }
         }
+        coroutineContext.ensureActive()
+        return decodePreview(dest, 256)
+    }
+
+    private fun remember(id: String, image: ImageBitmap) {
+        drop(id)
+        images[id] = image
+        bytes += image.byteSize()
+        order.remove(id)
+        order.addLast(id)
+        while (order.size > 1 && bytes > MAX_THUMB_BYTES) {
+            drop(order.removeFirst())
+        }
+    }
+
+    private fun drop(id: String) {
+        val image = images.remove(id) ?: return
+        bytes -= image.byteSize()
+        if (bytes < 0) bytes = 0
+    }
+
+    private fun ImageBitmap.byteSize(): Long = width.toLong() * height.toLong() * 4L
+
+    private companion object {
+        const val MAX_THUMB_BYTES = 32L * 1024 * 1024
     }
 }
 
@@ -126,12 +175,19 @@ class AppModel(private val app: Application) {
     var submittingLogs by mutableStateOf(false)
     var libraryLimited by mutableStateOf(false)
     var uploadConcurrency by mutableIntStateOf(1)
+    var waiting by mutableIntStateOf(0)
+        private set
+    var failedUploads by mutableIntStateOf(0)
+        private set
     val sending = androidx.compose.runtime.mutableStateListOf<String>()
+    private val paces = androidx.compose.runtime.mutableStateMapOf<String, UploadPace>()
+    private val titles = androidx.compose.runtime.mutableStateMapOf<String, String>()
+    private val emptyPace = UploadPace()
 
     private val client = ApiClient()
     private val cache = MediaCache(File(app.cacheDir, "YunCe"))
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    val thumbnails = ThumbnailStore(scope, cache, client)
+    val thumbnails = ThumbnailStore(cache, client)
 
     private var bootstrapped = false
     private var generation = 0
@@ -229,6 +285,11 @@ class AppModel(private val app: Application) {
         phase = Phase.Connect
         queue.clear()
         uploads.clear()
+        paces.clear()
+        titles.clear()
+        runningIndex.clear()
+        waiting = 0
+        failedUploads = 0
         logs.clear()
         runTokens.clear()
         speedMarks.clear()
@@ -272,18 +333,45 @@ class AppModel(private val app: Application) {
         scope.launch { reload() }
     }
 
-    fun loadThumb(id: String) {
+    suspend fun loadThumb(id: String) {
         val base = sessionUrl() ?: return
         val photo = photos.firstOrNull { it.id == id } ?: return
         thumbnails.load(photo, base)
     }
 
-    fun waitingCount(): Int = uploads.count { it.error == null && it.phase == "等待上传" }
+    fun waitingCount(): Int = waiting
+
+    fun failedCount(): Int = failedUploads
+
+    fun pace(id: String): UploadPace = paces[id] ?: emptyPace
+
+    fun displayTitle(job: UploadJob): String = titles[job.id] ?: job.title
 
     fun activeJob(): UploadJob? {
-        uploads.firstOrNull { sending.contains(it.id) }?.let { return it }
+        if (sending.isNotEmpty()) {
+            val wanted = sending.toSet()
+            for (job in uploads) {
+                if (job.id in wanted) return job
+            }
+        }
         if (inflight.isEmpty()) return null
-        return uploads.firstOrNull { inflight.containsKey(it.id) }
+        for (job in uploads) {
+            if (inflight.containsKey(job.id)) return job
+        }
+        return null
+    }
+
+    fun runningJobs(): List<UploadJob> {
+        if (sending.isEmpty()) return emptyList()
+        val wanted = sending.toSet()
+        val found = ArrayList<UploadJob>(wanted.size)
+        for (job in uploads) {
+            if (job.id in wanted) {
+                found.add(job)
+                if (found.size == wanted.size) break
+            }
+        }
+        return found
     }
 
     fun isRunning(id: String): Boolean = sending.contains(id)
@@ -300,60 +388,120 @@ class AppModel(private val app: Application) {
     }
 
     fun enqueue(localIdentifiers: List<String>) {
-        val accepted = mutableListOf<String>()
+        val indexByLocal = HashMap<String, Int>(uploads.size * 2)
+        for (index in uploads.indices) {
+            val local = uploads[index].localIdentifier
+            if (local !in indexByLocal) indexByLocal[local] = index
+        }
+        val queued = HashSet(queue)
+        val seen = HashSet<String>(localIdentifiers.size * 2)
+        val accepted = ArrayList<String>()
+        var revived = false
         for (id in localIdentifiers) {
-            val failed = uploads.firstOrNull { it.localIdentifier == id && it.error != null }
-            if (failed != null) {
-                retry(failed)
+            if (!seen.add(id)) continue
+            val index = indexByLocal[id]
+            if (index != null) {
+                val job = uploads[index]
+                if (job.error == null) continue
+                uploads[index] = job.copy(error = null, phase = "等待上传")
+                paces.remove(job.id)
+                if (queued.add(job.id)) queue.add(job.id)
+                revived = true
                 continue
             }
-            if (uploads.any { it.localIdentifier == id }) continue
-            if (accepted.contains(id)) continue
-            accepted += id
+            accepted.add(id)
         }
-        if (accepted.isEmpty()) {
+        if (accepted.isNotEmpty()) {
+            val jobs = ArrayList<UploadJob>(accepted.size)
+            for (id in accepted) {
+                val job = UploadJob(
+                    id = UUID.randomUUID().toString(),
+                    localIdentifier = id,
+                    title = "照片",
+                    phase = "等待上传",
+                    progress = 0.0,
+                )
+                jobs.add(job)
+                queue.add(job.id)
+            }
+            uploads.addAll(jobs)
+            resolveTitles(jobs)
+        }
+        if (accepted.isEmpty() && !revived) {
             ensureDrain()
             return
         }
-        for (id in accepted) {
-            val job = UploadJob(
-                id = UUID.randomUUID().toString(),
-                localIdentifier = id,
-                title = "照片",
-                phase = "等待上传",
-                progress = 0.0,
-            )
-            uploads.add(job)
-            queue.add(job.id)
-        }
-        log("加入队列 ${accepted.size} 项，当前等待 ${waitingCount()} 项")
+        recountUploads()
+        if (accepted.isNotEmpty()) log("加入队列 ${accepted.size} 项，当前等待 ${waiting} 项")
         ensureDrain()
-        scope.launch {
-            for (id in accepted) {
-                kotlinx.coroutines.yield()
-                val title = withContext(Dispatchers.IO) {
-                    PhotoArchive.previewTitle(app, Uri.parse(id))
-                }
-                val index = uploads.indexOfFirst { it.localIdentifier == id }
-                if (index >= 0) uploads[index] = uploads[index].copy(title = title)
+    }
+
+    private fun resolveTitles(jobs: List<UploadJob>) {
+        scope.launch(Dispatchers.IO) {
+            val batch = ArrayList<Pair<String, String>>(80)
+            fun publish() {
+                if (batch.isEmpty()) return
+                val ready = batch.toList()
+                batch.clear()
+                scope.launch { applyTitles(ready) }
             }
+            for (job in jobs) {
+                batch.add(job.id to PhotoArchive.previewTitle(app, Uri.parse(job.localIdentifier)))
+                if (batch.size >= 80) publish()
+            }
+            publish()
         }
+    }
+
+    private fun applyTitles(pairs: List<Pair<String, String>>) {
+        for ((id, title) in pairs) {
+            if (title.isNotEmpty() && titles[id] != title) titles[id] = title
+        }
+    }
+
+    private fun recountUploads() {
+        var wait = 0
+        var failed = 0
+        for (job in uploads) {
+            if (job.error != null) failed += 1
+            else if (job.phase == "等待上传") wait += 1
+        }
+        waiting = wait
+        failedUploads = failed
+    }
+
+    private fun putPace(id: String, next: UploadPace) {
+        if (paces[id] != next) paces[id] = next
+    }
+
+    private val runningIndex = HashMap<String, Int>()
+
+    private fun locate(id: String): Int {
+        val cached = runningIndex[id]
+        if (cached != null && cached < uploads.size && uploads[cached].id == id) return cached
+        val index = uploads.indexOfFirst { it.id == id }
+        if (index >= 0) runningIndex[id] = index else runningIndex.remove(id)
+        return index
     }
 
     fun retry(job: UploadJob) {
         val index = uploads.indexOfFirst { it.id == job.id }
         if (index < 0) return
         uploads[index] = uploads[index].copy(error = null, phase = "等待上传")
+        paces.remove(job.id)
         if (!queue.contains(job.id)) queue.add(job.id)
+        recountUploads()
         ensureDrain()
     }
 
     fun cancelJob(id: String, quiet: Boolean = false) {
         val job = uploads.firstOrNull { it.id == id }
-        val title = job?.title ?: "照片"
+        val title = if (job == null) "照片" else displayTitle(job)
         if (job != null) discardUpload(job, sessionUrl())
         val running = inflight.remove(id)
         sending.remove(id)
+        paces.remove(id)
+        titles.remove(id)
         uploads.removeAll { it.id == id }
         queue.removeAll { it == id }
         runTokens.remove(id)
@@ -364,6 +512,7 @@ class AppModel(private val app: Application) {
         } else if (!quiet) {
             log("已取消 $title")
         }
+        recountUploads()
         ensureDrain()
     }
 
@@ -377,9 +526,14 @@ class AppModel(private val app: Application) {
         val cancelled = uploads.filter { waiting.contains(it.id) }
         val count = cancelled.size
         val base = sessionUrl()
-        cancelled.forEach { discardUpload(it, base) }
+        cancelled.forEach {
+            discardUpload(it, base)
+            paces.remove(it.id)
+            titles.remove(it.id)
+        }
         uploads.removeAll { waiting.contains(it.id) }
         waiting.forEach { runTokens.remove(it) }
+        recountUploads()
         if (count > 0) log("已取消 $count 个等待中的任务")
         ensureDrain()
     }
@@ -663,6 +817,8 @@ class AppModel(private val app: Application) {
                 exported.directory.deleteRecursively()
                 if (session != null) client.deleteUpload(session, base)
             }
+            paces.remove(jobId)
+            titles.remove(jobId)
             uploads.removeAll { it.id == jobId }
             runTokens.remove(jobId)
             place(photo)
@@ -677,27 +833,33 @@ class AppModel(private val app: Application) {
 
     private fun noteBytes(id: String, token: Int, sent: Long, expected: Long, committed: Boolean) {
         if (runTokens[id] != token) return
-        val index = uploads.indexOfFirst { it.id == id }
+        val index = locate(id)
         if (index < 0) return
         if (uploads[index].phase == "正在确认") return
         if (committed && expected > 0 && sent >= expected) {
             beginConfirming(id, index, sent, expected)
             return
         }
-        val job = uploads[index]
+        val current = paces[id] ?: emptyPace
         if (speedMarks[id] == null) {
             speedMarks[id] = System.currentTimeMillis() to sent
         }
         val fraction = if (expected > 0) {
             (sent.toDouble() / expected).coerceIn(0.0, 1.0)
         } else {
-            job.progress
+            current.progress
         }
-        uploads[index] = job.copy(
-            bytesSent = maxOf(job.bytesSent, sent),
-            bytesExpected = expected.coerceAtLeast(0),
-            phase = "正在上传",
-            progress = fraction,
+        if (uploads[index].phase != "正在上传") {
+            uploads[index] = uploads[index].copy(phase = "正在上传")
+            recountUploads()
+        }
+        putPace(
+            id,
+            current.copy(
+                bytesSent = maxOf(current.bytesSent, sent),
+                bytesExpected = expected.coerceAtLeast(0),
+                progress = fraction,
+            ),
         )
     }
 
@@ -723,9 +885,10 @@ class AppModel(private val app: Application) {
         }
         val now = System.currentTimeMillis()
         for (id in sending.toList()) {
-            val index = uploads.indexOfFirst { it.id == id }
+            val index = locate(id)
             if (index < 0 || uploads[index].phase != "正在上传") continue
-            val sent = uploads[index].bytesSent
+            val pace = paces[id] ?: emptyPace
+            val sent = pace.bytesSent
             val mark = speedMarks[id]
             if (mark == null) {
                 speedMarks[id] = now to sent
@@ -734,10 +897,7 @@ class AppModel(private val app: Application) {
             val elapsed = (now - mark.first) / 1000.0
             if (elapsed < 0.9) continue
             val rate = (sent - mark.second).coerceAtLeast(0) / elapsed
-            uploads[index] = uploads[index].copy(
-                speedBytes = rate,
-                speedText = YunCeFormat.speed(rate),
-            )
+            putPace(id, pace.copy(speedBytes = rate, speedText = YunCeFormat.speed(rate)))
             speedMarks[id] = now to sent
         }
     }
@@ -745,17 +905,23 @@ class AppModel(private val app: Application) {
     private fun beginConfirming(id: String, index: Int, sent: Long, expected: Long) {
         val job = uploads[index]
         val already = job.phase == "正在确认"
-        uploads[index] = job.copy(
-            bytesSent = sent,
-            bytesExpected = expected.coerceAtLeast(0),
-            progress = 1.0,
-            speedText = "",
-            speedBytes = 0.0,
-            phase = "正在确认",
+        if (!already) {
+            uploads[index] = job.copy(phase = "正在确认")
+            recountUploads()
+            log("${displayTitle(uploads[index])}：正在确认")
+        }
+        putPace(
+            id,
+            (paces[id] ?: emptyPace).copy(
+                bytesSent = sent,
+                bytesExpected = expected.coerceAtLeast(0),
+                progress = 1.0,
+                speedText = "",
+                speedBytes = 0.0,
+            ),
         )
         speedMarks.remove(id)
         val freed = sending.remove(id)
-        if (!already) log("${uploads[index].title}：正在确认")
         if (freed) fillSlots()
     }
 
@@ -763,7 +929,12 @@ class AppModel(private val app: Application) {
         speedMarks.remove(id)
     }
 
-    private fun jobTitle(id: String): String = uploads.firstOrNull { it.id == id }?.title ?: "照片"
+    private fun jobTitle(id: String): String {
+        titles[id]?.let { return it }
+        val index = locate(id)
+        if (index < 0) return "照片"
+        return displayTitle(uploads[index])
+    }
 
     private fun cancelInflight() {
         val jobs = inflight.values.toList()
@@ -789,15 +960,21 @@ class AppModel(private val app: Application) {
 
     private fun updateUpload(id: String, token: Int, phase: String, progress: Double) {
         if (!current(id, token)) return
-        val index = uploads.indexOfFirst { it.id == id }
+        val index = locate(id)
         if (index < 0) return
         val job = uploads[index]
         val locked = job.phase == "正在核对" || job.phase == "正在上传" || job.phase == "正在确认"
         val exporting = phase.startsWith("正在导出") || phase == "正在生成预览" || phase == "正在准备上传" || phase == "正在读取原文件"
         if (locked && exporting) return
         val changed = job.phase != phase
-        uploads[index] = job.copy(phase = phase, progress = progress.coerceIn(0.0, 1.0))
-        if (changed) log("${job.title}：$phase")
+        if (changed) {
+            uploads[index] = job.copy(phase = phase)
+            recountUploads()
+            log("${displayTitle(job)}：$phase")
+        }
+        val fraction = progress.coerceIn(0.0, 1.0)
+        val current = paces[id] ?: emptyPace
+        if (current.progress != fraction) putPace(id, current.copy(progress = fraction))
     }
 
     private fun rememberUpload(id: String, token: Int, session: String? = null, directory: String? = null) {
@@ -882,8 +1059,10 @@ class AppModel(private val app: Application) {
         val index = uploads.indexOfFirst { it.id == id }
         if (index < 0) return
         val job = uploads[index]
-        uploads[index] = job.copy(phase = "上传失败", error = message, speedText = "")
-        log("${job.title}：失败，$message")
+        uploads[index] = job.copy(phase = "上传失败", error = message)
+        putPace(id, (paces[id] ?: emptyPace).copy(speedText = "", speedBytes = 0.0))
+        recountUploads()
+        log("${displayTitle(job)}：失败，$message")
     }
 
     private fun log(message: String) {

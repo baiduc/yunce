@@ -84,6 +84,14 @@ data class PhotoSection(
     val title: String get() = YunCeFormat.dayTitle(day)
 }
 
+data class UploadPace(
+    val progress: Double = 0.0,
+    val bytesSent: Long = 0,
+    val bytesExpected: Long = 0,
+    val speedText: String = "",
+    val speedBytes: Double = 0.0,
+)
+
 data class UploadJob(
     val id: String,
     val localIdentifier: String,
