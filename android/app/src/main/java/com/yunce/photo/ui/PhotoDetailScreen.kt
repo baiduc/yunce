@@ -10,10 +10,13 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import android.graphics.Matrix
@@ -22,16 +25,21 @@ import android.view.TextureView
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -47,6 +55,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -63,6 +72,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -72,10 +82,13 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.pointerInteropFilter
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -97,6 +110,7 @@ import com.yunce.photo.model.MediaRole
 import com.yunce.photo.model.PhotoKind
 import com.yunce.photo.model.YunCeFormat
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -188,6 +202,10 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
     var pan by remember { mutableStateOf(Offset.Zero) }
     var slide by remember { mutableFloatStateOf(0f) }
     var pull by remember { mutableFloatStateOf(0f) }
+    val stills = remember { androidx.compose.runtime.mutableStateMapOf<String, ImageBitmap>() }
+    val stillOrder = remember { ArrayDeque<String>() }
+    val turn = remember { PagerTurn() }
+    val flickPx = with(density) { 900.dp.toPx() }
     var holding by remember { mutableStateOf(false) }
     var playing by remember { mutableStateOf(false) }
     var buffering by remember { mutableStateOf(false) }
@@ -224,11 +242,16 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
     }
     BackHandler(onBack = onDismiss)
 
-    fun resetMotion() {
-        zoom = 1f
-        pan = Offset.Zero
-        slide = 0f
-        pull = 0f
+    fun rememberStill(id: String, image: ImageBitmap) {
+        stills[id] = image
+        still = image
+        stillFor = id
+        stillOrder.remove(id)
+        stillOrder.addLast(id)
+        while (stillOrder.size > 3) {
+            val dropped = stillOrder.removeFirst()
+            if (dropped != id) stills.remove(dropped)
+        }
     }
 
     val liveUrl = if (item.kind == PhotoKind.Live && liveFor == item.id) liveVideo else null
@@ -250,7 +273,10 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
         player.stop()
         player.clearMediaItems()
         val subject = model.photos.firstOrNull { it.id == currentId } ?: initial
+        val index = model.photos.indexOfFirst { it.id == subject.id }
         launch { model.loadThumb(subject.id) }
+        model.photos.getOrNull(index - 1)?.let { launch { model.loadThumb(it.id) } }
+        model.photos.getOrNull(index + 1)?.let { launch { model.loadThumb(it.id) } }
         try {
             when (subject.kind) {
                 PhotoKind.Image -> {
@@ -267,10 +293,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                     if (currentId != subject.id) return@LaunchedEffect
                     val decoded = withContext(Dispatchers.IO) { decodePreview(file, 4096)?.asImageBitmap() }
                     if (currentId != subject.id) return@LaunchedEffect
-                    if (decoded != null) {
-                        still = decoded
-                        stillFor = subject.id
-                    }
+                    if (decoded != null) rememberStill(subject.id, decoded)
                     if (imageProgressFor == subject.id) imageProgress = null
                 }
                 PhotoKind.Video -> {
@@ -318,10 +341,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                     if (currentId != subject.id) return@LaunchedEffect
                     val decoded = withContext(Dispatchers.IO) { decodePreview(image, 4096)?.asImageBitmap() }
                     if (currentId != subject.id) return@LaunchedEffect
-                    if (decoded != null) {
-                        still = decoded
-                        stillFor = subject.id
-                    }
+                    if (decoded != null) rememberStill(subject.id, decoded)
                     if (imageProgressFor == subject.id) imageProgress = null
                     val video = videoJob.await()
                     if (currentId != subject.id) return@LaunchedEffect
@@ -421,27 +441,43 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
         player.play()
     }
 
-    fun turnPage(direction: Int, width: Float) {
-        val next = neighbor(direction)
-        if (next == null) {
-            if (direction > 0) model.loadMore()
-            slide = 0f
-            pull = 0f
-            return
+    fun settlePage(raw: Float, velocityX: Float, velocityY: Float, width: Float) {
+        val flick = abs(velocityX) > flickPx && abs(velocityX) > abs(velocityY)
+        val far = abs(raw) > width * 0.22f
+        val direction = if (flick) {
+            if (velocityX < 0f) 1 else -1
+        } else if (raw < 0f) {
+            1
+        } else {
+            -1
         }
-        scope.launch {
-            val distance = width.coerceAtLeast(1f)
-            val target = if (direction > 0) -distance else distance
-            val from = slide
-            val startedAt = System.nanoTime()
-            while (true) {
-                val t = ((System.nanoTime() - startedAt) / 1_000_000f / 160f).coerceIn(0f, 1f)
-                slide = from + (target - from) * t
-                if (t >= 1f) break
-                delay(16)
+        val targetPhoto = if (flick || far) neighbor(direction) else null
+        if (targetPhoto == null && (flick || far) && direction > 0) model.loadMore()
+        val target = when {
+            targetPhoto == null -> 0f
+            direction > 0 -> -width
+            else -> width
+        }
+        val token = ++turn.token
+        turn.job = scope.launch {
+            try {
+                animate(
+                    initialValue = slide,
+                    targetValue = target,
+                    animationSpec = tween(220, easing = FastOutSlowInEasing),
+                ) { value, _ ->
+                    if (token != turn.token) throw CancellationException()
+                    slide = value
+                }
+            } catch (_: CancellationException) {
+                return@launch
             }
-            currentId = next.id
-            resetMotion()
+            if (token != turn.token || targetPhoto == null) return@launch
+            currentId = targetPhoto.id
+            zoom = 1f
+            pan = Offset.Zero
+            pull = 0f
+            slide = 0f
         }
     }
 
@@ -479,11 +515,15 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
             .background(colors.bg.copy(alpha = cover))
             .pointerInput(currentId) {
                 val lockPx = 12.dp.toPx()
-                val turnPx = 64.dp.toPx()
                 val dismissPx = 120.dp.toPx()
                 var lastTap = 0L
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
+                    turn.token += 1
+                    turn.job?.cancel()
+                    val origin = slide
+                    val tracker = VelocityTracker()
+                    tracker.addPosition(down.uptimeMillis, down.position)
                     val start = down.position
                     var mode = 0
                     var axis = 0
@@ -517,10 +557,12 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                                     pan = clampedPan(panOrigin + total, zoom, viewWidth)
                                 } else if (axis == 2 && total.y > dismissPx && total.y > abs(total.x)) {
                                     onDismiss()
-                                } else if (axis == 1 && abs(total.x) > turnPx && abs(total.x) > abs(total.y)) {
-                                    turnPage(if (total.x < 0) 1 else -1, viewWidth)
+                                } else if (axis == 1) {
+                                    val velocity = tracker.calculateVelocity()
+                                    settlePage(origin + total.x, velocity.x, velocity.y, viewWidth)
+                                } else if (slide != 0f) {
+                                    settlePage(origin + total.x, 0f, 0f, viewWidth)
                                 } else {
-                                    slide = 0f
                                     pull = 0f
                                 }
                             } else if (mode == 3) {
@@ -560,6 +602,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                             continue
                         }
                         total = pressed[0].position - start
+                        tracker.addPosition(pressed[0].uptimeMillis, pressed[0].position)
                         if (mode == 0 && total.getDistance() > lockPx) {
                             holdJob?.cancel()
                             mode = 1
@@ -570,8 +613,9 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                                 pan = clampedPan(panOrigin + total, zoom, viewWidth)
                             } else if (axis == 1) {
                                 pull = 0f
-                                val next = if (total.x < 0) neighbor(1) else neighbor(-1)
-                                slide = if (next == null) total.x * 0.28f else total.x
+                                val raw = origin + total.x
+                                val dest = if (raw < 0f) neighbor(1) else neighbor(-1)
+                                slide = if (dest == null) raw * 0.28f else raw
                             } else if (axis == 2 && total.y > 0) {
                                 slide = 0f
                                 pull = total.y
@@ -588,18 +632,42 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
             },
     ) {
         val showVideo = videoUrl != null || (liveUrl != null && liveSurface)
+        Box(Modifier.fillMaxSize().clipToBounds()) {
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            val pageWidth = maxWidth
+            Box(
+                Modifier
+                    .requiredWidth(pageWidth * 3)
+                    .fillMaxHeight()
+                    .offset(x = -pageWidth)
+                    .graphicsLayer { translationX = slide },
+            ) {
+            neighbor(-1)?.let { photo ->
+                NeighborStill(
+                    stills[photo.id] ?: model.thumbnails.images[photo.id],
+                    Modifier.requiredWidth(pageWidth).fillMaxHeight().align(Alignment.CenterStart),
+                )
+            }
+            neighbor(1)?.let { photo ->
+                NeighborStill(
+                    stills[photo.id] ?: model.thumbnails.images[photo.id],
+                    Modifier.requiredWidth(pageWidth).fillMaxHeight().align(Alignment.CenterEnd),
+                )
+            }
         Box(
             Modifier
-                .fillMaxSize()
+                .requiredWidth(pageWidth)
+                .fillMaxHeight()
+                .align(Alignment.Center)
                 .graphicsLayer {
                     scaleX = zoom
                     scaleY = zoom
-                    translationX = pan.x + slide
+                    translationX = pan.x
                     translationY = pan.y + pull
                 },
             contentAlignment = Alignment.Center,
         ) {
-            val bitmap = (if (stillFor == item.id) still else null) ?: model.thumbnails.images[item.id]
+            val bitmap = stills[item.id] ?: model.thumbnails.images[item.id]
             val frameRatio = when {
                 bitmap != null && bitmap.height > 0 -> bitmap.width.toFloat() / bitmap.height
                 player.videoSize.height > 0 -> player.videoSize.width.toFloat() / player.videoSize.height
@@ -685,17 +753,13 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                 }
             }
         }
-        if (item.kind == PhotoKind.Video && videoUrl != null && failure == null && started && !playing && !buffering && !scrubbing) {
-            IconButton(onClick = { playVideo() }, modifier = Modifier.align(Alignment.Center)) {
-                Box(
-                    Modifier.size(68.dp).clip(CircleShape).background(colors.bg.copy(alpha = 0.72f)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(Icons.Filled.PlayArrow, contentDescription = "播放", tint = colors.ink)
-                }
             }
+        }
+        }
+        if (item.kind == PhotoKind.Video && videoUrl != null && failure == null && started && !playing && !buffering && !scrubbing) {
+            VideoCenterPlay(onClick = { playVideo() }, modifier = Modifier.align(Alignment.Center))
         } else if (item.kind == PhotoKind.Video && buffering) {
-            CircularProgressIndicator(Modifier.align(Alignment.Center).size(36.dp), color = colors.ink)
+            VideoCenterBuffering(modifier = Modifier.align(Alignment.Center))
         }
         AnimatedVisibility(
             visible = chrome,
@@ -750,7 +814,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                         else -> {
                             val caption = previewCaption(
                                 item.kind,
-                                stillFor == item.id && still != null,
+                                stills[item.id] != null,
                                 model.thumbnails.images[item.id] != null,
                                 if (imageProgressFor == item.id) imageProgress else null,
                                 if (item.kind == PhotoKind.Live && liveFor == item.id) liveBuffer else null,
@@ -761,35 +825,28 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                         }
                     }
                     if (item.kind == PhotoKind.Video && videoUrl != null && failure == null && status.isEmpty()) {
-                        val span = duration.coerceAtLeast(1f)
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 8.dp)) {
-                            IconButton(onClick = { if (player.isPlaying) player.pause() else playVideo() }) {
-                                Icon(if (playing) PauseIcon else Icons.Filled.PlayArrow, contentDescription = if (playing) "暂停" else "播放", tint = colors.ink)
-                            }
-                            Text(YunCeFormat.videoClock((if (scrubbing) scrub else position) / 1000.0), color = colors.muted, fontSize = 12.sp)
-                            Slider(
-                                value = (if (scrubbing) scrub else position).coerceIn(0f, span),
-                                onValueChange = {
-                                    if (!scrubbing) {
-                                        val length = player.duration
-                                        val atEnd = length > 0 && player.currentPosition >= length - 150
-                                        resumeAfterScrub = player.isPlaying && !atEnd
-                                        player.pause()
-                                        scrubbing = true
-                                    }
-                                    scrub = it
-                                },
-                                onValueChangeFinished = {
-                                    player.seekTo(scrub.toLong())
-                                    scrubbing = false
-                                    if (resumeAfterScrub) player.play()
-                                    resumeAfterScrub = false
-                                },
-                                valueRange = 0f..span,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Text(YunCeFormat.videoClock(duration / 1000.0), color = colors.muted, fontSize = 12.sp)
-                        }
+                        VideoTransport(
+                            playing = playing,
+                            positionMs = if (scrubbing) scrub else position,
+                            durationMs = duration,
+                            enabled = duration > 0f,
+                            onToggle = { if (player.isPlaying) player.pause() else playVideo() },
+                            onScrubStart = {
+                                val length = player.duration
+                                val atEnd = length > 0 && player.currentPosition >= length - 150
+                                resumeAfterScrub = player.isPlaying && !atEnd
+                                player.pause()
+                                scrubbing = true
+                            },
+                            onScrub = { scrub = it },
+                            onScrubEnd = {
+                                player.seekTo(scrub.toLong())
+                                scrubbing = false
+                                if (resumeAfterScrub) player.play()
+                                resumeAfterScrub = false
+                            },
+                            modifier = Modifier.padding(top = 8.dp),
+                        )
                     }
                     Row(
                         Modifier.fillMaxWidth().padding(top = 12.dp),
@@ -838,6 +895,25 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
     }
     if (showInfo) {
         PhotoInfoSheet(item) { showInfo = false }
+    }
+}
+
+private class PagerTurn {
+    var token = 0
+    var job: Job? = null
+}
+
+@Composable
+private fun NeighborStill(bitmap: ImageBitmap?, modifier: Modifier) {
+    Box(modifier, contentAlignment = Alignment.Center) {
+        if (bitmap != null) {
+            androidx.compose.foundation.Image(
+                bitmap,
+                contentDescription = null,
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Fit,
+            )
+        }
     }
 }
 
@@ -919,6 +995,127 @@ private fun clampedPan(proposed: Offset, zoom: Float, width: Float): Offset {
         proposed.x.coerceIn(-limitX, limitX),
         proposed.y.coerceIn(-limitY, limitY),
     )
+}
+
+@Composable
+private fun VideoCenterPlay(onClick: () -> Unit, modifier: Modifier = Modifier) {
+    val colors = palette()
+    Box(
+        modifier
+            .size(68.dp)
+            .clip(CircleShape)
+            .background(colors.bg.copy(alpha = 0.72f))
+            .clickable(role = Role.Button, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            Icons.Filled.PlayArrow,
+            contentDescription = "播放",
+            tint = colors.ink,
+            modifier = Modifier.size(28.dp).offset(x = 2.dp),
+        )
+    }
+}
+
+@Composable
+private fun VideoCenterBuffering(modifier: Modifier = Modifier) {
+    val colors = palette()
+    Box(
+        modifier
+            .size(68.dp)
+            .clip(CircleShape)
+            .background(colors.bg.copy(alpha = 0.72f)),
+        contentAlignment = Alignment.Center,
+    ) {
+        CircularProgressIndicator(
+            modifier = Modifier.size(28.dp),
+            color = colors.ink,
+            strokeWidth = 2.5.dp,
+        )
+    }
+}
+
+@Composable
+private fun VideoTransport(
+    playing: Boolean,
+    positionMs: Float,
+    durationMs: Float,
+    enabled: Boolean,
+    onToggle: () -> Unit,
+    onScrubStart: () -> Unit,
+    onScrub: (Float) -> Unit,
+    onScrubEnd: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = palette()
+    val span = durationMs.coerceAtLeast(1f)
+    var scrubbing by remember { mutableStateOf(false) }
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(
+            Modifier
+                .size(36.dp)
+                .clip(CircleShape)
+                .background(colors.elevated)
+                .clickable(role = Role.Button, onClick = onToggle),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                if (playing) PauseIcon else Icons.Filled.PlayArrow,
+                contentDescription = if (playing) "暂停" else "播放",
+                tint = colors.ink,
+                modifier = Modifier
+                    .size(16.dp)
+                    .then(if (playing) Modifier else Modifier.offset(x = 1.dp)),
+            )
+        }
+        Text(
+            YunCeFormat.videoClock(positionMs / 1000.0),
+            color = colors.muted,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            fontFamily = FontFamily.Monospace,
+            textAlign = TextAlign.End,
+            modifier = Modifier.widthIn(min = 36.dp),
+        )
+        Slider(
+            value = positionMs.coerceIn(0f, span),
+            onValueChange = {
+                if (!scrubbing) {
+                    scrubbing = true
+                    onScrubStart()
+                }
+                onScrub(it)
+            },
+            onValueChangeFinished = {
+                scrubbing = false
+                onScrubEnd()
+            },
+            enabled = enabled,
+            valueRange = 0f..span,
+            modifier = Modifier.weight(1f),
+            colors = SliderDefaults.colors(
+                thumbColor = colors.ink,
+                activeTrackColor = colors.ink,
+                inactiveTrackColor = colors.ink.copy(alpha = 0.22f),
+                disabledThumbColor = colors.ink.copy(alpha = 0.35f),
+                disabledActiveTrackColor = colors.ink.copy(alpha = 0.35f),
+                disabledInactiveTrackColor = colors.ink.copy(alpha = 0.12f),
+            ),
+        )
+        Text(
+            YunCeFormat.videoClock(durationMs / 1000.0),
+            color = colors.muted,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            fontFamily = FontFamily.Monospace,
+            textAlign = TextAlign.Start,
+            modifier = Modifier.widthIn(min = 36.dp),
+        )
+    }
 }
 
 @Composable

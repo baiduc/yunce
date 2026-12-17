@@ -469,7 +469,7 @@ class ApiClient {
         url: String,
         destination: File,
         progress: (Double) -> Unit,
-        active: AtomicReference<Call>? = null,
+        active: AtomicReference<Call?>? = null,
     ): File = attempt {
         if (destination.isFile && destination.length() > 0) {
             progress(1.0)

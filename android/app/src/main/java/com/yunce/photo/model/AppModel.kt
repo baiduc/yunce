@@ -31,6 +31,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -679,9 +680,11 @@ class AppModel(private val app: Application) {
         val base = sessionUrl() ?: throw ApiException.BadUrl()
         val destination = cache.file(photo.id, role.filename(photo))
         return withContext(Dispatchers.IO) {
-            client.download(remoteUrl(photo, role) ?: throw ApiException.BadUrl(), destination) { value ->
-                scope.launch { progress(value) }
-            }
+            client.download(
+                remoteUrl(photo, role) ?: throw ApiException.BadUrl(),
+                destination,
+                { value -> scope.launch { progress(value) } },
+            )
         }
     }
 

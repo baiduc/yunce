@@ -1,5 +1,6 @@
 import CoreLocation
 import MapKit
+import Observation
 import SwiftUI
 import UIKit
 
@@ -8,8 +9,6 @@ struct PhotoDetailView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var currentID: String
-    @State private var still: UIImage?
-    @State private var stillFor: String?
     @State private var liveRemote: URL?
     @State private var liveFor: String?
     @State private var videoURL: URL?
@@ -26,13 +25,14 @@ struct PhotoDetailView: View {
     @State private var showInfo = false
     @State private var confirmDelete = false
     @State private var pull: CGFloat = 0
-    @State private var slide: CGFloat = 0
     @State private var zoom: CGFloat = 1
     @State private var zoomBase: CGFloat = 1
     @State private var pan: CGSize = .zero
     @State private var panOrigin: CGSize = .zero
-    @State private var dragAxis = 0
     @State private var playbackAttempt = 0
+    @State private var stills: [String: UIImage] = [:]
+    @State private var stillOrder: [String] = []
+    @State private var bridge = PagerBridge()
     @State private var chromeVisible = true
     @State private var playback = VideoPlayback()
 
@@ -60,12 +60,32 @@ struct PhotoDetailView: View {
                 Theme.bg.opacity(coverOpacity)
                     .frame(width: fullWidth, height: fullHeight)
                     .offset(x: -bleed.leading, y: -bleed.top)
-                media(width: fullWidth)
-                    .scaleEffect(zoom)
-                    .offset(x: pan.width + slide, y: pan.height)
-                    .frame(width: fullWidth, height: fullHeight)
-                    .clipped()
-                    .offset(x: -bleed.leading, y: -bleed.top + pull)
+                PhotoStrip(
+                    width: fullWidth,
+                    height: fullHeight,
+                    previous: neighbor(-1),
+                    next: neighbor(1),
+                    zoom: zoom,
+                    pan: pan,
+                    zoomed: zoomed,
+                    pageToken: pageToken,
+                    bridge: bridge,
+                    image: { photo in
+                        stills[photo.id] ?? model.thumbnails.images[photo.id]
+                    },
+                    onPull: setPull,
+                    onDismiss: closeByPull,
+                    onZoomPan: { dx, dy, ended in
+                        zoomPan(dx: dx, dy: dy, ended: ended, width: fullWidth)
+                    },
+                    onCommit: commitPage,
+                    onEdge: { direction in
+                        if direction > 0 { Task { await model.loadMore() } }
+                    }
+                ) {
+                    media()
+                }
+                .offset(x: -bleed.leading, y: -bleed.top + pull)
                 VStack(spacing: 0) {
                     topBar
                     Spacer()
@@ -81,8 +101,8 @@ struct PhotoDetailView: View {
             .modifier(StillInspect(
                 enabled: item.kind == .image,
                 onMotionBegan: beginMotion,
-                onMotion: { dx, dy, ended in
-                    applyMotion(dx: dx, dy: dy, ended: ended, width: fullWidth)
+                onMotion: { dx, dy, vx, vy, ended in
+                    bridge.moved(dx, dy, vx, vy, ended)
                 },
                 onPinchBegan: { zoomBase = max(zoom, 1) },
                 onPinch: applyPinch,
@@ -128,8 +148,14 @@ struct PhotoDetailView: View {
     }
 
     private var previewImage: UIImage? {
-        let full = stillFor == item.id ? still : nil
-        return full ?? model.thumbnails.images[item.id]
+        stills[item.id] ?? model.thumbnails.images[item.id]
+    }
+
+    private var pageToken: String {
+        let full = stills[currentID] == nil ? "0" : "1"
+        let thumb = model.thumbnails.images[currentID] == nil ? "0" : "1"
+        let failed = failure == nil ? "0" : "1"
+        return "\(currentID)|\(full)|\(thumb)|\(videoFor ?? "")|\(liveFor ?? "")|\(playbackAttempt)|\(zoomed)|\(failed)"
     }
 
     private var activeLiveURL: URL? {
@@ -143,12 +169,12 @@ struct PhotoDetailView: View {
     }
 
     @ViewBuilder
-    private func media(width: CGFloat) -> some View {
+    private func media() -> some View {
         if let liveRemote = activeLiveURL {
             LiveStreamPlayer(
                 url: liveRemote,
                 still: previewImage,
-                input: viewerInput(reserveBottom: false, width: width),
+                input: viewerInput(reserveBottom: false),
                 onBuffer: { value in
                     guard liveBufferFor == currentID else { return }
                     liveBuffer = value >= 1 ? nil : value
@@ -164,7 +190,7 @@ struct PhotoDetailView: View {
                 url: videoURL,
                 attempt: playbackAttempt,
                 poster: model.thumbnails.images[item.id],
-                input: viewerInput(reserveBottom: false, width: width),
+                input: viewerInput(reserveBottom: false),
                 playback: playback,
                 onFailure: { message in
                     failure = message
@@ -193,15 +219,15 @@ struct PhotoDetailView: View {
         }
     }
 
-    private func viewerInput(reserveBottom: Bool, width: CGFloat) -> ViewerInput {
+    private func viewerInput(reserveBottom: Bool) -> ViewerInput {
         ViewerInput(
             zoomed: zoomed,
             reserveBottom: reserveBottom,
             onTap: toggleChrome,
             onDoubleTap: toggleZoom,
             onMotionBegan: beginMotion,
-            onMotion: { dx, dy, ended in
-                applyMotion(dx: dx, dy: dy, ended: ended, width: width)
+            onMotion: { dx, dy, vx, vy, ended in
+                bridge.moved(dx, dy, vx, vy, ended)
             },
             onPinchBegan: { zoomBase = max(zoom, 1) },
             onPinch: applyPinch,
@@ -211,7 +237,31 @@ struct PhotoDetailView: View {
 
     private func beginMotion() {
         panOrigin = pan
-        dragAxis = 0
+        bridge.began()
+    }
+
+    private func setPull(_ value: CGFloat, animated: Bool) {
+        if animated {
+            withAnimation(.easeOut(duration: 0.22)) { pull = value }
+        } else {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { pull = value }
+        }
+    }
+
+    private func zoomPan(dx: CGFloat, dy: CGFloat, ended: Bool, width: CGFloat) {
+        pan = clamped(CGSize(width: panOrigin.width + dx, height: panOrigin.height + dy), width: width)
+        if ended { panOrigin = pan }
+    }
+
+    private func commitPage(_ next: CloudPhoto) {
+        zoom = 1
+        zoomBase = 1
+        pan = .zero
+        panOrigin = .zero
+        pull = 0
+        currentID = next.id
     }
 
     private func applyPinch(_ scale: CGFloat) {
@@ -248,45 +298,6 @@ struct PhotoDetailView: View {
         }
     }
 
-    private func applyMotion(dx: CGFloat, dy: CGFloat, ended: Bool, width: CGFloat) {
-        if zoomed {
-            let proposed = CGSize(width: panOrigin.width + dx, height: panOrigin.height + dy)
-            pan = clamped(proposed, width: width)
-            if ended {
-                panOrigin = pan
-            }
-            return
-        }
-        if !ended {
-            if dragAxis == 0, abs(dx) > 12 || abs(dy) > 12 {
-                dragAxis = abs(dx) > abs(dy) ? 1 : 2
-            }
-            if dragAxis == 1 {
-                pull = 0
-                let direction = dx < 0 ? 1 : -1
-                slide = neighbor(direction) == nil ? dx * 0.28 : dx
-            } else if dragAxis == 2, dy > 0 {
-                slide = 0
-                pull = dy
-            }
-            return
-        }
-        let axis = dragAxis
-        dragAxis = 0
-        if axis == 2, dy > 120, dy > abs(dx) {
-            closeByPull()
-            return
-        }
-        if axis == 1, abs(dx) > 64, abs(dx) > abs(dy) {
-            turnPage(dx < 0 ? 1 : -1, width: width)
-            return
-        }
-        withAnimation(.spring(duration: 0.28)) {
-            pull = 0
-            slide = 0
-        }
-    }
-
     private func clamped(_ proposed: CGSize, width: CGFloat) -> CGSize {
         let limitX = max(0, (zoom - 1) * width / 2)
         let limitY = max(0, (zoom - 1) * width * 1.4 / 2)
@@ -301,28 +312,6 @@ struct PhotoDetailView: View {
         let next = index + direction
         guard model.photos.indices.contains(next) else { return nil }
         return model.photos[next]
-    }
-
-    private func turnPage(_ direction: Int, width: CGFloat) {
-        guard let next = neighbor(direction) else {
-            if direction > 0 { Task { await model.loadMore() } }
-            withAnimation(.spring(duration: 0.28)) { slide = 0; pull = 0 }
-            return
-        }
-        let distance = max(width, 1)
-        withAnimation(.easeOut(duration: 0.16)) {
-            slide = direction > 0 ? -distance : distance
-            pull = 0
-        }
-        Task {
-            try? await Task.sleep(for: .milliseconds(150))
-            slide = 0
-            zoom = 1
-            zoomBase = 1
-            pan = .zero
-            panOrigin = .zero
-            currentID = next.id
-        }
     }
 
     private var topBar: some View {
@@ -524,7 +513,7 @@ struct PhotoDetailView: View {
 
     private var previewCaption: String? {
         guard item.kind == .image || item.kind == .live else { return nil }
-        let originalShown = stillFor == item.id && still != nil
+        let originalShown = stills[item.id] != nil
         let thumbShown = !originalShown && model.thumbnails.images[item.id] != nil
         let liveLoading = item.kind == .live && liveBufferFor == item.id && liveBuffer != nil
         var parts: [String] = []
@@ -558,6 +547,8 @@ struct PhotoDetailView: View {
         liveBuffer = nil
         let subject = item
         model.loadThumb(subject.id)
+        if let previous = neighbor(-1) { model.loadThumb(previous.id) }
+        if let next = neighbor(1) { model.loadThumb(next.id) }
         switch subject.kind {
         case .video:
             playbackAttempt += 1
@@ -603,8 +594,7 @@ struct PhotoDetailView: View {
             let image = await decodedStill(at: url.path)
             guard currentID == subject.id else { return }
             if let image {
-                still = image
-                stillFor = subject.id
+                rememberStill(subject.id, image)
             }
             if imageProgressFor == subject.id {
                 imageProgress = nil
@@ -614,6 +604,16 @@ struct PhotoDetailView: View {
         } catch {
             failure = error.localizedDescription
             status = ""
+        }
+    }
+
+    private func rememberStill(_ id: String, _ image: UIImage) {
+        stills[id] = image
+        stillOrder.removeAll { $0 == id }
+        stillOrder.append(id)
+        while stillOrder.count > 3 {
+            let dropped = stillOrder.removeFirst()
+            stills.removeValue(forKey: dropped)
         }
     }
 
@@ -801,10 +801,208 @@ private struct InfoRow: ViewModifier {
     }
 }
 
+private final class PagerBridge {
+    var began: () -> Void = {}
+    var moved: (CGFloat, CGFloat, CGFloat, CGFloat, Bool) -> Void = { _, _, _, _, _ in }
+}
+
+private struct StripContext {
+    var previous: CloudPhoto?
+    var next: CloudPhoto?
+    var zoomed: Bool
+    var onPull: (CGFloat, Bool) -> Void
+    var onDismiss: () -> Void
+    var onZoomPan: (CGFloat, CGFloat, Bool) -> Void
+    var onCommit: (CloudPhoto) -> Void
+    var onEdge: (Int) -> Void
+}
+
+@MainActor
+@Observable
+private final class StripMotion {
+    var slide: CGFloat = 0
+    private var axis = 0
+    private var origin: CGFloat = 0
+    private var generation = 0
+
+    func begin() {
+        generation += 1
+        axis = 0
+        origin = slide
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { slide = origin }
+    }
+
+    func moved(dx: CGFloat, dy: CGFloat, vx: CGFloat, vy: CGFloat, ended: Bool, width: CGFloat, context: StripContext) {
+        if context.zoomed {
+            context.onZoomPan(dx, dy, ended)
+            return
+        }
+        if !ended {
+            if axis == 0, abs(dx) > 12 || abs(dy) > 12 {
+                axis = abs(dx) > abs(dy) ? 1 : 2
+            }
+            if axis == 1 {
+                context.onPull(0, false)
+                track(resisted(origin + dx, context: context))
+            } else if axis == 2, dy > 0 {
+                track(0)
+                context.onPull(dy, false)
+            }
+            return
+        }
+        let locked = axis
+        axis = 0
+        let raw = origin + dx
+        if locked == 2 {
+            if dy > 120, dy > abs(dx) {
+                context.onDismiss()
+                return
+            }
+            withAnimation(.easeOut(duration: 0.22)) { slide = 0 }
+            context.onPull(0, true)
+            return
+        }
+        if locked == 1 || abs(raw) > 0.5 {
+            settle(raw: raw, vx: vx, vy: vy, width: width, context: context)
+            return
+        }
+        withAnimation(.easeOut(duration: 0.22)) { slide = 0 }
+        context.onPull(0, true)
+    }
+
+    private func resisted(_ raw: CGFloat, context: StripContext) -> CGFloat {
+        if raw < 0, context.next == nil { return raw * 0.28 }
+        if raw > 0, context.previous == nil { return raw * 0.28 }
+        return raw
+    }
+
+    private func track(_ value: CGFloat) {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { slide = value }
+    }
+
+    private func settle(raw: CGFloat, vx: CGFloat, vy: CGFloat, width: CGFloat, context: StripContext) {
+        let flick = abs(vx) > 900 && abs(vx) > abs(vy)
+        let far = abs(raw) > width * 0.22
+        let direction = (flick ? vx : raw) < 0 ? 1 : -1
+        let targetPhoto = (flick || far) ? (direction > 0 ? context.next : context.previous) : nil
+        guard let targetPhoto else {
+            if flick || far, direction > 0 { context.onEdge(direction) }
+            withAnimation(.easeOut(duration: 0.22)) { slide = 0 }
+            origin = 0
+            return
+        }
+        generation += 1
+        let token = generation
+        let target = direction > 0 ? -width : width
+        withAnimation(.easeOut(duration: 0.22), completionCriteria: .logicallyComplete) {
+            slide = target
+        } completion: {
+            guard token == generation else { return }
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                slide = 0
+                origin = 0
+                context.onCommit(targetPhoto)
+            }
+        }
+    }
+}
+
+private struct PhotoStrip<Page: View>: View {
+    var width: CGFloat
+    var height: CGFloat
+    var previous: CloudPhoto?
+    var next: CloudPhoto?
+    var zoom: CGFloat
+    var pan: CGSize
+    var zoomed: Bool
+    var pageToken: String
+    var bridge: PagerBridge
+    var image: (CloudPhoto) -> UIImage?
+    var onPull: (CGFloat, Bool) -> Void
+    var onDismiss: () -> Void
+    var onZoomPan: (CGFloat, CGFloat, Bool) -> Void
+    var onCommit: (CloudPhoto) -> Void
+    var onEdge: (Int) -> Void
+    @ViewBuilder var page: () -> Page
+    @State private var motion = StripMotion()
+
+    var body: some View {
+        let pageWidth = max(width, 1)
+        let _ = bind(pageWidth)
+        strip(pageWidth: pageWidth)
+    }
+
+    private func bind(_ pageWidth: CGFloat) -> EmptyView {
+        let context = StripContext(
+            previous: previous,
+            next: next,
+            zoomed: zoomed,
+            onPull: onPull,
+            onDismiss: onDismiss,
+            onZoomPan: onZoomPan,
+            onCommit: onCommit,
+            onEdge: onEdge
+        )
+        let motion = motion
+        bridge.began = { motion.begin() }
+        bridge.moved = { dx, dy, vx, vy, ended in
+            motion.moved(dx: dx, dy: dy, vx: vx, vy: vy, ended: ended, width: pageWidth, context: context)
+        }
+        return EmptyView()
+    }
+
+    private func strip(pageWidth: CGFloat) -> some View {
+        HStack(spacing: 0) {
+            slot(previous, width: pageWidth)
+            FrozenPage(token: pageToken, content: page())
+                .equatable()
+                .scaleEffect(zoom)
+                .offset(x: pan.width, y: pan.height)
+                .frame(width: pageWidth, height: height)
+                .clipped()
+            slot(next, width: pageWidth)
+        }
+        .frame(width: pageWidth * 3, height: height, alignment: .leading)
+        .offset(x: motion.slide - pageWidth)
+        .frame(width: pageWidth, height: height, alignment: .leading)
+        .clipped()
+    }
+
+    private func slot(_ photo: CloudPhoto?, width: CGFloat) -> some View {
+        Color.clear
+            .frame(width: width, height: height)
+            .overlay {
+                if let photo, let uiImage = image(photo) {
+                    Image(uiImage: uiImage)
+                        .resizable()
+                        .scaledToFit()
+                }
+            }
+            .clipped()
+    }
+}
+
+private struct FrozenPage<Content: View>: View, Equatable {
+    var token: String
+    var content: Content
+
+    static func == (lhs: FrozenPage<Content>, rhs: FrozenPage<Content>) -> Bool {
+        lhs.token == rhs.token
+    }
+
+    var body: some View { content }
+}
+
 private struct StillInspect: ViewModifier {
     var enabled: Bool
     var onMotionBegan: () -> Void
-    var onMotion: (CGFloat, CGFloat, Bool) -> Void
+    var onMotion: (CGFloat, CGFloat, CGFloat, CGFloat, Bool) -> Void
     var onPinchBegan: () -> Void
     var onPinch: (CGFloat) -> Void
     var onPinchEnded: () -> Void
@@ -828,11 +1026,11 @@ private struct StillInspect: ViewModifier {
                     dragging = true
                     onMotionBegan()
                 }
-                onMotion(value.translation.width, value.translation.height, false)
+                onMotion(value.translation.width, value.translation.height, value.velocity.width, value.velocity.height, false)
             }
             .onEnded { value in
                 dragging = false
-                onMotion(value.translation.width, value.translation.height, true)
+                onMotion(value.translation.width, value.translation.height, value.velocity.width, value.velocity.height, true)
             }
     }
 

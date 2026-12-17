@@ -10,7 +10,7 @@ struct ViewerInput {
     var onTap: () -> Void = {}
     var onDoubleTap: () -> Void = {}
     var onMotionBegan: () -> Void = {}
-    var onMotion: (CGFloat, CGFloat, Bool) -> Void = { _, _, _ in }
+    var onMotion: (CGFloat, CGFloat, CGFloat, CGFloat, Bool) -> Void = { _, _, _, _, _ in }
     var onPinchBegan: () -> Void = {}
     var onPinch: (CGFloat) -> Void = { _ in }
     var onPinchEnded: () -> Void = {}
@@ -103,15 +103,16 @@ struct LivePhotoPlayer: UIViewRepresentable {
 
         @objc func panned(_ pan: UIPanGestureRecognizer) {
             let point = pan.location(in: nil)
+            let velocity = pan.velocity(in: nil)
             switch pan.state {
             case .began:
                 startPoint = point
                 suppressNextTap = true
                 input.onMotionBegan()
             case .changed:
-                input.onMotion(point.x - startPoint.x, point.y - startPoint.y, false)
+                input.onMotion(point.x - startPoint.x, point.y - startPoint.y, velocity.x, velocity.y, false)
             case .ended, .cancelled, .failed:
-                input.onMotion(point.x - startPoint.x, point.y - startPoint.y, true)
+                input.onMotion(point.x - startPoint.x, point.y - startPoint.y, velocity.x, velocity.y, true)
             default:
                 break
             }
@@ -600,14 +601,15 @@ struct StreamingVideoPlayer: UIViewRepresentable {
 
         @objc private func panned(_ pan: UIPanGestureRecognizer) {
             let point = pan.location(in: nil)
+            let velocity = pan.velocity(in: nil)
             switch pan.state {
             case .began:
                 startPoint = point
                 parent.input.onMotionBegan()
             case .changed:
-                parent.input.onMotion(point.x - startPoint.x, point.y - startPoint.y, false)
+                parent.input.onMotion(point.x - startPoint.x, point.y - startPoint.y, velocity.x, velocity.y, false)
             case .ended, .cancelled, .failed:
-                parent.input.onMotion(point.x - startPoint.x, point.y - startPoint.y, true)
+                parent.input.onMotion(point.x - startPoint.x, point.y - startPoint.y, velocity.x, velocity.y, true)
             default:
                 break
             }
@@ -898,14 +900,15 @@ struct LiveStreamPlayer: UIViewRepresentable {
 
         @objc private func panned(_ pan: UIPanGestureRecognizer) {
             let point = pan.location(in: nil)
+            let velocity = pan.velocity(in: nil)
             switch pan.state {
             case .began:
                 startPoint = point
                 parent.input.onMotionBegan()
             case .changed:
-                parent.input.onMotion(point.x - startPoint.x, point.y - startPoint.y, false)
+                parent.input.onMotion(point.x - startPoint.x, point.y - startPoint.y, velocity.x, velocity.y, false)
             case .ended, .cancelled, .failed:
-                parent.input.onMotion(point.x - startPoint.x, point.y - startPoint.y, true)
+                parent.input.onMotion(point.x - startPoint.x, point.y - startPoint.y, velocity.x, velocity.y, true)
             default:
                 break
             }
