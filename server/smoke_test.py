@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
+from concurrent.futures import ThreadPoolExecutor
 import os
 import shutil
 import sys
@@ -74,6 +76,141 @@ def check_upload_resume(client, yunce) -> None:
     photo_id = done.json()["id"]
     assert client.get(f"/v1/photos/{photo_id}/video").content == body
     assert client.delete(f"/v1/photos/{photo_id}").status_code == 204
+
+
+def check_storage(client, yunce, root: Path) -> None:
+    def send(session, role, data, start=0, total=None):
+        length = total or len(data)
+        return client.put(
+            f"/v1/uploads/{session}/{role}", content=data,
+            headers={"Content-Range": f"bytes {start}-{start + len(data) - 1}/{length}"},
+        )
+
+    def begin(session, parts, digest):
+        spec = {"id": session, "sha256": digest, **{k: len(v) for k, v in parts.items()}}
+        result = client.post("/v1/uploads", json=spec)
+        assert result.status_code == 200, result.text
+        for role, part in parts.items():
+            assert send(session, role, part).status_code == 200
+
+    def finish(session):
+        return client.post(f"/v1/uploads/{session}/complete", json={
+            "kind": "live", "image_filename": "thumbnail.jpg", "video_filename": "recording.mp4",
+            "video_type": "video/mp4",
+        })
+
+    image = b"original" * 4096
+    video = bytes(range(256)) * 4200
+    thumb = b"RIFF0000WEBP-preview"
+    parts = {"image": image, "video": video, "thumbnail": thumb}
+    digest = yunce.content_digest("live", image, video)
+    base = client.get("/v1/photos").json()
+    blobs = root / "blobs" / "local"
+    existing = set(blobs.iterdir())
+
+    # 同长度内容变更必须拒绝恢复；校验失败不得出现归档记录。
+    begin("bad-content", parts, "0" * 64)
+    assert finish("bad-content").status_code == 409
+    assert client.get("/v1/photos").json()["total"] == base["total"]
+    assert set(blobs.iterdir()) == existing
+    assert client.delete("/v1/uploads/bad-content").status_code == 204
+    spec = {"id": "same-size", "video": 8, "sha256": yunce.content_digest("video", video=b"AAAABBBB")}
+    assert client.post("/v1/uploads", json=spec).status_code == 200
+    assert send("same-size", "video", b"AAAA", total=8).status_code == 200
+    other = dict(spec, sha256=yunce.content_digest("video", video=b"CCCCDDDD"))
+    assert client.post("/v1/uploads", json=other).status_code == 409
+    assert client.post("/v1/uploads", json=spec).json()["video"] == 4
+    assert client.delete("/v1/uploads/same-size").status_code == 204
+
+    # 并发确认只留下完整的一份原片。
+    begin("parallel-a", parts, digest)
+    begin("parallel-b", parts, digest)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(finish, ("parallel-a", "parallel-b")))
+    assert sorted(r.status_code for r in results) == [200, 201]
+    assert {r.json()["deduped"] for r in results} == {True, False}
+    assert len(set(blobs.iterdir()) - existing) == 1
+    photo = results[0].json()
+    assert photo["id"] == results[1].json()["id"] and photo["has_thumbnail"]
+    endpoint = "/v1/photos/" + photo["id"]
+    assert client.get(endpoint + "/image").content == image
+    preview = client.get(endpoint + "/thumbnail")
+    assert preview.content == thumb and preview.headers["content-type"] == "image/webp"
+    for offset in (0, 1024 * 1024):
+        r = client.get(endpoint + "/video", headers={"Range": f"bytes={offset}-{offset + 1048575}"})
+        assert r.status_code == 206
+        assert r.content == video[offset:offset + 1048576]
+        assert r.headers["content-range"] == f"bytes {offset}-{offset+len(r.content)-1}/{len(video)}"
+
+    # 模拟配套视频丢失，修复后原 ID 保持有效，统计不能增加。
+    movie = root / yunce.owned_photo(photo["id"])["video_path"]
+    movie.unlink()
+    assert client.post("/v1/photos/digest", json={"sha256": digest}).status_code == 404
+    begin("fix-movie", parts, digest)
+    with patch.object(yunce.os, "link", side_effect=OSError("no hard links")):
+        fixed = finish("fix-movie")
+    assert fixed.status_code == 200 and fixed.json()["id"] == photo["id"]
+    assert client.get(endpoint + "/video").content == video
+    after = client.get("/v1/photos").json()
+    assert after["total"] == base["total"] + 1 and after["live_count"] == base["live_count"] + 1
+    assert len(set(blobs.iterdir()) - existing) == 1
+    assert client.delete(endpoint).status_code == 204
+    assert set(blobs.iterdir()) == existing
+    assert client.get("/v1/photos").json() == base
+
+    # 旧版 multipart 接口和没有预览的小图。
+    def small():
+        return client.post("/v1/photos", data={"kind": "image"},
+                           files={"image": ("thumbnail.jpg", image, "image/jpeg")})
+    original = small().json()
+    assert original["has_thumbnail"] is False
+    url = "/v1/photos/" + original["id"]
+    path = root / yunce.owned_photo(original["id"])["image_path"]
+    path.write_bytes(b"cut")
+    assert small().json()["id"] == original["id"]
+    assert client.get(url + "/image").content == image
+    (root / yunce.owned_photo(original["id"])["image_path"]).unlink()
+    assert client.delete(url).status_code == 204
+
+    # 过期清理跳过活跃的、刚续传的和正在确认的任务。
+    for name in ("expired-test", "writing-test", "finishing-test", "recent-test"):
+        assert client.post("/v1/uploads", json=dict(spec, id=name)).is_success
+        path = root / "uploads" / name / "meta.json"
+        os.utime(path, (1, 1))
+    client.post("/v1/uploads", json=dict(spec, id="recent-test"))
+    yunce.upload_busy.add(("writing-test", "video"))
+    yunce.finishing.add("finishing-test")
+    try:
+        yunce.sweep_uploads()
+        assert not (root / "uploads" / "expired-test").exists()
+        for name in ("writing-test", "finishing-test", "recent-test"):
+            assert (root / "uploads" / name / "meta.json").is_file()
+    finally:
+        yunce.upload_busy.discard(("writing-test", "video"))
+        yunce.finishing.discard("finishing-test")
+
+
+def check_pagination(client, yunce) -> None:
+    # 秒级时间相同的记录跨越多个页面，验证复合游标和统计触发器。
+    before = client.get("/v1/photos").json()
+    with yunce.db_lock, yunce.db():
+        yunce.db().executemany("""
+            INSERT INTO photos(id,user_id,kind,created_at,sort_at,byte_size,sha256)
+            VALUES (?, 'local', 'video', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z', 1, ?)
+        """, [(f"page-{i:04d}", f"page-{i}") for i in range(211)])
+    seen = []
+    params = {"kind": "video", "limit": 40}
+    while True:
+        page = client.get("/v1/photos", params=params).json()
+        assert page["total"] == before["total"] + 211 and page["live_count"] == before["live_count"]
+        seen.extend(item["id"] for item in page["items"])
+        if not page["next_before"]:
+            break
+        params["before"] = page["next_before"]
+    assert seen == [f"page-{i:04d}" for i in reversed(range(211))]
+    with yunce.db_lock, yunce.db():
+        yunce.db().execute("DELETE FROM photos WHERE id LIKE 'page-%'")
+    assert client.get("/v1/photos").json() == before
 
 
 def main() -> None:
@@ -248,11 +385,14 @@ def main() -> None:
             assert client.get("/v1/photos").json()["live_count"] == 0
 
             check_upload_resume(client, yunce)
+            check_storage(client, yunce, Path(temp))
+            check_pagination(client, yunce)
             blobs = Path(temp) / "blobs"
             for path in blobs.rglob("*"):
                 assert path.resolve().is_relative_to((Path(temp) / "blobs").resolve())
     finally:
         yunce.close_db()
+        logging.shutdown()
         remove_tree(temp)
     print("云册服务器测试通过")
 

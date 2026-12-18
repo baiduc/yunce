@@ -46,8 +46,10 @@ struct SettingsView: View {
                             .font(.subheadline)
                             .foregroundStyle(Theme.ink)
                         Button("清除缓存") {
-                            model.clearCache()
-                            cacheText = model.cacheSizeText()
+                            Task {
+                                await model.clearCache()
+                                cacheText = await model.cacheSizeText()
+                            }
                         }
                         .foregroundStyle(Theme.ink)
                     }
@@ -79,7 +81,7 @@ struct SettingsView: View {
             }
         }
         .task {
-            cacheText = model.cacheSizeText()
+            cacheText = await model.cacheSizeText()
         }
     }
 

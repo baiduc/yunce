@@ -20,6 +20,7 @@ struct UploadQueueView: View {
                     } else {
                         ForEach(model.uploads) { job in
                             taskRow(job)
+                                .task(id: job.id) { await model.resolveTitle(job) }
                         }
                     }
                     logSection
@@ -184,11 +185,11 @@ struct UploadQueueView: View {
     }
 
     private var failedCount: Int {
-        model.uploads.filter { $0.error != nil }.count
+        model.failedCount
     }
 
     private var combinedSpeed: String {
-        let running = model.uploads.filter { model.isRunning($0.id) }
+        let running = model.runningJobs
         let rate = running.reduce(0) { $0 + $1.speedBytes }
         if rate > 1 { return YunCeFormat.speed(rate) }
         if running.contains(where: { $0.phase == "正在上传" && !$0.speedText.isEmpty }) {

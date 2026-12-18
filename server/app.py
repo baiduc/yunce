@@ -10,6 +10,7 @@ import asyncio
 import hashlib
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import math
 import os
 import queue
@@ -38,7 +39,8 @@ db_lock = threading.Lock()
 upload_lock = threading.Lock()
 upload_busy: set[tuple[str, str]] = set()
 conn: sqlite3.Connection | None = None
-MAX_BYTES = 4 * 1024 * 1024 * 1024
+finishing: set[str] = set()
+MAX_BYTES = 64 * 1024 * 1024 * 1024
 COMMIT_EVERY = 4 * 1024 * 1024
 UPLOAD_IDLE_SECONDS = 30
 UPLOAD_ROLES = ("image", "video", "thumbnail")
@@ -86,6 +88,7 @@ CREATE TABLE IF NOT EXISTS photos (
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS photos_user_sha ON photos(user_id, sha256);
+CREATE INDEX IF NOT EXISTS photos_user_kind_sort ON photos(user_id, kind, sort_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS photos_user_sort ON photos(user_id, sort_at DESC, id DESC);
 """
 
@@ -105,6 +108,7 @@ class PhotoOut(BaseModel):
     video_type: str | None
     has_image: bool
     has_video: bool
+    has_thumbnail: bool
     content_id: str | None
     deduped: bool = False
     latitude: float | None = None
@@ -139,7 +143,7 @@ def configure_logging() -> None:
     root = data_root()
     root.mkdir(parents=True, exist_ok=True)
     formatter = logging.Formatter("%(asctime)s %(message)s", datefmt="%H:%M:%S")
-    file_handler = logging.FileHandler(root / "yunce.log", encoding="utf-8")
+    file_handler = RotatingFileHandler(root / "yunce.log", maxBytes=4 * 1024 * 1024, backupCount=3, encoding="utf-8")
     file_handler.setFormatter(formatter)
     stream_handler = logging.StreamHandler()
     stream_handler.setFormatter(formatter)
@@ -202,6 +206,16 @@ def init_db() -> None:
     conn = connection
     ensure_columns()
     ensure_local_user()
+    # 单连接的临时汇总表随写事务提交或回滚，重启时从实际记录重建。
+    connection.executescript("""
+        CREATE TEMP TABLE counts AS
+            SELECT count(*) AS total, count(*) FILTER (WHERE kind='live') AS live
+            FROM photos WHERE user_id='local';
+        CREATE TEMP TRIGGER count_insert AFTER INSERT ON photos WHEN new.user_id='local'
+        BEGIN UPDATE counts SET total=total+1, live=live+(new.kind='live'); END;
+        CREATE TEMP TRIGGER count_delete AFTER DELETE ON photos WHEN old.user_id='local'
+        BEGIN UPDATE counts SET total=total-1, live=live-(old.kind='live'); END;
+    """)
 
 
 def ensure_columns() -> None:
@@ -325,6 +339,7 @@ def photo_out(row: sqlite3.Row, deduped: bool = False) -> PhotoOut:
         video_type=row["video_type"],
         has_image=bool(row["image_path"]),
         has_video=bool(row["video_path"]),
+        has_thumbnail=bool(row["thumb_path"]),
         content_id=row["content_id"],
         deduped=deduped,
         latitude=row["latitude"],
@@ -376,26 +391,25 @@ def ensure_local_user() -> None:
 async def spool(upload: UploadFile | None, dest: Path, hasher, label: str) -> int:
     if upload is None:
         return 0
-    size = 0
-    try:
-        dest.parent.mkdir(parents=True, exist_ok=True)
+
+    def transfer() -> int:
+        size = 0
         with dest.open("wb") as handle:
-            while True:
-                chunk = await upload.read(1024 * 1024)
-                if not chunk:
-                    break
+            while chunk := upload.file.read(1024 * 1024):
                 size += len(chunk)
                 if size > MAX_BYTES:
-                    raise HTTPException(413, f"{label}超过 4GB，已取消")
+                    raise HTTPException(413, f"{label}超过 64GB，已取消")
                 handle.write(chunk)
                 if hasher is not None:
                     hasher.update(chunk)
+        if size == 0:
+            dest.unlink(missing_ok=True)
+        return size
+
+    try:
+        return await asyncio.to_thread(transfer)
     finally:
         await upload.close()
-    if size == 0:
-        dest.unlink(missing_ok=True)
-        return 0
-    return size
 
 
 def usable_ipv4(ip: str) -> bool:
@@ -585,8 +599,13 @@ async def lifespan(_app: FastAPI):
         pass
     init_db()
     print_banner()
-    yield
-    close_db()
+    maintenance = asyncio.create_task(maintain_uploads())
+    try:
+        yield
+    finally:
+        maintenance.cancel()
+        await asyncio.gather(maintenance, return_exceptions=True)
+        close_db()
 
 
 app = FastAPI(title="云册", lifespan=lifespan)
@@ -702,8 +721,8 @@ def list_photos(
         clauses.append("kind = ?")
         args.append(kind)
     if cursor:
-        clauses.append("(sort_at < ? OR (sort_at = ? AND id < ?))")
-        args.extend([cursor[0], cursor[0], cursor[1]])
+        clauses.append("(sort_at, id) < (?, ?)")
+        args.extend(cursor)
     query = f"""
         SELECT * FROM photos
         WHERE {' AND '.join(clauses)}
@@ -713,11 +732,7 @@ def list_photos(
     args.append(limit + 1)
     with db_lock:
         rows = db().execute(query, args).fetchall()
-        total = db().execute("SELECT COUNT(*) AS n FROM photos WHERE user_id = ?", (LOCAL_USER_ID,)).fetchone()["n"]
-        live_count = db().execute(
-            "SELECT COUNT(*) AS n FROM photos WHERE user_id = ? AND kind = 'live'",
-            (LOCAL_USER_ID,),
-        ).fetchone()["n"]
+        total, live_count = db().execute("SELECT total, live FROM counts").fetchone()
     extra = len(rows) > limit
     visible = rows[:limit]
     next_before = None
@@ -749,14 +764,15 @@ def find_digest(body: DigestQuery):
             "SELECT * FROM photos WHERE user_id = ? AND sha256 = ?",
             (LOCAL_USER_ID, digest),
         ).fetchone()
-        if existing is None:
-            raise HTTPException(404, "云册里还没有这份文件")
+        if existing is None or not intact(existing):
+            raise HTTPException(404, "云册里还没有完整的原片")
         existing = remember_coordinates(existing, latitude, longitude)
     return photo_out(existing, deduped=True)
 
 
 class UploadOpen(BaseModel):
     id: str
+    sha256: str | None = None
     image: int = 0
     video: int = 0
     thumbnail: int = 0
@@ -853,24 +869,35 @@ def sync_file(path: Path) -> None:
         os.close(fd)
 
 
-def unseal_upload(folder: Path) -> None:
-    meta_path = folder / "meta.json"
-    if not meta_path.exists():
-        return
-    with upload_lock:
-        if not meta_path.exists():
-            return
-        meta = read_upload_meta(folder)
-        if not meta.get("sealed"):
-            return
-        meta.pop("sealed", None)
-        write_upload_meta(folder, meta)
+def sweep_uploads() -> None:
+    # 仅清理协议创建的过期临时分片，保留未知文件和活跃会话。
+    cutoff = time.time() - 7 * 86400
+    for folder in upload_root().iterdir():
+        if not UPLOAD_ID.fullmatch(folder.name) or folder.is_symlink() or not folder.is_dir():
+            continue
+        try:
+            with upload_lock:
+                if folder.name in finishing or any(key[0] == folder.name for key in upload_busy):
+                    continue
+                if (folder / "meta.json").stat().st_mtime >= cutoff:
+                    continue
+                if "expected" not in read_upload_meta(folder):
+                    continue
+                for role in UPLOAD_ROLES:
+                    upload_part(folder, role).unlink(missing_ok=True)
+                (folder / "meta.json").unlink()
+                folder.rmdir()
+        except (OSError, ValueError):
+            continue
 
 
-def log_step(upload_id: str, label: str, action) -> None:
-    started = time.perf_counter()
-    action()
-    log.info("上传 %s %s %.1f 秒", upload_id[:8], label, time.perf_counter() - started)
+async def maintain_uploads() -> None:
+    while True:
+        try:
+            await asyncio.to_thread(sweep_uploads)
+        except OSError:
+            log.exception("清理过期临时上传时出错")
+        await asyncio.sleep(86400)
 
 
 def commit_received(folder: Path, meta: dict, role: str, size: int) -> None:
@@ -900,17 +927,26 @@ def open_upload(body: UploadOpen):
     for size in sizes.values():
         if size < 0 or size > MAX_BYTES:
             raise HTTPException(413, "文件太大")
+    digest = body.sha256
+    if digest is not None and not re.fullmatch("[0-9a-f]{64}", digest):
+        raise HTTPException(400, "指纹不正确")
     folder = upload_root() / upload_id
     with upload_lock:
+        if upload_id in finishing:
+            raise HTTPException(503, "正在保存，请稍后再试")
         if (folder / "meta.json").exists():
             meta = read_upload_meta(folder)
             expected = {role: int(meta["expected"][role]) for role in UPLOAD_ROLES}
-            if expected != sizes:
-                raise HTTPException(409, "长度和已有会话不一致")
+            if expected != sizes or meta.get("sha256") != digest:
+                raise HTTPException(409, "文件与已有会话不一致")
+            if meta.pop("sealed", None):
+                write_upload_meta(folder, meta)
+            else:
+                (folder / "meta.json").touch()
             received = {role: noted_length(folder, meta, upload_id, role) for role in UPLOAD_ROLES}
         else:
             folder.mkdir(parents=True, exist_ok=True)
-            meta = {"expected": sizes, "received": {role: 0 for role in UPLOAD_ROLES}}
+            meta = {"sha256": digest, "expected": sizes, "received": {role: 0 for role in UPLOAD_ROLES}}
             write_upload_meta(folder, meta)
             received = {role: 0 for role in UPLOAD_ROLES}
     return {"id": upload_id, "image": received["image"], "video": received["video"], "thumbnail": received["thumbnail"]}
@@ -950,7 +986,7 @@ async def append_upload(upload_id: str, role: str, request: Request):
         have = noted_length(folder, meta, upload_id, role)
         if start + length <= have:
             return {"received": have}
-        if start != have or meta.get("sealed") or key in upload_busy:
+        if start != have or upload_id in finishing or key in upload_busy:
             return offset_conflict(have)
         upload_busy.add(key)
         committed = have
@@ -962,7 +998,11 @@ async def append_upload(upload_id: str, role: str, request: Request):
     got = 0
     committed_ref = [committed]
     written_ref = [0]
-    block_queue: queue.Queue[bytes | None] = queue.Queue(maxsize=128)
+    # 磁盘落后时只保留有限数量的网络块。消费端腾出空间就唤醒接收端。
+    block_queue: queue.Queue[bytes | None] = queue.Queue(maxsize=32)
+    loop = asyncio.get_running_loop()
+    space = asyncio.Event()
+    waiting_for_space = threading.Event()
     writer_done = threading.Event()
     cancel_write = threading.Event()
 
@@ -976,6 +1016,9 @@ async def append_upload(upload_id: str, role: str, request: Request):
                         block = block_queue.get(timeout=0.2)
                     except queue.Empty:
                         continue
+                    if waiting_for_space.is_set():
+                        waiting_for_space.clear()
+                        loop.call_soon_threadsafe(space.set)
                     if block is None:
                         output.flush()
                         break
@@ -1001,6 +1044,7 @@ async def append_upload(upload_id: str, role: str, request: Request):
             raise
         finally:
             writer_done.set()
+            loop.call_soon_threadsafe(space.set)
 
     spool_task = asyncio.create_task(asyncio.to_thread(spool))
     spool_stopped = False
@@ -1051,7 +1095,10 @@ async def append_upload(upload_id: str, role: str, request: Request):
                         length,
                         written_ref[0],
                     )
-                await asyncio.sleep(0.05)
+                space.clear()
+                waiting_for_space.set()
+                if block_queue.full() and not writer_done.is_set():
+                    await space.wait()
                 continue
             if waited and disk_wait_logged:
                 log.info(
@@ -1221,6 +1268,118 @@ async def append_upload(upload_id: str, role: str, request: Request):
                 upload_busy.discard(key)
 
 
+def intact(row: sqlite3.Row) -> bool:
+    """只检查原片，不因预览缺失要求重传大文件。"""
+    required = {"image": ("image",), "video": ("video",), "live": ("image", "video")}
+    try:
+        size = 0
+        for role in required[row["kind"]]:
+            length = resolve_stored(row[f"{role}_path"]).stat().st_size
+            if length <= 0:
+                return False
+            size += length
+        if row["thumb_path"]:
+            try:
+                size += resolve_stored(row["thumb_path"]).stat().st_size
+            except (HTTPException, OSError):
+                return True
+        return size == row["byte_size"]
+    except (HTTPException, OSError):
+        return False
+
+
+def remove_assets(row: sqlite3.Row) -> None:
+    # 仅删除该记录的已知文件。缺失原片不应阻止清理剩余文件。
+    for column in ("image_path", "video_path", "thumb_path"):
+        if not row[column]:
+            continue
+        try:
+            path = resolve_stored(row[column])
+            path.unlink(missing_ok=True)
+        except (HTTPException, OSError):
+            continue
+        try:
+            path.parent.rmdir()
+        except OSError:
+            pass
+
+
+def publish(body: UploadFinish, paths: dict[str, Path], digest: str, response: Response) -> tuple[PhotoOut, bool]:
+    kind = body.kind
+    image_path, video_path, thumb_path = (paths[k] for k in UPLOAD_ROLES)
+    image_size, video_size, thumb_size = (paths[k].stat().st_size if paths[k].is_file() else 0 for k in UPLOAD_ROLES)
+    image_name = display_name(body.image_filename)
+    video_name = display_name(body.video_filename)
+    if (kind == "image" and video_size) or (kind == "video" and image_size):
+        raise HTTPException(400, "文件与媒体类型不一致")
+    width, height = (max(0, min(n, 200_000)) for n in (body.width, body.height))
+    duration = body.duration
+    taken = parse_taken_at(body.taken_at)
+    latitude, longitude = parse_coordinates(body.latitude, body.longitude)
+    content = blank(body.content_id)
+    if content:
+        content = content[:128]
+    photo_id = image_path.parent.name
+    created_at = now()
+    sort_at = taken or created_at
+    record = {
+        "id": photo_id,
+        "user_id": LOCAL_USER_ID,
+        "kind": kind,
+        "width": width,
+        "height": height,
+        "duration": duration,
+        "taken_at": taken,
+        "created_at": created_at,
+        "sort_at": sort_at,
+        "byte_size": image_size + video_size + thumb_size,
+        "sha256": digest,
+        "content_id": content,
+        "image_path": relative_path(image_path) if image_size else None,
+        "video_path": relative_path(video_path) if video_size else None,
+        "thumb_path": relative_path(thumb_path) if thumb_size else None,
+        "image_filename": image_name,
+        "video_filename": video_name,
+        "image_type": clean_media_type(body.image_type, "image/jpeg") if image_size else None,
+        "video_type": clean_media_type(body.video_type, "video/quicktime") if video_size else None,
+        "latitude": latitude,
+        "longitude": longitude,
+    }
+    with db_lock:
+        existing = db().execute("SELECT * FROM photos WHERE user_id=? AND sha256=?",
+                                (LOCAL_USER_ID, digest)).fetchone()
+        if existing is not None and intact(existing):
+            response.status_code = 200
+            return photo_out(remember_coordinates(existing, latitude, longitude), deduped=True), False
+        with db():
+            if existing is None:
+                columns = ", ".join(record)
+                params = ", ".join(":" + key for key in record)
+                db().execute(f"INSERT INTO photos ({columns}) VALUES ({params})", record)
+            else:
+                # 保留原 id、排序和元数据，成功提交后再清理旧路径。
+                record["id"] = existing["id"]
+                db().execute("""
+                    UPDATE photos SET image_path=:image_path, video_path=:video_path,
+                    thumb_path=:thumb_path, byte_size=:byte_size WHERE id=:id
+                """, record)
+            row = db().execute("SELECT * FROM photos WHERE id=?", (record["id"],)).fetchone()
+            result = photo_out(row, deduped=existing is not None)
+    if existing is not None:
+        remove_assets(existing)
+    response.status_code = 201 if existing is None else 200
+    return result, True
+
+
+def stage_part(source: Path, dest: Path) -> None:
+    # 同一文件系统用硬链接原子发布，直至数据库提交后才移除续传入口。
+    try:
+        os.link(source, dest)
+    except OSError:
+        shutil.copyfile(source, dest)
+        sync_file(dest)
+
+
 @app.post("/v1/uploads/{upload_id}/complete", response_model=PhotoOut)
 def finish_upload(upload_id: str, body: UploadFinish, response: Response):
     upload_id = check_upload_id(upload_id)
@@ -1228,160 +1387,56 @@ def finish_upload(upload_id: str, body: UploadFinish, response: Response):
     kind = body.kind
     if kind not in {"image", "live", "video"}:
         raise HTTPException(400, "类型不正确")
-    width = max(0, min(body.width, 200_000))
-    height = max(0, min(body.height, 200_000))
     duration = body.duration
-    if duration is not None and (duration < 0 or duration > 24 * 3600):
+    if duration is not None and not 0 <= duration <= 24 * 3600:
         raise HTTPException(400, "时长不正确")
+    parse_taken_at(body.taken_at)
+    parse_coordinates(body.latitude, body.longitude)
     with upload_lock:
+        if upload_id in finishing or any(key[0] == upload_id for key in upload_busy):
+            raise HTTPException(409, "仍在处理该上传")
         if not (folder / "meta.json").exists():
             raise HTTPException(404, "上传会话不存在")
         meta = read_upload_meta(folder)
-        received = {role: noted_length(folder, meta, upload_id, role) for role in UPLOAD_ROLES}
-        expected = {role: int(meta["expected"][role]) for role in UPLOAD_ROLES}
-        if received != expected:
+        received = {role: align_part(folder, meta, role) for role in UPLOAD_ROLES}
+        if received != meta["expected"]:
             raise HTTPException(409, "还有数据没传完")
-        meta["sealed"] = True
-        write_upload_meta(folder, meta)
-    log.info("上传 %s 开始确认", upload_id[:8])
-    confirm_started = time.perf_counter()
-
-    taken = parse_taken_at(body.taken_at)
-    latitude, longitude = parse_coordinates(body.latitude, body.longitude)
-    content = blank(body.content_id)
-    if content:
-        content = content[:128]
-    image_name = display_name(body.image_filename)
-    video_name = display_name(body.video_filename)
-    image_size = received["image"]
-    video_size = received["video"]
-    thumb_size = received["thumbnail"]
-
-    photo_id = str(uuid.uuid4())
-    photo_dir = data_root() / "blobs" / LOCAL_USER_ID / photo_id
-    photo_dir.mkdir(parents=True, exist_ok=True)
-    created = False
-    try:
-        hasher = hashlib.sha256()
-        hasher.update(kind.encode())
-        hasher.update(b"\0")
-        image_path = photo_dir / f"image.{extension(image_name, 'jpg')}"
-        if image_size:
-            log_step(upload_id, "照片落盘", lambda: sync_file(upload_part(folder, "image")))
-            log_step(upload_id, "照片校验", lambda: hash_file(upload_part(folder, "image"), hasher))
-            log_step(upload_id, "照片保存", lambda: shutil.copyfile(upload_part(folder, "image"), image_path))
-        hasher.update(b"\0")
-        video_path = photo_dir / f"video.{extension(video_name, 'mov')}"
-        if video_size:
-            log_step(upload_id, "视频落盘", lambda: sync_file(upload_part(folder, "video")))
-            log_step(upload_id, "视频校验", lambda: hash_file(upload_part(folder, "video"), hasher))
-            log_step(upload_id, "视频保存", lambda: shutil.copyfile(upload_part(folder, "video"), video_path))
-        thumb_path = photo_dir / "thumb.jpg"
-        if thumb_size:
-            log_step(upload_id, "预览落盘", lambda: sync_file(upload_part(folder, "thumbnail")))
-            log_step(upload_id, "预览保存", lambda: shutil.copyfile(upload_part(folder, "thumbnail"), thumb_path))
-
-        if kind == "live" and (image_size == 0 or video_size == 0):
-            raise HTTPException(400, "实况图需要同时上传静图和配套视频")
-        if kind == "image" and image_size == 0:
+        if kind in ("image", "live") and not received["image"]:
             raise HTTPException(400, "缺少照片文件")
-        if kind == "video" and video_size == 0:
+        if kind in ("video", "live") and not received["video"]:
             raise HTTPException(400, "缺少视频文件")
+        finishing.add(upload_id)
 
+    photo_dir = data_root() / "blobs" / LOCAL_USER_ID / str(uuid.uuid4())
+    published = False
+    try:
+        hasher = hashlib.sha256(kind.encode())
+        for role in ("image", "video"):
+            hasher.update(b"\0")
+            if received[role]:
+                part = upload_part(folder, role)
+                sync_file(part)
+                hash_file(part, hasher)
         digest = hasher.hexdigest()
-        created_at = now()
-        sort_at = taken or created_at
-        record = {
-            "id": photo_id,
-            "user_id": LOCAL_USER_ID,
-            "kind": kind,
-            "width": width,
-            "height": height,
-            "duration": duration,
-            "taken_at": taken,
-            "created_at": created_at,
-            "sort_at": sort_at,
-            "byte_size": image_size + video_size + thumb_size,
-            "sha256": digest,
-            "content_id": content,
-            "image_path": relative_path(image_path) if image_size else None,
-            "video_path": relative_path(video_path) if video_size else None,
-            "thumb_path": relative_path(thumb_path) if thumb_size else None,
-            "image_filename": image_name,
-            "video_filename": video_name,
-            "image_type": clean_media_type(body.image_type, "image/jpeg") if image_size else None,
-            "video_type": clean_media_type(body.video_type, "video/quicktime") if video_size else None,
-            "latitude": latitude,
-            "longitude": longitude,
+        if meta.get("sha256") and digest != meta["sha256"]:
+            raise HTTPException(409, "原片校验失败，请重新上传")
+        paths = {
+            "image": photo_dir / ("image." + extension(body.image_filename, "jpg")),
+            "video": photo_dir / ("video." + extension(body.video_filename, "mov")),
+            "thumbnail": photo_dir / "thumb.jpg",
         }
-        try:
-            with db_lock:
-                db().execute(
-                    """
-                    INSERT INTO photos (
-                        id, user_id, kind, width, height, duration, taken_at, created_at, sort_at,
-                        byte_size, sha256, content_id, image_path, video_path, thumb_path,
-                        image_filename, video_filename, image_type, video_type, latitude, longitude
-                    ) VALUES (
-                        :id, :user_id, :kind, :width, :height, :duration, :taken_at, :created_at, :sort_at,
-                        :byte_size, :sha256, :content_id, :image_path, :video_path, :thumb_path,
-                        :image_filename, :video_filename, :image_type, :video_type, :latitude, :longitude
-                    )
-                    """,
-                    record,
-                )
-                db().commit()
-            created = True
-            shutil.rmtree(folder, ignore_errors=True)
-            response.status_code = 201
-            log.info("上传 %s 确认完成，用了 %.1f 秒", upload_id[:8], time.perf_counter() - confirm_started)
-            return PhotoOut(
-                id=photo_id,
-                kind=kind,
-                width=width,
-                height=height,
-                duration=duration,
-                taken_at=taken,
-                created_at=created_at,
-                byte_size=record["byte_size"],
-                image_filename=image_name,
-                video_filename=video_name,
-                image_type=record["image_type"],
-                video_type=record["video_type"],
-                has_image=image_size > 0,
-                has_video=video_size > 0,
-                content_id=content,
-                latitude=latitude,
-                longitude=longitude,
-                deduped=False,
-            )
-        except sqlite3.IntegrityError:
-            with db_lock:
-                db().rollback()
-                existing = db().execute(
-                    "SELECT * FROM photos WHERE user_id = ? AND sha256 = ?",
-                    (LOCAL_USER_ID, digest),
-                ).fetchone()
-                existing = remember_coordinates(existing, latitude, longitude)
-            if existing is None:
-                raise
-            created = True
-            shutil.rmtree(folder, ignore_errors=True)
-            response.status_code = 200
-            log.info("上传 %s 确认时发现已有原片，用了 %.1f 秒", upload_id[:8], time.perf_counter() - confirm_started)
-            return photo_out(existing, deduped=True)
-    except HTTPException:
-        if not created:
-            unseal_upload(folder)
-        raise
-    except Exception as error:
-        log.exception("upload failed")
-        if not created:
-            unseal_upload(folder)
-        raise HTTPException(500, "保存照片时出错") from error
+        photo_dir.mkdir(parents=True)
+        for role, dest in paths.items():
+            if received[role]:
+                stage_part(upload_part(folder, role), dest)
+        result, published = publish(body, paths, digest, response)
+        shutil.rmtree(folder, ignore_errors=True)
+        return result
     finally:
-        if not created:
+        if not published:
             shutil.rmtree(photo_dir, ignore_errors=True)
+        with upload_lock:
+            finishing.discard(upload_id)
 
 
 @app.delete("/v1/uploads/{upload_id}", status_code=204)
@@ -1389,6 +1444,8 @@ def cancel_upload(upload_id: str):
     upload_id = check_upload_id(upload_id)
     folder = upload_root() / upload_id
     with upload_lock:
+        if upload_id in finishing or any(key[0] == upload_id for key in upload_busy):
+            raise HTTPException(409, "文件仍在写入")
         shutil.rmtree(folder, ignore_errors=True)
     return Response(status_code=204)
 
@@ -1416,7 +1473,7 @@ async def create_photo(
         raise HTTPException(400, "类型不正确")
     width = max(0, min(width, 200_000))
     height = max(0, min(height, 200_000))
-    if duration is not None and (duration < 0 or duration > 24 * 3600):
+    if duration is not None and not 0 <= duration <= 24 * 3600:
         raise HTTPException(400, "时长不正确")
     taken = parse_taken_at(taken_at)
     latitude, longitude = parse_coordinates(latitude, longitude)
@@ -1440,7 +1497,7 @@ async def create_photo(
         video_path = photo_dir / f"video.{extension(video_name, 'mov')}"
         video_size = await spool(video, video_path, hasher, "视频")
         thumb_path = photo_dir / "thumb.jpg"
-        thumb_size = await spool(thumbnail, thumb_path, None, "预览")
+        await spool(thumbnail, thumb_path, None, "预览")
 
         if kind == "live" and (image_size == 0 or video_size == 0):
             raise HTTPException(400, "实况图需要同时上传静图和配套视频")
@@ -1450,82 +1507,15 @@ async def create_photo(
             raise HTTPException(400, "缺少视频文件")
 
         digest = hasher.hexdigest()
-        created_at = now()
-        sort_at = taken or created_at
-        record = {
-            "id": photo_id,
-            "user_id": LOCAL_USER_ID,
-            "kind": kind,
-            "width": width,
-            "height": height,
-            "duration": duration,
-            "taken_at": taken,
-            "created_at": created_at,
-            "sort_at": sort_at,
-            "byte_size": image_size + video_size + thumb_size,
-            "sha256": digest,
-            "content_id": content,
-            "image_path": relative_path(image_path) if image_size else None,
-            "video_path": relative_path(video_path) if video_size else None,
-            "thumb_path": relative_path(thumb_path) if thumb_size else None,
-            "image_filename": image_name,
-            "video_filename": video_name,
-            "image_type": clean_media_type(image_type, "image/jpeg") if image_size else None,
-            "video_type": clean_media_type(video_type, "video/quicktime") if video_size else None,
-            "latitude": latitude,
-            "longitude": longitude,
-        }
-        try:
-            with db_lock:
-                db().execute(
-                    """
-                    INSERT INTO photos (
-                        id, user_id, kind, width, height, duration, taken_at, created_at, sort_at,
-                        byte_size, sha256, content_id, image_path, video_path, thumb_path,
-                        image_filename, video_filename, image_type, video_type, latitude, longitude
-                    ) VALUES (
-                        :id, :user_id, :kind, :width, :height, :duration, :taken_at, :created_at, :sort_at,
-                        :byte_size, :sha256, :content_id, :image_path, :video_path, :thumb_path,
-                        :image_filename, :video_filename, :image_type, :video_type, :latitude, :longitude
-                    )
-                    """,
-                    record,
-                )
-                db().commit()
-            created = True
-            response.status_code = 201
-            return PhotoOut(
-                id=photo_id,
-                kind=kind,
-                width=width,
-                height=height,
-                duration=duration,
-                taken_at=taken,
-                created_at=created_at,
-                byte_size=record["byte_size"],
-                image_filename=image_name,
-                video_filename=video_name,
-                image_type=record["image_type"],
-                video_type=record["video_type"],
-                has_image=image_size > 0,
-                has_video=video_size > 0,
-                content_id=content,
-                latitude=latitude,
-                longitude=longitude,
-                deduped=False,
-            )
-        except sqlite3.IntegrityError:
-            with db_lock:
-                db().rollback()
-                existing = db().execute(
-                    "SELECT * FROM photos WHERE user_id = ? AND sha256 = ?",
-                    (LOCAL_USER_ID, digest),
-                ).fetchone()
-                existing = remember_coordinates(existing, latitude, longitude)
-            if existing is None:
-                raise
-            response.status_code = 200
-            return photo_out(existing, deduped=True)
+        body = UploadFinish(
+            kind=kind, width=width, height=height, duration=duration, taken_at=taken,
+            latitude=latitude, longitude=longitude, content_id=content,
+            image_filename=image_name, video_filename=video_name,
+            image_type=image_type, video_type=video_type,
+        )
+        paths = {"image": image_path, "video": video_path, "thumbnail": thumb_path}
+        result, created = publish(body, paths, digest, response)
+        return result
     except HTTPException:
         raise
     except Exception as error:
@@ -1561,6 +1551,11 @@ def send_role(row: sqlite3.Row, role: str) -> FileResponse:
     if filename_column:
         filename = row[filename_column] or path.name
     media = "video/quicktime" if role == "video" else "image/jpeg"
+    if role == "thumbnail":
+        with path.open("rb") as stream:
+            head = stream.read(12)
+        if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+            media, filename = "image/webp", "thumb.webp"
     if type_column and row[type_column]:
         media = row[type_column]
     return FileResponse(
@@ -1598,17 +1593,12 @@ def get_thumbnail(photo_id: str):
 
 @app.delete("/v1/photos/{photo_id}", status_code=204)
 def delete_photo(photo_id: str):
-    row = owned_photo(photo_id)
-    directory = None
-    for key in ("image_path", "video_path", "thumb_path"):
-        if row[key]:
-            directory = resolve_stored(row[key]).parent
-            break
-    if directory is not None and directory.exists():
-        shutil.rmtree(directory)
-    with db_lock:
+    with db_lock, db():
+        row = db().execute("SELECT * FROM photos WHERE id=? AND user_id=?", (photo_id, LOCAL_USER_ID)).fetchone()
+        if row is None:
+            raise HTTPException(404, "找不到这张照片")
         db().execute("DELETE FROM photos WHERE id = ? AND user_id = ?", (photo_id, LOCAL_USER_ID))
-        db().commit()
+    remove_assets(row)
     return Response(status_code=204)
 
 

@@ -69,7 +69,6 @@ import com.yunce.photo.model.CloudPhoto
 import com.yunce.photo.model.LibraryFilter
 import com.yunce.photo.model.PhotoKind
 import com.yunce.photo.model.YunCeFormat
-import com.yunce.photo.model.groupedByDay
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
@@ -93,9 +92,9 @@ fun LibraryScreen(model: AppModel) {
     if (showDevice) {
         DeviceLibraryScreen(
             onCancel = { showDevice = false },
-            onUpload = { uris ->
+            onUpload = { ids ->
                 showDevice = false
-                if (uris.isNotEmpty()) model.enqueue(uris.map { it.toString() })
+                if (ids.isNotEmpty()) model.enqueue(ids)
             },
         )
         return
@@ -177,7 +176,7 @@ fun LibraryScreen(model: AppModel) {
                     }
                 }
                 else -> {
-                    val sections = model.photos.groupedByDay()
+                    val sections = model.sections
                     PullToRefreshBox(
                         isRefreshing = model.isLoading,
                         onRefresh = { scope.launch { model.reload() } },

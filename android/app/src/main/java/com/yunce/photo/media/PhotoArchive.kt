@@ -70,10 +70,10 @@ object PhotoArchive {
             if (isVideo) {
                 kind = PhotoKind.Video
                 val name = safeName(hintedName, "video.mp4")
-                val dest = File(directory, name)
+                val dest = File(directory, "video." + name.substringAfterLast('.', "mp4"))
                 if (original != dest) original.renameTo(dest)
                 video = if (dest.exists()) dest else original
-                videoName = video.name
+                videoName = name
                 videoType = mime.ifEmpty { "video/mp4" }
             } else {
                 val span = MotionPhoto.spanOf(original)
@@ -81,12 +81,12 @@ object PhotoArchive {
                     kind = PhotoKind.Live
                     progress("正在导出静图", 0.84)
                     val stillName = safeName(hintedName, "photo.jpg")
-                    val still = File(directory, stillName)
+                    val still = File(directory, "image." + stillName.substringAfterLast('.', "jpg"))
                     copyRange(original, 0, span.start, still)
                     var movieName = stillName.substringBeforeLast('.') + ".mp4"
                     if (movieName == stillName) movieName = "paired.mp4"
                     progress("正在导出实况视频", 0.9)
-                    val movie = File(directory, movieName)
+                    val movie = File(directory, "video.mp4")
                     copyRange(original, span.start, original.length(), movie)
                     if (still.length() <= 0 || movie.length() <= 0) {
                         throw ArchiveException("没有取到实况图的配套视频。")
@@ -94,8 +94,8 @@ object PhotoArchive {
                     original.delete()
                     image = still
                     video = movie
-                    imageName = still.name
-                    videoName = movie.name
+                    imageName = stillName
+                    videoName = movieName
                     imageType = if (MotionPhoto.isJpeg(still)) "image/jpeg" else if (MotionPhoto.isHeif(still)) "image/heic" else mime.ifEmpty { "image/jpeg" }
                     videoType = "video/mp4"
                     contentId = span.presentationUs.takeIf { it > 0 }?.toString()
@@ -103,13 +103,13 @@ object PhotoArchive {
                     kind = PhotoKind.Image
                     val fallback = if (MotionPhoto.isHeif(original)) "photo.heic" else "photo.jpg"
                     val name = safeName(hintedName, fallback)
-                    val dest = File(directory, name)
+                    val dest = File(directory, "image." + name.substringAfterLast('.', "jpg"))
                     if (original.name != dest.name && original.renameTo(dest)) {
                         image = dest
                     } else {
                         image = original
                     }
-                    imageName = image.name
+                    imageName = name
                     imageType = when {
                         MotionPhoto.isJpeg(image) -> "image/jpeg"
                         MotionPhoto.isHeif(image) -> "image/heic"
@@ -142,9 +142,9 @@ object PhotoArchive {
                 PhotoKind.Video -> video?.length() ?: 0
                 else -> image?.length() ?: 0
             }
-            if (originalSize >= 300 * 1024) {
+            if (kind == PhotoKind.Video || originalSize >= 300 * 1024) {
                 progress("正在生成预览", 0.94)
-                val thumb = File(directory, "thumbnail.jpg")
+                val thumb = File(directory, "thumbnail.webp")
                 if (writeThumbnail(image, video, kind, thumb)) thumbnail = thumb
             }
             progress("正在准备上传", 1.0)
@@ -172,7 +172,9 @@ object PhotoArchive {
         }
     }
 
-    fun save(context: Context, photo: CloudPhoto, image: File?, video: File?) {
+    enum class Saved { Original, Separate }
+
+    fun save(context: Context, photo: CloudPhoto, image: File?, video: File?): Saved {
         when (photo.kind) {
             PhotoKind.Image -> {
                 val file = image ?: throw ArchiveException("没有读到照片原文件。")
@@ -206,32 +208,40 @@ object PhotoArchive {
                 val work = File(context.cacheDir, "YunCeExport/save-${UUID.randomUUID()}")
                 work.mkdirs()
                 try {
-                    val jpeg = File(work, "still.jpg")
-                    if (MotionPhoto.isJpeg(still)) {
-                        still.copyTo(jpeg, overwrite = true)
-                    } else {
-                        MotionPhoto.decodeToJpeg(still, jpeg)
-                    }
-                    stampExif(jpeg, photo)
-                    val mp4 = File(work, "paired.mp4")
-                    if (MotionPhoto.isMp4(movie)) {
-                        movie.copyTo(mp4, overwrite = true)
-                    } else if (!MotionPhoto.remuxMp4(movie, mp4)) {
-                        insert(
+                    val motion = File(work, "motion.jpg")
+                    try {
+                        val jpeg = File(work, "still.jpg")
+                        if (MotionPhoto.isJpeg(still)) {
+                            still.copyTo(jpeg, overwrite = true)
+                        } else {
+                            MotionPhoto.decodeToJpeg(still, jpeg)
+                        }
+                        stampExif(jpeg, photo)
+                        val mp4 = if (MotionPhoto.isMp4(movie)) movie else File(work, "paired.mp4").also {
+                            if (!MotionPhoto.remuxMp4(movie, it)) throw ArchiveException("无法转换配套视频")
+                        }
+                        val timestamp = photo.contentId?.toLongOrNull() ?: 0L
+                        MotionPhoto.write(jpeg, mp4, motion, timestamp)
+                    } catch (_: Exception) {
+                        // 编解码不支持时保留两个原件，第二项失败则撤销本次创建的第一项。
+                        val first = insert(
                             context, still, safeName(photo.imageFilename, "云册.jpg"),
                             photo.imageType ?: "image/jpeg", false,
                             photo.takenAt ?: photo.createdAt, photo.latitude, photo.longitude,
+                            rewriteExif = false,
                         )
-                        insert(
-                            context, movie, safeName(photo.videoFilename, "云册.mov"),
-                            photo.videoType ?: "video/mp4", true,
-                            photo.takenAt ?: photo.createdAt, photo.latitude, photo.longitude,
-                        )
-                        throw ArchiveException("已把静图和视频分别保存到相册。这台手机没法把它们封装成动态照片。")
+                        try {
+                            insert(
+                                context, movie, safeName(photo.videoFilename, "云册.mov"),
+                                photo.videoType ?: "video/mp4", true,
+                                photo.takenAt ?: photo.createdAt, photo.latitude, photo.longitude,
+                            )
+                        } catch (error: Exception) {
+                            runCatching { context.contentResolver.delete(first, null, null) }
+                            throw error
+                        }
+                        return Saved.Separate
                     }
-                    val motion = File(work, "motion.jpg")
-                    val timestamp = photo.contentId?.toLongOrNull() ?: 0L
-                    MotionPhoto.write(jpeg, mp4, motion, timestamp)
                     val name = safeName(photo.imageFilename, "云册.jpg").let { raw ->
                         val stem = raw.substringBeforeLast('.', raw)
                         "$stem.jpg"
@@ -246,6 +256,7 @@ object PhotoArchive {
                 }
             }
         }
+        return Saved.Original
     }
 
     private fun copyUri(
@@ -263,16 +274,20 @@ object PhotoArchive {
             dest.outputStream().use { output ->
                 val buffer = ByteArray(1024 * 1024)
                 var sent = 0L
+                var lastReport = 0L
                 while (true) {
                     val read = input.read(buffer)
                     if (read < 0) break
                     output.write(buffer, 0, read)
                     sent += read
-                    if (length > 0) {
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (length > 0 && (sent == length || now - lastReport >= 100)) {
+                        lastReport = now
                         val fraction = (sent.toDouble() / length).coerceIn(0.0, 1.0)
                         progress(phase, start + (end - start) * fraction)
                     }
                 }
+                if (length > 0 && sent != length) throw ArchiveException("原文件读取不完整，请重试。")
             }
         } ?: throw ArchiveException("在相册里找不到这张照片。请允许云册访问照片后再试。")
     }
@@ -285,7 +300,7 @@ object PhotoArchive {
                 var left = end - start
                 while (left > 0) {
                     val read = input.read(buffer, 0, minOf(buffer.size.toLong(), left).toInt())
-                    if (read <= 0) break
+                    if (read <= 0) throw ArchiveException("动态照片原片读取不完整")
                     output.write(buffer, 0, read)
                     left -= read
                 }
@@ -435,7 +450,11 @@ object PhotoArchive {
             val retriever = MediaMetadataRetriever()
             try {
                 retriever.setDataSource(video.absolutePath)
-                retriever.getFrameAtTime(-1L)
+                if (Build.VERSION.SDK_INT >= 27) {
+                    retriever.getScaledFrameAtTime(-1L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 768, 768)
+                } else {
+                    retriever.getFrameAtTime(-1L)
+                }
             } catch (_: Exception) {
                 null
             } finally {
@@ -450,9 +469,11 @@ object PhotoArchive {
             val options = BitmapFactory.Options().apply { inSampleSize = sample }
             BitmapFactory.decodeFile(file.path, options)?.let { applyExifOrientation(file, it) }
         } ?: return false
-        val framed = centerFill(bitmap, 480)
+        val framed = centerFill(bitmap, 384)
         return try {
-            dest.outputStream().use { framed.compress(Bitmap.CompressFormat.JPEG, 82, it) }
+            @Suppress("DEPRECATION")
+            val format = if (Build.VERSION.SDK_INT >= 30) Bitmap.CompressFormat.WEBP_LOSSY else Bitmap.CompressFormat.WEBP
+            dest.outputStream().use { framed.compress(format, 76, it) }
         } finally {
             if (!framed.isRecycled) framed.recycle()
             if (bitmap != framed && !bitmap.isRecycled) bitmap.recycle()
@@ -494,7 +515,7 @@ object PhotoArchive {
         latitude: Double?,
         longitude: Double?,
         rewriteExif: Boolean = true,
-    ) {
+    ): Uri {
         val resolver = context.contentResolver
         val collection = if (video) {
             MediaStore.Video.Media.EXTERNAL_CONTENT_URI
@@ -517,7 +538,9 @@ object PhotoArchive {
                 if (!dir.exists() && !dir.mkdirs()) {
                     throw ArchiveException("保存到相册失败：没有写入相册的权限")
                 }
-                put(MediaStore.MediaColumns.DATA, File(dir, displayName).absolutePath)
+                var target = File(dir, displayName)
+                if (target.exists()) target = File(dir, "${UUID.randomUUID()}-$displayName")
+                put(MediaStore.MediaColumns.DATA, target.absolutePath)
             }
         }
         val uri = try {
@@ -527,7 +550,8 @@ object PhotoArchive {
         } ?: throw ArchiveException("保存到相册失败：没有写入相册的权限")
         try {
             resolver.openOutputStream(uri)?.use { output ->
-                source.inputStream().use { it.copyTo(output) }
+                val bytes = source.inputStream().use { it.copyTo(output, 256 * 1024) }
+                if (bytes <= 0 || bytes != source.length()) throw ArchiveException("写入相册的文件不完整")
             } ?: throw ArchiveException("保存到相册失败：没有写入相册的权限")
             if (rewriteExif && !video && latitude != null && longitude != null) {
                 try {
@@ -541,8 +565,9 @@ object PhotoArchive {
             }
             if (Build.VERSION.SDK_INT >= 29) {
                 val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
-                resolver.update(uri, done, null, null)
+                if (resolver.update(uri, done, null, null) != 1) throw ArchiveException("相册未能发布该文件")
             }
+            return uri
         } catch (error: ArchiveException) {
             resolver.delete(uri, null, null)
             throw error
@@ -568,7 +593,7 @@ fun decodePreview(file: File, maxSide: Int): Bitmap? {
         return null
     }
     var sample = 1
-    while (bounds.outWidth / sample > maxSide * 2 || bounds.outHeight / sample > maxSide * 2) sample *= 2
+    while (bounds.outWidth / sample > maxSide || bounds.outHeight / sample > maxSide) sample *= 2
     val options = BitmapFactory.Options().apply { inSampleSize = sample.coerceAtLeast(1) }
     val decoded = BitmapFactory.decodeFile(file.path, options) ?: return null
     return fitLongestSide(applyExifOrientation(file, decoded), maxSide)

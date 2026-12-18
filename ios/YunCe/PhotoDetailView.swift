@@ -42,7 +42,7 @@ struct PhotoDetailView: View {
     }
 
     private var item: CloudPhoto {
-        model.photos.first { $0.id == currentID } ?? photo
+        model.photoIndex(currentID).map { model.photos[$0] } ?? photo
     }
 
     private var zoomed: Bool { zoom > 1.04 }
@@ -173,6 +173,7 @@ struct PhotoDetailView: View {
         if let liveRemote = activeLiveURL {
             LiveStreamPlayer(
                 url: liveRemote,
+                cacheFile: MediaCache.file(id: item.id, name: MediaRole.video.filename(for: item)),
                 still: previewImage,
                 input: viewerInput(reserveBottom: false),
                 onBuffer: { value in
@@ -188,6 +189,7 @@ struct PhotoDetailView: View {
         } else if let videoURL = activeVideoURL {
             StreamingVideoPlayer(
                 url: videoURL,
+                cacheFile: MediaCache.file(id: item.id, name: MediaRole.video.filename(for: item)),
                 attempt: playbackAttempt,
                 poster: model.thumbnails.images[item.id],
                 input: viewerInput(reserveBottom: false),
@@ -308,7 +310,7 @@ struct PhotoDetailView: View {
     }
 
     private func neighbor(_ direction: Int) -> CloudPhoto? {
-        guard let index = model.photos.firstIndex(where: { $0.id == currentID }) else { return nil }
+        guard let index = model.photoIndex(currentID) else { return nil }
         let next = index + direction
         guard model.photos.indices.contains(next) else { return nil }
         return model.photos[next]
@@ -546,9 +548,8 @@ struct PhotoDetailView: View {
         imageProgress = nil
         liveBuffer = nil
         let subject = item
-        model.loadThumb(subject.id)
-        if let previous = neighbor(-1) { model.loadThumb(previous.id) }
-        if let next = neighbor(1) { model.loadThumb(next.id) }
+        let nearby = [subject.id, neighbor(-1)?.id, neighbor(1)?.id].compactMap { $0 }
+        for id in nearby { Task { await model.loadThumb(id) } }
         switch subject.kind {
         case .video:
             playbackAttempt += 1
@@ -582,6 +583,10 @@ struct PhotoDetailView: View {
             videoURL = nil
             videoFor = nil
             liveBufferFor = nil
+        }
+        if let cached = stills[subject.id] {
+            rememberStill(subject.id, cached)
+            return
         }
         imageProgress = 0
         imageProgressFor = subject.id
@@ -618,11 +623,9 @@ struct PhotoDetailView: View {
     }
 
     private func decodedStill(at path: String) async -> UIImage? {
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                continuation.resume(returning: UIImage(contentsOfFile: path))
-            }
-        }
+        await Task.detached(priority: .userInitiated) {
+            ThumbnailStore.preview(URL(fileURLWithPath: path), limit: 3072) ?? UIImage(contentsOfFile: path)
+        }.value
     }
 
     private func save() async {
@@ -631,12 +634,16 @@ struct PhotoDetailView: View {
         defer { saving = false }
         do {
             let subject = item
-            try await model.saveToLibrary(subject) { value in
+            let result = try await model.saveToLibrary(subject) { value in
                 progress = value
                 status = "正在保存到相册"
             }
             status = ""
-            notice = subject.kind == .live ? "已保存到相册，按住即可播放实况" : "已保存到相册"
+            if case .separate = result {
+                notice = "设备未能合成实况图，已分别保存原图和视频"
+            } else {
+                notice = subject.kind == .live ? "已保存到相册，按住即可播放实况" : "已保存到相册"
+            }
             UINotificationFeedbackGenerator().notificationOccurred(.success)
         } catch is CancellationError {
             return

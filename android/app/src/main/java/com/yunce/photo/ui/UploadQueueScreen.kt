@@ -147,6 +147,7 @@ private fun Summary(model: AppModel) {
 @Composable
 private fun TaskRow(model: AppModel, job: UploadJob) {
     val colors = palette()
+    androidx.compose.runtime.LaunchedEffect(job.id) { model.resolveTitle(job) }
     val running = model.isRunning(job.id)
     val pace = model.pace(job.id)
     Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {

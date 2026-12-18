@@ -62,6 +62,7 @@ data class CloudPhoto(
     val videoType: String?,
     val hasImage: Boolean,
     val hasVideo: Boolean,
+    val hasThumbnail: Boolean?,
     val contentId: String?,
     val deduped: Boolean,
     val latitude: Double?,
@@ -318,6 +319,7 @@ fun parseCloudPhoto(objectJson: JSONObject): CloudPhoto {
         videoType = objectJson.optionalString("video_type"),
         hasImage = objectJson.optBoolean("has_image"),
         hasVideo = objectJson.optBoolean("has_video"),
+        hasThumbnail = if (objectJson.has("has_thumbnail")) objectJson.optBoolean("has_thumbnail") else null,
         contentId = objectJson.optionalString("content_id"),
         deduped = objectJson.optBoolean("deduped", false),
         latitude = objectJson.optionalDouble("latitude"),
@@ -382,7 +384,7 @@ sealed class ApiException(message: String) : Exception(message) {
     class Server(val status: Int, message: String) : ApiException(message)
     class Transport(message: String) : ApiException(message)
     class Decoding : ApiException("服务器返回的数据无法识别")
-    class UploadSessionMismatch : ApiException("长度和已有会话不一致")
+    class UploadSessionMismatch : ApiException("文件与已有会话不一致")
 
     companion object {
         fun explain(body: String, status: Int): String {

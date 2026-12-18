@@ -41,6 +41,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -60,21 +62,25 @@ import kotlinx.coroutines.withContext
 private data class DeviceMedia(val uri: Uri, val video: Boolean)
 
 @Composable
-fun DeviceLibraryScreen(onCancel: () -> Unit, onUpload: (List<Uri>) -> Unit) {
+fun DeviceLibraryScreen(onCancel: () -> Unit, onUpload: (List<String>) -> Unit) {
     val colors = palette()
     val context = LocalContext.current
     var items by remember { mutableStateOf<List<DeviceMedia>?>(null) }
-    var selected by remember { mutableStateOf(setOf<Uri>()) }
+    val selection = remember { androidx.compose.runtime.mutableStateMapOf<Uri, Boolean>() }
+    var inverted by remember { mutableStateOf(false) }
+    var preparing by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
     BackHandler(onBack = onCancel)
     LaunchedEffect(Unit) {
         items = withContext(Dispatchers.IO) { loadDeviceMedia(context) }
     }
     val media = items.orEmpty()
-    val allSelected = media.isNotEmpty() && selected.size == media.size
+    val count = if (inverted) media.size - selection.size else selection.size
+    val allSelected = media.isNotEmpty() && count == media.size
     val selectionLabel = when {
         media.isEmpty() -> ""
-        selected.isEmpty() -> "共 ${media.size} 项"
-        else -> "已选 ${selected.size}"
+        count == 0 -> "共 ${media.size} 项"
+        else -> "已选 ${count}"
     }
     Column(Modifier.fillMaxSize().safeDrawingPadding().background(colors.bg)) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -95,9 +101,10 @@ fun DeviceLibraryScreen(onCancel: () -> Unit, onUpload: (List<Uri>) -> Unit) {
             }
             TextButton(
                 onClick = {
-                    selected = if (allSelected) emptySet() else media.map { it.uri }.toSet()
+                    inverted = !allSelected
+                    selection.clear()
                 },
-                enabled = media.isNotEmpty(),
+                enabled = media.isNotEmpty() && !preparing,
             ) {
                 Text(if (allSelected) "取消全选" else "全选", color = if (media.isEmpty()) colors.muted else colors.ink)
             }
@@ -125,9 +132,9 @@ fun DeviceLibraryScreen(onCancel: () -> Unit, onUpload: (List<Uri>) -> Unit) {
                         items(loaded, key = { it.uri.toString() }) { item ->
                             DeviceCell(
                                 item = item,
-                                selected = item.uri in selected,
+                                selected = inverted != selection.containsKey(item.uri),
                                 onClick = {
-                                    selected = if (item.uri in selected) selected - item.uri else selected + item.uri
+                                    if (!preparing && selection.remove(item.uri) == null) selection[item.uri] = true
                                 },
                             )
                         }
@@ -139,9 +146,21 @@ fun DeviceLibraryScreen(onCancel: () -> Unit, onUpload: (List<Uri>) -> Unit) {
             Box(Modifier.fillMaxWidth().height(1.dp).background(colors.line))
             Box(Modifier.padding(horizontal = 18.dp, vertical = 12.dp)) {
                 LiveButton(
-                    text = if (selected.isEmpty()) "上传" else "上传 ${selected.size} 项",
-                    enabled = selected.isNotEmpty(),
-                    onClick = { onUpload(media.map { it.uri }.filter { it in selected }) },
+                    text = if (count == 0) "上传" else "上传 ${count} 项",
+                    enabled = count > 0 && !preparing,
+                    onClick = {
+                        preparing = true
+                        val exceptions = selection.toMap()
+                        val all = inverted
+                        scope.launch {
+                            val ids = withContext(Dispatchers.Default) {
+                                media.mapNotNull { item ->
+                                    if (all != exceptions.containsKey(item.uri)) item.uri.toString() else null
+                                }
+                            }
+                            onUpload(ids)
+                        }
+                    },
                 )
             }
         }

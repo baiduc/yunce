@@ -174,7 +174,7 @@ enum PhotoArchive {
             case .video:
                 originalSize = videoURL.map { fileSize($0) } ?? 0
             }
-            if originalSize >= 300 * 1024 {
+            if kind == .video || originalSize >= 300 * 1024 {
                 report(progress, "正在生成预览", 0.94)
                 let thumb = directory.appendingPathComponent("thumbnail.jpg")
                 if let data = try? await thumbnailData(asset) {
@@ -211,52 +211,159 @@ enum PhotoArchive {
         }
     }
 
-    static func save(
-        imageURL: URL?,
-        imageName: String?,
-        videoURL: URL?,
-        videoName: String?,
-        kind: PhotoKind
-    ) async throws {
-        let current = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-        let status: PHAuthorizationStatus
-        if current == .notDetermined {
-            status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
-        } else {
-            status = current
-        }
+    enum Saved { case original, separate }
+
+    static func save(_ photo: CloudPhoto, image: URL?, video: URL?) async throws -> Saved {
+        let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
         guard status == .authorized || status == .limited else {
             throw ArchiveError.saveFailed("没有写入相册的权限")
         }
-        if kind == .live && (imageURL == nil || videoURL == nil) {
-            throw ArchiveError.missingLiveVideo
-        }
-        do {
+        if photo.hasImage && image == nil { throw ArchiveError.missingImage }
+        if photo.hasVideo && video == nil { throw ArchiveError.missingLiveVideo }
+        for url in [image, video].compactMap({ $0 }) where fileSize(url) <= 0 { throw ArchiveError.emptyFile }
+
+        func write(still: URL?, movie: URL?, paired: Bool, converted: Bool = false) async throws {
             try await PHPhotoLibrary.shared().performChanges {
-                let request = PHAssetCreationRequest.forAsset()
-                switch kind {
-                case .live:
-                    let imageOptions = PHAssetResourceCreationOptions()
-                    imageOptions.originalFilename = imageName
-                    let videoOptions = PHAssetResourceCreationOptions()
-                    videoOptions.originalFilename = videoName
-                    request.addResource(with: .photo, fileURL: imageURL!, options: imageOptions)
-                    request.addResource(with: .pairedVideo, fileURL: videoURL!, options: videoOptions)
-                case .image:
+                func makeAsset() -> PHAssetCreationRequest {
+                    let request = PHAssetCreationRequest.forAsset()
+                    if let taken = photo.takenAt { request.creationDate = taken }
+                    if let lat = photo.latitude, let lon = photo.longitude {
+                        request.location = CLLocation(latitude: lat, longitude: lon)
+                    }
+                    return request
+                }
+                let request = makeAsset()
+                if let still {
                     let options = PHAssetResourceCreationOptions()
-                    options.originalFilename = imageName
-                    request.addResource(with: .photo, fileURL: imageURL!, options: options)
-                case .video:
+                    options.originalFilename = converted ? "YunCe.jpg" : photo.imageFilename
+                    request.addResource(with: .photo, fileURL: still, options: options)
+                }
+                if let movie {
                     let options = PHAssetResourceCreationOptions()
-                    options.originalFilename = videoName
-                    request.addResource(with: .video, fileURL: videoURL!, options: options)
+                    options.originalFilename = converted ? "YunCe.mov" : photo.videoFilename
+                    let target = paired || still == nil ? request : makeAsset()
+                    target.addResource(with: paired ? .pairedVideo : .video, fileURL: movie, options: options)
                 }
             }
-        } catch let error as ArchiveError {
-            throw error
-        } catch {
-            throw ArchiveError.saveFailed(error.localizedDescription)
         }
+
+        if photo.kind != .live {
+            guard image != nil || video != nil else { throw ArchiveError.emptyFile }
+            try await write(still: image, movie: video, paired: false)
+            return .original
+        }
+        guard let image, let video else { throw ArchiveError.missingLiveVideo }
+        if let id = makerAppleIdentifier(image), await quickTimeIdentifier(video) == id {
+            try await write(still: image, movie: video, paired: true)
+            return .original
+        }
+        // Android 动态照片的两部分没有 Apple 配对标识，只处理保存用的临时副本。
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let still = dir.appendingPathComponent("YunCe.jpg")
+        let movie = dir.appendingPathComponent("YunCe.mov")
+        do {
+            let id = UUID().uuidString
+            try pairedImage(image, to: still, id: id)
+            try await pairedMovie(video, to: movie, id: id, timeUs: Int64(photo.contentId ?? "") ?? 0)
+            try await write(still: still, movie: movie, paired: true, converted: true)
+            return .original
+        } catch {
+            try Task.checkCancellation()
+            // 不支持的编解码格式保留两个原件。一次事务避免只保存其中一半。
+            try await write(still: image, movie: video, paired: false)
+            return .separate
+        }
+    }
+
+    private static func pairedImage(_ source: URL, to dest: URL, id: String) throws {
+        guard let input = CGImageSourceCreateWithURL(source as CFURL, nil),
+              let output = CGImageDestinationCreateWithURL(dest as CFURL, UTType.jpeg.identifier as CFString, 1, nil)
+        else { throw ArchiveError.unsupported }
+        var info = CGImageSourceCopyPropertiesAtIndex(input, 0, nil) as? [String: Any] ?? [:]
+        info[kCGImagePropertyMakerAppleDictionary as String] = ["17": id]
+        info[kCGImageDestinationLossyCompressionQuality as String] = 0.98
+        CGImageDestinationAddImageFromSource(output, input, 0, info as CFDictionary)
+        guard CGImageDestinationFinalize(output) else { throw ArchiveError.unsupported }
+    }
+
+    private static func pairedMovie(_ source: URL, to dest: URL, id: String, timeUs: Int64) async throws {
+        let asset = AVURLAsset(url: source)
+        let reader = try AVAssetReader(asset: asset)
+        let writer = try AVAssetWriter(outputURL: dest, fileType: .mov)
+        let identifier = AVMutableMetadataItem()
+        identifier.identifier = .quickTimeMetadataContentIdentifier
+        identifier.value = id as NSString
+        identifier.dataType = kCMMetadataBaseDataType_UTF8 as String
+        writer.metadata = [identifier]
+        var tracks: [(AVAssetReaderTrackOutput, AVAssetWriterInput)] = []
+        for track in try await asset.load(.tracks) {
+            guard track.mediaType == .video || track.mediaType == .audio else { continue }
+            let descriptions = try await track.load(.formatDescriptions)
+            let input = AVAssetWriterInput(mediaType: track.mediaType, outputSettings: nil, sourceFormatHint: descriptions.first)
+            if track.mediaType == .video { input.transform = try await track.load(.preferredTransform) }
+            let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
+            output.alwaysCopiesSampleData = false
+            guard reader.canAdd(output), writer.canAdd(input) else { throw ArchiveError.unsupported }
+            reader.add(output)
+            writer.add(input)
+            tracks.append((output, input))
+        }
+        guard tracks.contains(where: { $0.1.mediaType == .video }) else { throw ArchiveError.unsupported }
+        let key = "com.apple.quicktime.still-image-time"
+        let spec: [String: Any] = [
+            kCMMetadataFormatDescriptionMetadataSpecificationKey_Identifier as String: "mdta/" + key,
+            kCMMetadataFormatDescriptionMetadataSpecificationKey_DataType as String: kCMMetadataBaseDataType_SInt8
+        ]
+        var format: CMMetadataFormatDescription?
+        let status = CMMetadataFormatDescriptionCreateWithMetadataSpecifications(
+            allocator: kCFAllocatorDefault, metadataType: kCMMetadataFormatType_Boxed,
+            metadataSpecifications: [spec] as CFArray, formatDescriptionOut: &format
+        )
+        guard status == noErr, let format else { throw ArchiveError.unsupported }
+        let marker = AVAssetWriterInput(mediaType: .metadata, outputSettings: nil, sourceFormatHint: format)
+        let adaptor = AVAssetWriterInputMetadataAdaptor(assetWriterInput: marker)
+        guard writer.canAdd(marker) else { throw ArchiveError.unsupported }
+        writer.add(marker)
+        let duration = try await asset.load(.duration)
+        guard reader.startReading(), writer.startWriting() else { throw ArchiveError.unsupported }
+        defer {
+            if reader.status == .reading { reader.cancelReading() }
+            if writer.status == .writing { writer.cancelWriting() }
+        }
+        writer.startSession(atSourceTime: .zero)
+        let item = AVMutableMetadataItem()
+        item.keySpace = .quickTimeMetadata
+        item.key = key as NSString
+        item.value = NSNumber(value: Int8(0))
+        item.dataType = kCMMetadataBaseDataType_SInt8 as String
+        let stamp = CMTime(value: max(0, timeUs), timescale: 1_000_000)
+        let range = CMTimeRange(start: stamp < duration ? stamp : .zero, duration: CMTime(value: 1, timescale: 30))
+        guard adaptor.append(AVTimedMetadataGroup(items: [item], timeRange: range)) else { throw ArchiveError.unsupported }
+        marker.markAsFinished()
+        // 交替写各轨道，避免音频或视频单独占满写入缓冲区。
+        var open = Set(tracks.indices)
+        while !open.isEmpty {
+            try Task.checkCancellation()
+            guard writer.status == .writing, reader.status != .failed else { throw ArchiveError.unsupported }
+            var advanced = false
+            for index in tracks.indices where open.contains(index) {
+                let (output, input) = tracks[index]
+                guard input.isReadyForMoreMediaData else { continue }
+                advanced = true
+                if let sample = output.copyNextSampleBuffer() {
+                    guard input.append(sample) else { throw ArchiveError.unsupported }
+                } else {
+                    input.markAsFinished()
+                    open.remove(index)
+                }
+            }
+            if !advanced { try await Task.sleep(for: .milliseconds(5)) }
+        }
+        guard reader.status == .completed else { throw ArchiveError.unsupported }
+        await writer.finishWriting()
+        guard writer.status == .completed else { throw ArchiveError.unsupported }
     }
 
     private static func fetch(_ identifier: String) -> PHAsset? {
@@ -288,7 +395,9 @@ enum PhotoArchive {
         progress: @escaping (String, Double) -> Void
     ) async throws -> WrittenFile {
         let name = preferredName ?? filename(for: resource, fallback: fallback ?? "file.bin")
-        let url = directory.appendingPathComponent(name)
+        // 导出文件名和用户文件名分离，防止名为 thumbnail.jpg 的原片被覆盖。
+        let ext = MediaCache.ext(name, default: "bin")
+        let url = directory.appendingPathComponent(UUID().uuidString).appendingPathExtension(ext)
         if FileManager.default.fileExists(atPath: url.path) {
             try FileManager.default.removeItem(at: url)
         }
@@ -339,7 +448,7 @@ enum PhotoArchive {
             let gate = ResumeGate(continuation)
             PHImageManager.default().requestImage(
                 for: asset,
-                targetSize: CGSize(width: 480, height: 480),
+                targetSize: CGSize(width: 384, height: 384),
                 contentMode: .aspectFill,
                 options: options
             ) { image, info in
@@ -359,7 +468,7 @@ enum PhotoArchive {
                     return
                 }
                 DispatchQueue.global(qos: .userInitiated).async {
-                    guard let data = image.jpegData(compressionQuality: 0.82) else {
+                    guard let data = image.jpegData(compressionQuality: 0.74) else {
                         gate.fail(ArchiveError.missingImage)
                         return
                     }

@@ -4,6 +4,71 @@ import PhotosUI
 import SwiftUI
 import UIKit
 
+// 委托回调与请求结束均在主队列，磁盘和网络工作交给 VideoRanges。
+private final class VideoLoader: NSObject, AVAssetResourceLoaderDelegate {
+    private var tasks: [ObjectIdentifier: Task<Void, Never>] = [:]
+    private var remote: URL?
+    private var file: URL?
+
+    func asset(_ url: URL, file: URL) -> AVURLAsset {
+        guard !url.isFileURL, var parts = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        else { return AVURLAsset(url: url) }
+        parts.scheme = "yunce-video"
+        guard let playback = parts.url else { return AVURLAsset(url: url) }
+        self.remote = url
+        self.file = file
+        let asset = AVURLAsset(url: playback)
+        asset.resourceLoader.setDelegate(self, queue: .main)
+        return asset
+    }
+
+    func stop() {
+        for task in tasks.values { task.cancel() }
+        tasks.removeAll()
+    }
+
+    func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
+                        didCancel loadingRequest: AVAssetResourceLoadingRequest) {
+        tasks.removeValue(forKey: ObjectIdentifier(loadingRequest))?.cancel()
+    }
+
+    func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
+                        shouldWaitForLoadingOfRequestedResource request: AVAssetResourceLoadingRequest) -> Bool {
+        guard let remote, let file else { return false }
+        let id = ObjectIdentifier(request)
+        tasks[id] = Task { @MainActor [weak self] in
+            defer { self?.tasks[id] = nil }
+            do {
+                let data = request.dataRequest
+                var offset = max(data?.requestedOffset ?? 0, data?.currentOffset ?? 0)
+                let size = VideoRanges.blockSize
+                while !Task.isCancelled {
+                    let start = offset / size * size
+                    let block = try await VideoRanges.shared.block(remote: remote, file: file, at: start)
+                    guard !Task.isCancelled, !request.isCancelled else { return }
+                    if let info = request.contentInformationRequest {
+                        info.contentType = block.type
+                        info.contentLength = block.total
+                        info.isByteRangeAccessSupported = true
+                    }
+                    guard let data else { break }
+                    let end = data.requestsAllDataToEndOfResource ? block.total
+                        : min(block.total, data.requestedOffset + Int64(data.requestedLength))
+                    let next = min(end, start + Int64(block.bytes.count))
+                    guard offset < next else { break }
+                    data.respond(with: block.bytes.subdata(in: Int(offset - start)..<Int(next - start)))
+                    offset = next
+                    if offset >= end { break }
+                }
+                if !Task.isCancelled { request.finishLoading() }
+            } catch {
+                if !Task.isCancelled { request.finishLoading(with: error) }
+            }
+        }
+        return true
+    }
+}
+
 struct ViewerInput {
     var zoomed = false
     var reserveBottom = false
@@ -292,6 +357,7 @@ final class VideoPlayback {
 
 struct StreamingVideoPlayer: UIViewRepresentable {
     var url: URL
+    var cacheFile: URL
     var attempt: Int
     var poster: UIImage?
     var input: ViewerInput
@@ -320,6 +386,7 @@ struct StreamingVideoPlayer: UIViewRepresentable {
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var parent: StreamingVideoPlayer
+        private let loader = VideoLoader()
         private var loaded: URL?
         private var loadedAttempt = -1
         private var statusObs: NSKeyValueObservation?
@@ -361,7 +428,7 @@ struct StreamingVideoPlayer: UIViewRepresentable {
             resumeAfterScrub = false
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
             try? AVAudioSession.sharedInstance().setActive(true)
-            let asset = AVURLAsset(url: parent.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
+            let asset = loader.asset(parent.url, file: parent.cacheFile)
             let item = AVPlayerItem(asset: asset)
             item.preferredForwardBufferDuration = 2
             let player = AVPlayer(playerItem: item)
@@ -523,6 +590,7 @@ struct StreamingVideoPlayer: UIViewRepresentable {
         }
 
         private func releasePlayer() {
+            loader.stop()
             statusObs?.invalidate()
             controlObs?.invalidate()
             keepUpObs?.invalidate()
@@ -635,6 +703,7 @@ struct StreamingVideoPlayer: UIViewRepresentable {
 
 struct LiveStreamPlayer: UIViewRepresentable {
     var url: URL
+    var cacheFile: URL
     var still: UIImage?
     var input: ViewerInput
     var onBuffer: (Double) -> Void
@@ -663,6 +732,7 @@ struct LiveStreamPlayer: UIViewRepresentable {
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var parent: LiveStreamPlayer
+        private let loader = VideoLoader()
         private var loaded: URL?
         private var observations: [NSKeyValueObservation] = []
         private var endObs: NSObjectProtocol?
@@ -696,7 +766,7 @@ struct LiveStreamPlayer: UIViewRepresentable {
             reportedPercent = -1
             refreshStill()
             view.playerView.isHidden = true
-            let asset = AVURLAsset(url: parent.url)
+            let asset = loader.asset(parent.url, file: parent.cacheFile)
             let item = AVPlayerItem(asset: asset)
             item.preferredForwardBufferDuration = 3
             let player = AVPlayer(playerItem: item)
@@ -819,6 +889,7 @@ struct LiveStreamPlayer: UIViewRepresentable {
         }
 
         private func releasePlayer() {
+            loader.stop()
             observations.forEach { $0.invalidate() }
             observations.removeAll()
             if let endObs {

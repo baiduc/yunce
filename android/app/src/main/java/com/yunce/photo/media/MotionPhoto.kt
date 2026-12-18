@@ -68,7 +68,14 @@ object MotionPhoto {
         return head.size >= 2 && head[0] == 0xFF.toByte() && head[1] == 0xD8.toByte()
     }
 
-    fun isMp4(file: File): Boolean = hasFtyp(file, 0)
+    fun isMp4(file: File): Boolean {
+        val header = head(file, 12)
+        if (header.size != 12) return false
+        val brand = String(header, 8, 4, Charsets.ISO_8859_1)
+        // QuickTime MOV 也有 ftyp，不能直接当作 MP4 嵌入。
+        return String(header, 4, 4, Charsets.ISO_8859_1) == "ftyp" &&
+            (brand.startsWith("iso") || brand.startsWith("mp4") || brand in setOf("avc1", "M4V ", "MSNV"))
+    }
 
     fun isHeif(file: File): Boolean {
         val head = String(head(file, 32), Charsets.ISO_8859_1)
@@ -78,8 +85,8 @@ object MotionPhoto {
 
     fun write(jpeg: File, mp4: File, dest: File, timestampUs: Long) {
         val app1 = app1Segment(xmpPacket(mp4.length(), timestampUs))
-        FileInputStream(jpeg).use { input ->
-            FileOutputStream(dest).use { output ->
+        FileInputStream(jpeg).buffered(128 * 1024).use { input ->
+            FileOutputStream(dest).buffered(128 * 1024).use { output ->
                 val soi = ByteArray(2)
                 readFully(input, soi)
                 if (soi[0] != 0xFF.toByte() || soi[1] != 0xD8.toByte()) {
@@ -91,7 +98,7 @@ object MotionPhoto {
             }
         }
         FileOutputStream(dest, true).use { output ->
-            mp4.inputStream().use { it.copyTo(output) }
+            mp4.inputStream().use { it.copyTo(output, 256 * 1024) }
         }
     }
 
@@ -118,23 +125,30 @@ object MotionPhoto {
             muxer = created
             val map = HashMap<Int, Int>()
             var rotation = 0
+            var hasVideo = false
+            var capacity = 4 * 1024 * 1024
             for (index in 0 until extractor.trackCount) {
                 val format = extractor.getTrackFormat(index)
                 val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
                 if (!mime.startsWith("video/") && !mime.startsWith("audio/")) continue
+                if (mime.startsWith("video/")) hasVideo = true
+                if (format.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
+                    capacity = max(capacity, format.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE).coerceAtMost(32 * 1024 * 1024))
+                }
                 extractor.selectTrack(index)
                 map[index] = created.addTrack(format)
                 if (mime.startsWith("video/") && format.containsKey(MediaFormat.KEY_ROTATION)) {
                     rotation = format.getInteger(MediaFormat.KEY_ROTATION)
                 }
             }
-            if (map.isEmpty()) return false
+            if (!hasVideo) return false
             if (rotation != 0) created.setOrientationHint(rotation)
             created.start()
             started = true
-            val buffer = ByteBuffer.allocate(1024 * 1024)
+            val buffer = ByteBuffer.allocateDirect(capacity)
             val info = MediaCodec.BufferInfo()
             while (true) {
+                buffer.clear()
                 info.offset = 0
                 info.size = extractor.readSampleData(buffer, 0)
                 if (info.size < 0) break

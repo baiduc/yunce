@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 
 enum PhotoKind: String, Codable {
     case image
@@ -51,6 +52,7 @@ struct CloudPhoto: Identifiable, Hashable, Decodable {
     var videoType: String?
     var hasImage: Bool
     var hasVideo: Bool
+    var hasThumbnail: Bool?
     var contentId: String?
     var deduped: Bool
     var latitude: Double?
@@ -73,19 +75,26 @@ struct PhotoSection: Identifiable {
     var title: String { YunCeFormat.dayTitle(day) }
 }
 
-struct UploadJob: Identifiable, Equatable {
-    var id: UUID
-    var localIdentifier: String
-    var title: String
-    var phase: String
-    var progress: Double
+@Observable
+final class UploadJob: Identifiable, Equatable {
+    let id = UUID()
+    let localIdentifier: String
+    var title = "照片"
+    var phase = "等待上传"
+    var progress = 0.0
     var error: String?
-    var speedText: String = ""
-    var speedBytes: Double = 0
+    var speedText = ""
+    var speedBytes = 0.0
     var bytesSent: Int64 = 0
     var bytesExpected: Int64 = 0
     var uploadSession: String?
     var exportDirectory: String?
+
+    init(localIdentifier: String) {
+        self.localIdentifier = localIdentifier
+    }
+
+    static func == (lhs: UploadJob, rhs: UploadJob) -> Bool { lhs === rhs }
 }
 
 struct UploadLogLine: Identifiable, Equatable {

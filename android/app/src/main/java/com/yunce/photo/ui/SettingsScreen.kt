@@ -39,7 +39,10 @@ fun SettingsScreen(model: AppModel, onDismiss: () -> Unit) {
     val context = LocalContext.current
     var cacheText by remember { mutableStateOf("正在计算") }
     var versionTick by remember { mutableIntStateOf(0) }
-    LaunchedEffect(versionTick) { cacheText = model.cacheSizeText() }
+    LaunchedEffect(versionTick) {
+        if (versionTick > 0) model.clearCache()
+        cacheText = model.cacheSizeText()
+    }
     val version = remember {
         val info = if (Build.VERSION.SDK_INT >= 33) {
             context.packageManager.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0))
@@ -92,7 +95,6 @@ fun SettingsScreen(model: AppModel, onDismiss: () -> Unit) {
             SectionTitle("本机缓存")
             Text(cacheText, color = colors.ink, fontSize = 14.sp)
             TextButton(onClick = {
-                model.clearCache()
                 versionTick += 1
             }) { Text("清除缓存", color = colors.ink) }
 

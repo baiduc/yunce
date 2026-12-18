@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import UniformTypeIdentifiers
 
 struct UploadSessionMismatch: Error {}
 
@@ -9,12 +10,12 @@ enum APIError: LocalizedError {
     case transport(URLError)
     case decoding
 
-    var canResumePUT: Bool {
+    var canResumeUpload: Bool {
         switch self {
         case .transport(let error):
-            return error.code == .timedOut || error.code == .networkConnectionLost
+            return [.timedOut, .networkConnectionLost, .notConnectedToInternet, .cannotConnectToHost].contains(error.code)
         case .server(let status, _):
-            return status == 408
+            return [408, 502, 503, 504].contains(status)
         default:
             return false
         }
@@ -73,6 +74,118 @@ enum MediaRole: String {
         case .image: "image"
         case .video: "video"
         }
+    }
+}
+
+// AVPlayer 和“保存到相册”共享相同的字节区间。只把完整的文件交给 Photos。
+actor VideoRanges {
+    static let shared = VideoRanges()
+    static let blockSize: Int64 = 1024 * 1024
+    struct Block: Codable {
+        let bytes: Data
+        let total: Int64
+        let type: String
+    }
+    private var fetching: [URL: Task<Block, Error>] = [:]
+
+    func block(remote: URL, file: URL, at start: Int64, cache: Bool = true) async throws -> Block {
+        let folder = file.deletingLastPathComponent().appendingPathComponent("ranges", isDirectory: true)
+        let path = folder.appendingPathComponent(String(start))
+        if let task = fetching[path] { return try await task.value }
+        if FileManager.default.fileExists(atPath: file.path) {
+            return try Self.readLocal(file, start: start)
+        }
+        if let encoded = try? Data(contentsOf: path),
+           let cached = try? PropertyListDecoder().decode(Block.self, from: encoded),
+           cached.total > start,
+           Int64(cached.bytes.count) == min(Self.blockSize, cached.total - start) { return cached }
+        let task = Task<Block, Error> {
+            var request = URLRequest(url: remote, cachePolicy: .reloadIgnoringLocalCacheData)
+            request.setValue("bytes=\(start)-\(start + Self.blockSize - 1)", forHTTPHeaderField: "Range")
+            request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+            let (temporary, response) = try await URLSession.shared.download(for: request)
+            defer { try? FileManager.default.removeItem(at: temporary) }
+            guard let http = response as? HTTPURLResponse else { throw APIError.decoding }
+            if http.statusCode == 200 {
+                let actual = try temporary.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+                guard actual > 0, http.expectedContentLength < 0 || Int64(actual) == http.expectedContentLength else {
+                    throw APIError.decoding
+                }
+                // 兼容没有 Range 支持的旧服务，使用下载任务避免整个视频进入内存。
+                try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if !FileManager.default.fileExists(atPath: file.path) {
+                    try FileManager.default.moveItem(at: temporary, to: file)
+                }
+                return try Self.readLocal(file, start: start)
+            }
+            guard http.statusCode == 206,
+                  let range = http.value(forHTTPHeaderField: "Content-Range"),
+                  let end = range.split(separator: "/").last,
+                  let total = Int64(end), total > start else { throw APIError.decoding }
+            let length = min(Self.blockSize, total - start)
+            guard range == "bytes \(start)-\(start + length - 1)/\(total)" else { throw APIError.decoding }
+            let data = try Data(contentsOf: temporary)
+            guard Int64(data.count) == length else { throw APIError.decoding }
+            let type = http.mimeType.flatMap { UTType(mimeType: $0) } ?? UTType(filenameExtension: file.pathExtension) ?? .mpeg4Movie
+            let result = Block(bytes: data, total: total, type: type.identifier)
+            // 可用空间不足时仍允许在线播放。
+            if cache {
+                try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                try? PropertyListEncoder().encode(result).write(to: path, options: .atomic)
+            }
+            return result
+        }
+        fetching[path] = task
+        defer { fetching[path] = nil }
+        return try await task.value
+    }
+
+    private static func readLocal(_ file: URL, start: Int64) throws -> Block {
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        let total = Int64(try handle.seekToEnd())
+        guard total > start else { throw APIError.decoding }
+        try handle.seek(toOffset: UInt64(start))
+        let bytes = try handle.read(upToCount: Int(blockSize)) ?? Data()
+        guard Int64(bytes.count) == min(blockSize, total - start) else { throw APIError.decoding }
+        let type = UTType(filenameExtension: file.pathExtension) ?? .mpeg4Movie
+        return Block(bytes: bytes, total: total, type: type.identifier)
+    }
+
+    func save(remote: URL, file: URL, progress: @escaping (Double) -> Void) async throws -> URL {
+        let manager = FileManager.default
+        let folder = file.deletingLastPathComponent()
+        try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+        if let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0 {
+            progress(1)
+            return file
+        }
+        let temp = folder.appendingPathComponent(UUID().uuidString + ".part")
+        defer { try? manager.removeItem(at: temp) }
+        try Data().write(to: temp)
+        let output = try FileHandle(forWritingTo: temp)
+        defer { try? output.close() }
+        var offset: Int64 = 0
+        var total: Int64?
+        var last = Date.distantPast
+        repeat {
+            try Task.checkCancellation()
+            let part = try await block(remote: remote, file: file, at: offset, cache: false)
+            if manager.fileExists(atPath: file.path) { progress(1); return file }
+            guard total == nil || total == part.total else { throw APIError.decoding }
+            total = part.total
+            try output.write(contentsOf: part.bytes)
+            offset += Int64(part.bytes.count)
+            if Date().timeIntervalSince(last) >= 0.1 {
+                last = Date()
+                progress(Double(offset) / Double(part.total))
+            }
+        } while offset != total
+        try output.synchronize()
+        try manager.moveItem(at: temp, to: file)
+        try? manager.removeItem(at: folder.appendingPathComponent("ranges"))
+        progress(1)
+        return file
     }
 }
 
@@ -324,10 +437,7 @@ final class APIClient {
         _ = try await data(for: request)
     }
 
-    func storedCopy(of bundle: ExportBundle, base: URL) async throws -> CloudPhoto? {
-        let digest = try await Task.detached(priority: .userInitiated) {
-            try ContentDigest.hex(kind: bundle.kind, image: bundle.imageURL, video: bundle.videoURL)
-        }.value
+    func storedCopy(of bundle: ExportBundle, base: URL, digest: String) async throws -> CloudPhoto? {
         var request = makeRequest(base: base, path: "v1/photos/digest", method: "POST", query: [])
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         var object: [String: Any] = ["sha256": digest]
@@ -368,6 +478,7 @@ final class APIClient {
 
     func uploadParts(
         session: String,
+        digest: String,
         bundle: ExportBundle,
         base: URL,
         progress: @escaping (Int64, Int64, Bool) -> Void,
@@ -379,20 +490,25 @@ final class APIClient {
         let total = imageSize + videoSize + thumbSize
         let log: (String) -> Void = { trace("[\(session.prefix(8))] \($0)") }
         var retries = 0
+        var confirming = false
         while true {
             try Task.checkCancellation()
             // 重连后以电脑确认的位置为准，不能用 URLSession 已送入缓冲区的字节数。
-            let opened = try await openUpload(
-                session: session, base: base, image: imageSize, video: videoSize, thumbnail: thumbSize
-            )
-            let parts = [
-                ("image", bundle.imageURL, imageSize, opened.image),
-                ("video", bundle.videoURL, videoSize, opened.video),
-                ("thumbnail", bundle.thumbnailURL, thumbSize, opened.thumbnail)
-            ]
-            var confirmed = opened.image + opened.video + opened.thumbnail
-            progress(confirmed, total, false)
             do {
+                if confirming, let stored = try await storedCopy(of: bundle, base: base, digest: digest) {
+                    return stored
+                }
+                confirming = false
+                let opened = try await openUpload(
+                    session: session, digest: digest, base: base, image: imageSize, video: videoSize, thumbnail: thumbSize
+                )
+                let parts = [
+                    ("image", bundle.imageURL, imageSize, opened.image),
+                    ("video", bundle.videoURL, videoSize, opened.video),
+                    ("thumbnail", bundle.thumbnailURL, thumbSize, opened.thumbnail)
+                ]
+                var confirmed = opened.image + opened.video + opened.thumbnail
+                progress(confirmed, total, false)
                 for (role, file, size, offset) in parts {
                     guard let file, offset < size else { continue }
                     // 每个请求只捕获其他文件的固定字节数，避免异步进度回调改写下一项。
@@ -405,21 +521,22 @@ final class APIClient {
                     }
                     confirmed = otherBytes + size
                 }
-                break
-            } catch let error as APIError where error.canResumePUT && retries < 2 {
                 try Task.checkCancellation()
+                progress(total, total, true)
+                confirming = true
+                log("文件已交完，开始等电脑保存")
+                let saving = Date()
+                let photo = try await finishUpload(session: session, bundle: bundle, base: base)
+                log("电脑保存完成，用了 \(spanText(Date().timeIntervalSince(saving)))")
+                return photo
+            } catch let error as APIError where error.canResumeUpload && retries < 3 {
+                try Task.checkCancellation()
+                let wait = [2, 5, 15][retries]
                 retries += 1
-                log("传输中断，\(retries) 秒后重新核对断点（\(retries)/2）")
-                try await Task.sleep(for: .seconds(retries))
+                log("传输中断，\(wait) 秒后重新核对断点（\(retries)/3）")
+                try await Task.sleep(for: .seconds(wait))
             }
         }
-        try Task.checkCancellation()
-        progress(total, total, true)
-        log("文件已交完，开始等电脑保存")
-        let saving = Date()
-        let photo = try await finishUpload(session: session, bundle: bundle, base: base)
-        log("电脑保存完成，用了 \(spanText(Date().timeIntervalSince(saving)))")
-        return photo
     }
 
     func upload(bundle: ExportBundle, base: URL, progress: @escaping (Int64, Int64) -> Void) async throws -> CloudPhoto {
@@ -495,14 +612,14 @@ final class APIClient {
     private static func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let seconds = ISO8601DateFormatter()
+        seconds.formatOptions = [.withInternetDateTime]
+        let precise = ISO8601DateFormatter()
+        precise.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         decoder.dateDecodingStrategy = .custom { decoder in
             let container = try decoder.singleValueContainer()
             let value = try container.decode(String.self)
-            let formatter = ISO8601DateFormatter()
-            formatter.formatOptions = [.withInternetDateTime]
-            if let date = formatter.date(from: value) { return date }
-            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            if let date = formatter.date(from: value) { return date }
+            if let date = seconds.date(from: value) ?? precise.date(from: value) { return date }
             throw DecodingError.dataCorruptedError(in: container, debugDescription: value)
         }
         do {
@@ -514,6 +631,7 @@ final class APIClient {
 
     private func openUpload(
         session: String,
+        digest: String,
         base: URL,
         image: Int64,
         video: Int64,
@@ -523,6 +641,7 @@ final class APIClient {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: [
             "id": session,
+            "sha256": digest,
             "image": NSNumber(value: image),
             "video": NSNumber(value: video),
             "thumbnail": NSNumber(value: thumbnail)
@@ -651,6 +770,9 @@ final class APIClient {
         var request = makeRequest(base: base, path: "v1/uploads/\(session)/complete", method: "POST", query: [])
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let (status, payload) = try await transfers.exchange(request: request, file: temporary)
+        if status == 409 && APIError.explain(data: payload, status: status).contains("校验失败") {
+            throw UploadSessionMismatch()
+        }
         guard (200...299).contains(status) else {
             throw APIError.server(status: status, message: APIError.explain(data: payload, status: status))
         }
@@ -735,6 +857,7 @@ private final class ByteProgress: @unchecked Sendable {
 private final class TransferBox {
     var data = Data()
     var progress: ((Double) -> Void)?
+    var lastReport: TimeInterval = 0
     var uploadProgress: ((Int64, Int64) -> Void)?
     var destination: URL?
     var downloadResult: URL?
@@ -976,6 +1099,9 @@ private final class TransferCenter: NSObject, URLSessionDataDelegate, URLSession
         lock.unlock()
         guard let destination else { return }
         do {
+            let size = (try location.resourceValues(forKeys: [.fileSizeKey])).fileSize ?? 0
+            let expected = downloadTask.countOfBytesExpectedToReceive
+            guard size > 0, expected < 0 || Int64(size) == expected else { throw APIError.decoding }
             try FileManager.default.createDirectory(
                 at: destination.deletingLastPathComponent(),
                 withIntermediateDirectories: true
@@ -1038,7 +1164,13 @@ private final class TransferCenter: NSObject, URLSessionDataDelegate, URLSession
 
     private func report(_ task: URLSessionTask, fraction: Double) {
         lock.lock()
-        let progress = boxes[task.taskIdentifier]?.progress
+        let now = ProcessInfo.processInfo.systemUptime
+        guard let box = boxes[task.taskIdentifier], fraction >= 1 || now - box.lastReport >= 0.1 else {
+            lock.unlock()
+            return
+        }
+        box.lastReport = now
+        let progress = box.progress
         lock.unlock()
         progress?(min(max(fraction, 0), 1))
     }

@@ -168,8 +168,7 @@ class ApiClient {
         execute(request, jsonClient).close()
     }
 
-    fun storedCopy(bundle: ExportBundle, base: String): CloudPhoto? = attempt {
-        val digest = ContentDigest.hex(bundle.kind.wire, bundle.image, bundle.video)
+    fun storedCopy(bundle: ExportBundle, base: String, digest: String): CloudPhoto? = attempt {
         val objectJson = JSONObject().put("sha256", digest)
         if (bundle.latitude != null && bundle.longitude != null) {
             objectJson.put("latitude", bundle.latitude)
@@ -222,6 +221,7 @@ class ApiClient {
         sessionId: String,
         bundle: ExportBundle,
         base: String,
+        digest: String,
         trace: (String) -> Unit = {},
         progress: (sent: Long, expected: Long, committed: Boolean) -> Unit,
     ): CloudPhoto = attempt {
@@ -233,7 +233,7 @@ class ApiClient {
         val files = arrayOf(bundle.image, bundle.video, bundle.thumbnail)
         val roles = arrayOf("image", "video", "thumbnail")
         val total = sizes.sum()
-        val opened = openSession(sessionId, base, sizes)
+        val opened = openSession(sessionId, base, sizes, digest)
         val at = LongArray(3) { index -> opened[index].coerceAtMost(sizes[index]) }
         fun report(committed: Boolean) = progress(at.sum(), total, committed)
         report(true)
@@ -256,9 +256,10 @@ class ApiClient {
         photo
     }
 
-    private fun openSession(sessionId: String, base: String, sizes: LongArray): LongArray {
+    private fun openSession(sessionId: String, base: String, sizes: LongArray, digest: String): LongArray {
         val body = JSONObject()
             .put("id", sessionId)
+            .put("sha256", digest)
             .put("image", sizes[0])
             .put("video", sizes[1])
             .put("thumbnail", sizes[2])
@@ -312,7 +313,7 @@ class ApiClient {
                 override fun writeTo(sink: BufferedSink) {
                     RandomAccessFile(file, "r").use { input ->
                         input.seek(startAt)
-                        val buffer = ByteArray(32 * 1024)
+                        val buffer = ByteArray(128 * 1024)
                         var left = length
                         var handed = 0L
                         var reported = -1L
@@ -323,7 +324,6 @@ class ApiClient {
                             val flushStarted = System.nanoTime()
                             flushing.set(true)
                             sink.write(buffer, 0, count)
-                            sink.flush()
                             flushing.set(false)
                             val flushMs = (System.nanoTime() - flushStarted) / 1_000_000
                             left -= count
@@ -440,7 +440,12 @@ class ApiClient {
             .post(body.toString().toRequestBody("application/json".toMediaType()))
             .header("Accept", "application/json")
             .build()
-        val payload = data(request, transferClient)
+        val payload = try {
+            data(request, transferClient)
+        } catch (error: ApiException.Server) {
+            if (error.status == 409 && error.message?.contains("校验失败") == true) throw UploadSessionMismatch()
+            throw error
+        }
         return parseCloudPhoto(JSONObject(payload))
     }
 
@@ -488,24 +493,34 @@ class ApiClient {
                     throw ApiException.Server(response.code, ApiException.explain(text, response.code))
                 }
                 val total = payload.contentLength()
-                val partial = File(destination.parentFile, destination.name + ".part")
-                partial.outputStream().use { output ->
-                    val source = payload.byteStream()
-                    val buffer = ByteArray(256 * 1024)
-                    var sent = 0L
-                    while (true) {
-                        if (call.isCanceled()) throw CancellationException()
-                        val read = source.read(buffer)
-                        if (read < 0) break
-                        output.write(buffer, 0, read)
-                        sent += read
-                        if (total > 0) progress((sent.toDouble() / total).coerceIn(0.0, 1.0))
+                val partial = File.createTempFile("download-", ".part", destination.parentFile)
+                try {
+                    partial.outputStream().use { output ->
+                        val source = payload.byteStream()
+                        val buffer = ByteArray(256 * 1024)
+                        var sent = 0L
+                        var lastReport = 0L
+                        while (true) {
+                            if (call.isCanceled()) throw CancellationException()
+                            val read = source.read(buffer)
+                            if (read < 0) break
+                            output.write(buffer, 0, read)
+                            sent += read
+                            if (total > 0) {
+                                val now = System.currentTimeMillis()
+                                if (now - lastReport >= 100L) {
+                                    lastReport = now
+                                    progress((sent.toDouble() / total).coerceIn(0.0, 1.0))
+                                }
+                            }
+                        }
                     }
-                }
-                if (call.isCanceled()) throw CancellationException()
-                if (destination.exists()) destination.delete()
-                if (!partial.renameTo(destination)) {
-                    partial.copyTo(destination, overwrite = true)
+                    if (call.isCanceled()) throw CancellationException()
+                    if (partial.length() == 0L || total >= 0 && partial.length() != total) {
+                        throw IOException("下载不完整，请重试")
+                    }
+                    if (!partial.renameTo(destination)) throw IOException("无法保存缓存")
+                } finally {
                     partial.delete()
                 }
                 progress(1.0)

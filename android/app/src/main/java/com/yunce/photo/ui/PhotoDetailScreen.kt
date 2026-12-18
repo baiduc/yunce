@@ -95,13 +95,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.C
-import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import com.yunce.photo.media.PhotoArchive
 import com.yunce.photo.media.Access
 import com.yunce.photo.media.decodePreview
 import com.yunce.photo.model.AppModel
@@ -111,7 +111,6 @@ import com.yunce.photo.model.PhotoKind
 import com.yunce.photo.model.YunCeFormat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -174,8 +173,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
     val density = LocalDensity.current
     var currentId by remember { mutableStateOf(initial.id) }
     var loadKey by remember { mutableStateOf(0) }
-    val item = model.photos.firstOrNull { it.id == currentId } ?: initial
-    var still by remember { mutableStateOf<ImageBitmap?>(null) }
+    val item = model.photos.getOrNull(model.photoIndex(currentId)) ?: initial
     var stillFor by remember { mutableStateOf<String?>(null) }
     var remoteVideo by remember { mutableStateOf<String?>(null) }
     var videoFor by remember { mutableStateOf<String?>(null) }
@@ -220,7 +218,9 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
             .setBufferDurationsMs(500, 30_000, 200, 400)
             .setBackBuffer(30_000, true)
             .build()
-        ExoPlayer.Builder(context).setLoadControl(control).build()
+        ExoPlayer.Builder(context)
+            .setMediaSourceFactory(androidx.media3.exoplayer.source.DefaultMediaSourceFactory(model.videos.factory))
+            .setLoadControl(control).build()
     }
     var videoTick by remember { mutableIntStateOf(0) }
     var livePlayback by remember { mutableStateOf(false) }
@@ -244,7 +244,6 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
 
     fun rememberStill(id: String, image: ImageBitmap) {
         stills[id] = image
-        still = image
         stillFor = id
         stillOrder.remove(id)
         stillOrder.addLast(id)
@@ -252,6 +251,20 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
             val dropped = stillOrder.removeFirst()
             if (dropped != id) stills.remove(dropped)
         }
+    }
+
+    suspend fun showStill(subject: CloudPhoto) {
+        imageProgressFor = subject.id
+        val decoded = stills[subject.id] ?: run {
+            imageProgress = 0f
+            val file = model.file(subject, MediaRole.Image) { value ->
+                if (imageProgressFor == subject.id) imageProgress = value.toFloat()
+            }
+            withContext(Dispatchers.IO) { decodePreview(file, 2048)?.asImageBitmap() }
+        }
+        if (currentId != subject.id) return
+        if (decoded != null) rememberStill(subject.id, decoded)
+        imageProgress = null
     }
 
     val liveUrl = if (item.kind == PhotoKind.Live && liveFor == item.id) liveVideo else null
@@ -272,8 +285,9 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
         started = false
         player.stop()
         player.clearMediaItems()
-        val subject = model.photos.firstOrNull { it.id == currentId } ?: initial
-        val index = model.photos.indexOfFirst { it.id == subject.id }
+        frameTarget.orientKey = Int.MIN_VALUE
+        val subject = item
+        val index = model.photoIndex(subject.id)
         launch { model.loadThumb(subject.id) }
         model.photos.getOrNull(index - 1)?.let { launch { model.loadThumb(it.id) } }
         model.photos.getOrNull(index + 1)?.let { launch { model.loadThumb(it.id) } }
@@ -285,16 +299,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                     liveVideo = null
                     liveFor = null
                     playToken += 1
-                    imageProgressFor = subject.id
-                    imageProgress = 0f
-                    val file = model.file(subject, MediaRole.Image) { value ->
-                        if (imageProgressFor == subject.id) imageProgress = value.toFloat()
-                    }
-                    if (currentId != subject.id) return@LaunchedEffect
-                    val decoded = withContext(Dispatchers.IO) { decodePreview(file, 4096)?.asImageBitmap() }
-                    if (currentId != subject.id) return@LaunchedEffect
-                    if (decoded != null) rememberStill(subject.id, decoded)
-                    if (imageProgressFor == subject.id) imageProgress = null
+                    showStill(subject)
                 }
                 PhotoKind.Video -> {
                     liveVideo = null
@@ -322,32 +327,26 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                     }
                     liveVideo = null
                     liveFor = subject.id
-                    liveBuffer = 0f
-                    imageProgressFor = subject.id
-                    imageProgress = 0f
-                    val imageJob = async {
-                        model.file(subject, MediaRole.Image) { value ->
-                            if (imageProgressFor == subject.id) imageProgress = value.toFloat()
-                        }
-                    }
-                    val videoJob = async {
-                        model.file(subject, MediaRole.Video) { value ->
-                            if (currentId == subject.id && liveVideo == null) {
-                                liveBuffer = if (value >= 1.0) null else value.toFloat().coerceIn(0f, 0.99f)
-                            }
-                        }
-                    }
-                    val image = imageJob.await()
-                    if (currentId != subject.id) return@LaunchedEffect
-                    val decoded = withContext(Dispatchers.IO) { decodePreview(image, 4096)?.asImageBitmap() }
-                    if (currentId != subject.id) return@LaunchedEffect
-                    if (decoded != null) rememberStill(subject.id, decoded)
-                    if (imageProgressFor == subject.id) imageProgress = null
-                    val video = videoJob.await()
-                    if (currentId != subject.id) return@LaunchedEffect
-                    liveRotation = withContext(Dispatchers.IO) { readVideoRotation(video) }
-                    liveVideo = video.toURI().toString()
                     liveBuffer = null
+                    showStill(subject)
+                    if (currentId != subject.id) return@LaunchedEffect
+                    val url = model.videoPlaybackUrl(subject)
+                    if (url == null) {
+                        liveVideo = null
+                        liveFor = null
+                        failure = "还没有连上电脑"
+                        return@LaunchedEffect
+                    }
+                    liveRotation = withContext(Dispatchers.IO) {
+                        if (!url.startsWith("file:")) {
+                            0
+                        } else {
+                            val local = runCatching { File(java.net.URI(url)) }.getOrNull()
+                            if (local != null && local.isFile) readVideoRotation(local) else 0
+                        }
+                    }
+                    if (currentId != subject.id) return@LaunchedEffect
+                    liveVideo = url
                     playToken += 1
                 }
             }
@@ -359,13 +358,32 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
         }
     }
 
+    LaunchedEffect(currentId, zoom > 1.5f, stillFor) {
+        if (zoom <= 1.5f || stillFor != currentId || !item.hasImage) return@LaunchedEffect
+        val image = stills[currentId] ?: return@LaunchedEffect
+        val limit = if (Runtime.getRuntime().maxMemory() >= 384L * 1024 * 1024) 4096 else 2560
+        if (max(image.width, image.height) >= min(limit, max(item.width, item.height))) return@LaunchedEffect
+        delay(180)
+        try {
+            val file = model.file(item, MediaRole.Image) {}
+            val larger = withContext(Dispatchers.IO) { decodePreview(file, limit)?.asImageBitmap() }
+            if (larger != null && larger.width > image.width && item.id == currentId) {
+                rememberStill(currentId, larger)
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            // 已显示的预览仍可使用。
+        }
+    }
+
     LaunchedEffect(playToken) {
         if (playToken == 0) return@LaunchedEffect
         val video = if (videoFor == currentId) remoteVideo else null
         val live = if (liveFor == currentId) liveVideo else null
         if (video != null) {
             livePlayback = false
-            player.setMediaItem(MediaItem.fromUri(video))
+            player.setMediaItem(model.videos.item(video, currentId))
             player.prepare()
             player.playWhenReady = true
             return@LaunchedEffect
@@ -374,7 +392,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
         introDone = false
         liveSurface = false
         livePlayback = true
-        player.setMediaItem(MediaItem.fromUri(url))
+        player.setMediaItem(model.videos.item(url, currentId))
         player.prepare()
         player.playWhenReady = false
         while (player.mediaItemCount > 0 && livePlayback) {
@@ -398,17 +416,28 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
         }
     }
 
-    LaunchedEffect(player, remoteVideo) {
-        while (true) {
+    LaunchedEffect(player, remoteVideo, videoFor, currentId, chrome) {
+        val trackingVideo = videoFor == currentId && remoteVideo != null
+        while (trackingVideo) {
             val length = player.duration
             if (!scrubbing && length > 0) {
-                duration = length.toFloat()
-                position = player.currentPosition.toFloat()
-                playing = player.isPlaying
-                buffering = player.playbackState == Player.STATE_BUFFERING && player.playWhenReady
-                if (player.isPlaying) started = true
+                val nextDuration = length.toFloat()
+                val nextPosition = player.currentPosition.toFloat()
+                val nextPlaying = player.isPlaying
+                val nextBuffering = player.playbackState == Player.STATE_BUFFERING && player.playWhenReady
+                if (duration != nextDuration) duration = nextDuration
+                if (!chrome || kotlin.math.abs(position - nextPosition) >= 250f || nextPlaying != playing) {
+                    position = nextPosition
+                }
+                if (playing != nextPlaying) playing = nextPlaying
+                if (buffering != nextBuffering) buffering = nextBuffering
+                if (nextPlaying && !started) started = true
+            } else {
+                val nextBuffering = player.playbackState == Player.STATE_BUFFERING && player.playWhenReady
+                if (buffering != nextBuffering) buffering = nextBuffering
+                if (player.isPlaying && !started) started = true
             }
-            delay(200)
+            delay(if (chrome) 200 else 500)
         }
     }
 
@@ -429,7 +458,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
     }
 
     fun neighbor(direction: Int): CloudPhoto? {
-        val index = model.photos.indexOfFirst { it.id == currentId }
+        val index = model.photoIndex(currentId)
         if (index < 0) return null
         val next = index + direction
         return model.photos.getOrNull(next)
@@ -487,17 +516,20 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
     }
     LaunchedEffect(pendingWriteSave) {
         if (!pendingWriteSave) return@LaunchedEffect
-        pendingWriteSave = false
-        val subject = model.photos.firstOrNull { it.id == currentId } ?: initial
+        val subject = item
         saving = true
         failure = null
         try {
-            model.saveToLibrary(subject) {
+            val result = model.saveToLibrary(subject) {
                 progress = it.toFloat()
                 status = "正在保存到相册"
             }
             status = ""
-            notice = if (subject.kind == PhotoKind.Live) "已保存到相册，按住即可播放实况" else "已保存到相册"
+            notice = when {
+                result == PhotoArchive.Saved.Separate -> "设备未能合成动态照片，已分别保存原图和视频"
+                subject.kind == PhotoKind.Live -> "已保存到相册，按住即可播放实况"
+                else -> "已保存到相册"
+            }
             haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
         } catch (_: CancellationException) {
         } catch (error: Exception) {
@@ -505,6 +537,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
             failure = error.message
         } finally {
             saving = false
+            pendingWriteSave = false
         }
     }
 
@@ -701,6 +734,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                                 isFocusable = false
                                 alpha = 0f
                                 setOnTouchListener { _, _ -> false }
+                                frameTarget.orientKey = Int.MIN_VALUE
                                 player.setVideoTextureView(this)
                                 val upstream = surfaceTextureListener
                                 surfaceTextureListener = object : TextureView.SurfaceTextureListener {
@@ -921,6 +955,7 @@ private class LiveFrameTarget {
     var stillWidth: Int = 0
     var stillHeight: Int = 0
     var rotation: Int = 0
+    var orientKey: Int = Int.MIN_VALUE
 }
 
 private fun readVideoRotation(file: File): Int {
@@ -942,17 +977,20 @@ private fun readVideoRotation(file: File): Int {
 private fun normalizeDegrees(value: Int): Int = ((value % 360) + 360) % 360
 
 private fun orientLiveVideo(view: TextureView, player: ExoPlayer, target: LiveFrameTarget) {
-    val width = view.width.toFloat()
-    val height = view.height.toFloat()
-    if (width <= 0f || height <= 0f) return
+    val width = view.width
+    val height = view.height
+    if (width <= 0 || height <= 0) return
     val rotation = liveVideoRotation(player, target)
+    val key = (width shl 16) xor height xor (rotation shl 2)
+    if (target.orientKey == key) return
+    target.orientKey = key
     val matrix = Matrix()
     if (rotation != 0) {
         val pivotX = width / 2f
         val pivotY = height / 2f
         matrix.postRotate(rotation.toFloat(), pivotX, pivotY)
         val rotated = RectF()
-        matrix.mapRect(rotated, RectF(0f, 0f, width, height))
+        matrix.mapRect(rotated, RectF(0f, 0f, width.toFloat(), height.toFloat()))
         matrix.postScale(width / rotated.width(), height / rotated.height(), pivotX, pivotY)
     }
     view.setTransform(matrix)

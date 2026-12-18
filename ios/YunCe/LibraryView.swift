@@ -176,7 +176,7 @@ struct LibraryView: View {
                             .foregroundStyle(Theme.danger)
                             .padding(.horizontal, 18)
                     }
-                    ForEach(model.photos.groupedByDay()) { section in
+                    ForEach(model.sections) { section in
                         Text(section.title)
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Theme.ink)
@@ -258,7 +258,7 @@ struct LibraryView: View {
             Button("查看", systemImage: "eye") { opened = photo }
             Button("删除", systemImage: "trash", role: .destructive) { pendingDelete = photo }
         }
-        .onAppear { model.loadThumb(photo.id) }
+        .task(id: photo.id) { await model.loadThumb(photo.id) }
     }
 
     private func thumb(_ photo: CloudPhoto) -> some View {
@@ -324,7 +324,7 @@ struct LibraryView: View {
     }
 
     private var runningSpeed: String? {
-        let running = model.uploads.filter { model.isRunning($0.id) }
+        let running = model.runningJobs
         guard !running.isEmpty else { return nil }
         if running.count == 1 {
             let text = running[0].speedText
@@ -345,7 +345,7 @@ struct LibraryView: View {
         if let active = model.activeJob {
             return "\(active.title) · \(active.phase)"
         }
-        let failed = model.uploads.filter { $0.error != nil }.count
+        let failed = model.failedCount
         if model.waitingCount > 0 {
             return "\(model.waitingCount) 项等待上传"
         }
@@ -407,15 +407,18 @@ private struct DeviceLibraryView: View {
 
     @State private var items: [DeviceMedia]?
     @State private var selected: Set<String> = []
+    @State private var inverted = false
+    @State private var preparing = false
 
     private let columns = [GridItem(.adaptive(minimum: 108), spacing: 2)]
     private var media: [DeviceMedia] { items ?? [] }
-    private var allSelected: Bool { !media.isEmpty && selected.count == media.count }
+    private var selectionCount: Int { inverted ? media.count - selected.count : selected.count }
+    private var allSelected: Bool { !media.isEmpty && selectionCount == media.count }
 
     private var selectionLabel: String {
         if media.isEmpty { return "" }
-        if selected.isEmpty { return "共 \(media.count) 项" }
-        return "已选 \(selected.count)"
+        if selectionCount == 0 { return "共 \(media.count) 项" }
+        return "已选 \(selectionCount)"
     }
 
     var body: some View {
@@ -437,7 +440,8 @@ private struct DeviceLibraryView: View {
                 }
                 .frame(maxWidth: .infinity)
                 Button(allSelected ? "取消全选" : "全选") {
-                    selected = allSelected ? [] : Set(media.map(\.id))
+                    inverted = !allSelected
+                    selected.removeAll()
                 }
                 .disabled(media.isEmpty)
                 .foregroundStyle(media.isEmpty ? Theme.muted : Theme.ink)
@@ -466,7 +470,7 @@ private struct DeviceLibraryView: View {
                     ScrollView {
                         LazyVGrid(columns: columns, spacing: 2) {
                             ForEach(media) { item in
-                                DeviceCell(item: item, selected: selected.contains(item.id)) {
+                                DeviceCell(item: item, selected: inverted != selected.contains(item.id)) {
                                     if selected.contains(item.id) {
                                         selected.remove(item.id)
                                     } else {
@@ -484,16 +488,25 @@ private struct DeviceLibraryView: View {
                 Rectangle()
                     .fill(Theme.line)
                     .frame(height: 1)
-                Button(selected.isEmpty ? "上传" : "上传 \(selected.count) 项") {
-                    onUpload(media.filter { selected.contains($0.id) }.map(\.id))
+                Button(selectionCount == 0 ? "上传" : "上传 \(selectionCount) 项") {
+                    preparing = true
+                    let all = inverted, exceptions = selected, snapshot = media
+                    Task {
+                        let ids = await Task.detached(priority: .userInitiated) {
+                            snapshot.compactMap { all != exceptions.contains($0.id) ? $0.id : nil }
+                        }.value
+                        if preparing { onUpload(ids) }
+                    }
                 }
-                .buttonStyle(LiveButtonStyle(enabled: !selected.isEmpty))
-                .disabled(selected.isEmpty)
+                .buttonStyle(LiveButtonStyle(enabled: selectionCount > 0))
+                .disabled(selectionCount == 0)
                 .padding(.horizontal, 18)
                 .padding(.vertical, 12)
             }
         }
         .background(Theme.bg)
+        .disabled(preparing)
+        .onDisappear { preparing = false }
         .task {
             let loaded = await Task.detached(priority: .userInitiated) {
                 loadDeviceMedia()
