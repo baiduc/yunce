@@ -908,12 +908,12 @@ private final class StripMotion {
         withAnimation(.easeOut(duration: 0.22), completionCriteria: .logicallyComplete) {
             slide = target
         } completion: {
-            guard token == generation else { return }
+            guard token == self.generation else { return }
             var transaction = Transaction()
             transaction.disablesAnimations = true
             withTransaction(transaction) {
-                slide = 0
-                origin = 0
+                self.slide = 0
+                self.origin = 0
                 context.onCommit(targetPhoto)
             }
         }
