@@ -9,6 +9,7 @@ import com.yunce.photo.model.UploadLogLine
 import com.yunce.photo.model.YunCeFormat
 import com.yunce.photo.model.parseCloudPhoto
 import com.yunce.photo.model.parsePhotoPage
+import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -130,6 +131,8 @@ class ApiClient {
 
     private val transferClient = OkHttpClient.Builder()
         .directOnLan()
+        // 为 4 路发送和 4 个额外确认留足连接名额，实际并发由上传队列控制。
+        .dispatcher(okhttp3.Dispatcher().apply { maxRequestsPerHost = 8 })
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(5, TimeUnit.MINUTES)
         .writeTimeout(5, TimeUnit.MINUTES)
@@ -168,7 +171,25 @@ class ApiClient {
         execute(request, jsonClient).close()
     }
 
-    fun storedCopy(bundle: ExportBundle, base: String, digest: String): CloudPhoto? = attempt {
+    // 取消任务或后台服务到期时同时中止 HTTP，不能让旧 PUT 继续写入同一会话。
+    private suspend fun OkHttpClient.uploadResponse(request: Request): Pair<Int, String> =
+        suspendCancellableCoroutine { continuation ->
+            val call = newCall(request)
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    continuation.resumeWith(Result.failure(e))
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    continuation.resumeWith(runCatching {
+                        response.use { it.code to it.body?.string().orEmpty() }
+                    })
+                }
+            })
+        }
+
+    suspend fun storedCopy(bundle: ExportBundle, base: String, digest: String): CloudPhoto? = attempt {
         val objectJson = JSONObject().put("sha256", digest)
         if (bundle.latitude != null && bundle.longitude != null) {
             objectJson.put("latitude", bundle.latitude)
@@ -179,14 +200,12 @@ class ApiClient {
             .post(objectJson.toString().toRequestBody("application/json".toMediaType()))
             .header("Accept", "application/json")
             .build()
-        jsonClient.newCall(request).execute().use { response ->
-            val payload = response.body?.string().orEmpty()
-            if (response.code == 404) return@use null
-            if (response.code !in 200..299) {
-                throw ApiException.Server(response.code, ApiException.explain(payload, response.code))
-            }
-            parseCloudPhoto(JSONObject(payload))
+        val (status, payload) = jsonClient.uploadResponse(request)
+        if (status == 404) return@attempt null
+        if (status !in 200..299) {
+            throw ApiException.Server(status, ApiException.explain(payload, status))
         }
+        parseCloudPhoto(JSONObject(payload))
     }
 
     fun upload(
@@ -235,7 +254,13 @@ class ApiClient {
         val files = arrayOf(bundle.image, bundle.video, bundle.thumbnail)
         val roles = arrayOf("image", "video", "thumbnail")
         val total = sizes.sum()
-        val opened = openSession(sessionId, base, sizes, digest)
+        val opened = try {
+            openSession(sessionId, base, sizes, digest)
+        } catch (error: ApiException.Server) {
+            // 重开应用时，服务器可能仍在归档上次已收齐的文件。
+            if (error.savingUpload) beforeConfirming(total)
+            throw error
+        }
         val at = LongArray(3) { index -> opened[index].coerceIn(0L, sizes[index]) }
         // 确认响应丢失后，只有服务端仍缺字节才需要重新申请上传名额。
         val confirmed = at.sum()
@@ -260,7 +285,7 @@ class ApiClient {
         photo
     }
 
-    private fun openSession(sessionId: String, base: String, sizes: LongArray, digest: String): LongArray {
+    private suspend fun openSession(sessionId: String, base: String, sizes: LongArray, digest: String): LongArray {
         val body = JSONObject()
             .put("id", sessionId)
             .put("sha256", digest)
@@ -272,18 +297,16 @@ class ApiClient {
             .post(body.toString().toRequestBody("application/json".toMediaType()))
             .header("Accept", "application/json")
             .build()
-        jsonClient.newCall(request).execute().use { response ->
-            val payload = response.body?.string().orEmpty()
-            if (response.code == 409) throw UploadSessionMismatch()
-            if (response.code !in 200..299) {
-                throw ApiException.Server(response.code, ApiException.explain(payload, response.code))
-            }
-            val json = JSONObject(payload)
-            return longArrayOf(json.getLong("image"), json.getLong("video"), json.getLong("thumbnail"))
+        val (status, payload) = jsonClient.uploadResponse(request)
+        if (status == 409) throw UploadSessionMismatch()
+        if (status !in 200..299) {
+            throw ApiException.Server(status, ApiException.explain(payload, status))
         }
+        val json = JSONObject(payload)
+        return longArrayOf(json.getLong("image"), json.getLong("video"), json.getLong("thumbnail"))
     }
 
-    private fun sendRole(
+    private suspend fun sendRole(
         sessionId: String,
         base: String,
         role: String,
@@ -384,19 +407,17 @@ class ApiClient {
             watcher.isDaemon = true
             watcher.start()
             try {
-            transferClient.newCall(request).execute().use { response ->
-                val payload = response.body?.string().orEmpty()
+                val (status, payload) = transferClient.uploadResponse(request)
                 val json = runCatching { JSONObject(payload) }.getOrNull()
                 val received = json?.optLong("received", -1L) ?: -1L
-                if ((response.code == 409 && received >= 0L) || (response.code in 200..299 && received >= 0L)) {
-                    if (received == offset || received > size) {
-                        throw ApiException.Server(response.code, "偏移对不上")
+                if ((status == 409 || status in 200..299) && received >= 0L) {
+                    if (received <= offset || received > size) {
+                        throw ApiException.Server(status, "偏移对不上")
                     }
                     offset = received
                 } else {
-                    throw ApiException.Server(response.code, ApiException.explain(payload, response.code))
+                    throw ApiException.Server(status, ApiException.explain(payload, status))
                 }
-            }
             } finally {
                 waiting.set(false)
                 watcher.interrupt()
@@ -421,7 +442,7 @@ class ApiClient {
         return if (whole >= 10) "$whole 秒" else "$whole.$tenth 秒"
     }
 
-    private fun finishSession(sessionId: String, bundle: ExportBundle, base: String): CloudPhoto {
+    private suspend fun finishSession(sessionId: String, bundle: ExportBundle, base: String): CloudPhoto {
         val body = JSONObject()
             .put("kind", bundle.kind.wire)
             .put("width", bundle.width)
@@ -444,11 +465,11 @@ class ApiClient {
             .post(body.toString().toRequestBody("application/json".toMediaType()))
             .header("Accept", "application/json")
             .build()
-        val payload = try {
-            data(request, transferClient)
-        } catch (error: ApiException.Server) {
-            if (error.status == 409 && error.message?.contains("校验失败") == true) throw UploadSessionMismatch()
-            throw error
+        val (status, payload) = transferClient.uploadResponse(request)
+        if (status !in 200..299) {
+            val message = ApiException.explain(payload, status)
+            if (status == 409 && message.contains("校验失败")) throw UploadSessionMismatch()
+            throw ApiException.Server(status, message)
         }
         return parseCloudPhoto(JSONObject(payload))
     }

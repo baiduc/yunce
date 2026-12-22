@@ -11,6 +11,7 @@
 		A10000000000000000000041 /* YunCeApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000021 /* YunCeApp.swift */; };
 		A10000000000000000000042 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000022 /* Theme.swift */; };
 		A10000000000000000000043 /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000023 /* Models.swift */; };
+		A10000000000000000000044 /* UploadQueueStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000024 /* UploadQueueStore.swift */; };
 		A10000000000000000000045 /* APIClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000025 /* APIClient.swift */; };
 		A10000000000000000000046 /* PhotoArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000026 /* PhotoArchive.swift */; };
 		A10000000000000000000047 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000027 /* AppModel.swift */; };
@@ -21,6 +22,7 @@
 		A1000000000000000000004C /* LivePhotoView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000002C /* LivePhotoView.swift */; };
 		A1000000000000000000004D /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000002D /* SettingsView.swift */; };
 		A1000000000000000000004E /* UploadQueueView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000002E /* UploadQueueView.swift */; };
+		A1000000000000000000004F /* libsqlite3.tbd in Frameworks */ = {isa = PBXBuildFile; fileRef = A1000000000000000000002F /* libsqlite3.tbd */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -28,6 +30,7 @@
 		A10000000000000000000021 /* YunCeApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YunCeApp.swift; sourceTree = "<group>"; };
 		A10000000000000000000022 /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
 		A10000000000000000000023 /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
+		A10000000000000000000024 /* UploadQueueStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UploadQueueStore.swift; sourceTree = "<group>"; };
 		A10000000000000000000025 /* APIClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = APIClient.swift; sourceTree = "<group>"; };
 		A10000000000000000000026 /* PhotoArchive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhotoArchive.swift; sourceTree = "<group>"; };
 		A10000000000000000000027 /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
@@ -38,6 +41,7 @@
 		A1000000000000000000002C /* LivePhotoView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LivePhotoView.swift; sourceTree = "<group>"; };
 		A1000000000000000000002D /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		A1000000000000000000002E /* UploadQueueView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UploadQueueView.swift; sourceTree = "<group>"; };
+		A1000000000000000000002F /* libsqlite3.tbd */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.text-based-dylib-definition"; name = libsqlite3.tbd; path = usr/lib/libsqlite3.tbd; sourceTree = SDKROOT; };
 		A10000000000000000000030 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		A10000000000000000000032 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -47,6 +51,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A1000000000000000000004F /* libsqlite3.tbd in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -57,6 +62,7 @@
 			isa = PBXGroup;
 			children = (
 				A1000000000000000000000F /* YunCe */,
+				A1000000000000000000002F /* libsqlite3.tbd */,
 				A10000000000000000000003 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -81,6 +87,7 @@
 				A1000000000000000000002D /* SettingsView.swift */,
 				A1000000000000000000002E /* UploadQueueView.swift */,
 				A10000000000000000000027 /* AppModel.swift */,
+				A10000000000000000000024 /* UploadQueueStore.swift */,
 				A10000000000000000000026 /* PhotoArchive.swift */,
 				A10000000000000000000025 /* APIClient.swift */,
 				A10000000000000000000023 /* Models.swift */,
@@ -164,6 +171,7 @@
 				A10000000000000000000041 /* YunCeApp.swift in Sources */,
 				A10000000000000000000042 /* Theme.swift in Sources */,
 				A10000000000000000000043 /* Models.swift in Sources */,
+				A10000000000000000000044 /* UploadQueueStore.swift in Sources */,
 				A10000000000000000000045 /* APIClient.swift in Sources */,
 				A10000000000000000000046 /* PhotoArchive.swift in Sources */,
 				A10000000000000000000047 /* AppModel.swift in Sources */,

@@ -13,8 +13,12 @@ enum APIError: LocalizedError {
     var canResumeUpload: Bool {
         switch self {
         case .transport(let error):
-            return [.timedOut, .networkConnectionLost, .notConnectedToInternet, .cannotConnectToHost].contains(error.code)
-        case .server(let status, _):
+            return [.timedOut, .networkConnectionLost, .notConnectedToInternet, .cannotConnectToHost,
+                    .cannotFindHost, .dnsLookupFailed, .backgroundSessionWasDisconnected].contains(error.code)
+        case .server(let status, let message):
+            // 系统重试与上一次写入可能重叠，重新打开会话核对已落盘的位置。
+            if status == 409 { return ["偏移对不上", "仍在处理该上传", "还有数据没传完"].contains(message) }
+            if status == 404 { return message == "上传会话不存在" }
             return [408, 502, 503, 504].contains(status)
         default:
             return false
@@ -336,7 +340,10 @@ enum MultipartBody {
     static var spoolDirectory: URL {
         let url = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("YunCeUploads", isDirectory: true)
-        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(
+            at: url, withIntermediateDirectories: true,
+            attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+        )
         return url
     }
 }
@@ -365,7 +372,6 @@ enum ContentDigest {
 
 final class APIClient {
     private let jsonSession: URLSession
-    private let confirmationSession: URLSession
     private let probeSession: URLSession
     private let transfers = TransferCenter()
 
@@ -375,14 +381,6 @@ final class APIClient {
         configuration.timeoutIntervalForResource = 60
         configuration.waitsForConnectivity = true
         jsonSession = URLSession(configuration: configuration)
-
-        // 归档大文件时可能长时间等待磁盘，不占用传输原片的连接。
-        let confirmation = URLSessionConfiguration.default
-        confirmation.timeoutIntervalForRequest = 180
-        confirmation.timeoutIntervalForResource = 60 * 60
-        confirmation.waitsForConnectivity = true
-        confirmation.httpMaximumConnectionsPerHost = 4
-        confirmationSession = URLSession(configuration: confirmation)
 
         let probeConfiguration = URLSessionConfiguration.ephemeral
         probeConfiguration.timeoutIntervalForRequest = 2.5
@@ -446,11 +444,11 @@ final class APIClient {
         _ = try await data(for: request)
     }
 
-    func storedCopy(of bundle: ExportBundle, base: URL, digest: String) async throws -> CloudPhoto? {
+    func storedCopy(of bundle: ExportBundle?, base: URL, digest: String) async throws -> CloudPhoto? {
         var request = makeRequest(base: base, path: "v1/photos/digest", method: "POST", query: [])
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         var object: [String: Any] = ["sha256": digest]
-        if let latitude = bundle.latitude, let longitude = bundle.longitude {
+        if let latitude = bundle?.latitude, let longitude = bundle?.longitude {
             object["latitude"] = latitude
             object["longitude"] = longitude
         }
@@ -501,12 +499,12 @@ final class APIClient {
         let total = imageSize + videoSize + thumbSize
         let log: (String) -> Void = { trace("[\(session.prefix(8))] \($0)") }
         var retries = 0
-        var confirming = false
         while true {
             try Task.checkCancellation()
             // 重连后以电脑确认的位置为准，不能用 URLSession 已送入缓冲区的字节数。
             do {
-                if confirming, let stored = try await storedCopy(of: bundle, base: base, digest: digest) {
+                // 旧进程提交的确认有可能刚刚完成。重试时先查指纹，避免新建空会话。
+                if retries > 0, let stored = try await storedCopy(of: bundle, base: base, digest: digest) {
                     return stored
                 }
                 let opened = try await openUpload(
@@ -521,7 +519,6 @@ final class APIClient {
                 if confirmed < total {
                     // 确认超时后，只有确实缺少字节才需要重新取得上传名额。
                     try await beforeTransfer(confirmed, total)
-                    confirming = false
                 }
                 for (role, file, size, offset) in parts {
                     guard let file, offset < size else { continue }
@@ -529,7 +526,7 @@ final class APIClient {
                     let otherBytes = confirmed - offset
                     try await pump(
                         session: session, base: base, role: role, file: file,
-                        size: size, offset: offset, trace: log
+                        size: size, offset: offset, otherBytes: otherBytes, jobSize: total, trace: log
                     ) { bytes in
                         progress(otherBytes + bytes, total)
                     }
@@ -537,14 +534,22 @@ final class APIClient {
                 }
                 try Task.checkCancellation()
                 try await beforeConfirmation(total)
-                confirming = true
                 log("文件已交完，开始等电脑保存")
                 let saving = Date()
                 let photo = try await finishUpload(session: session, bundle: bundle, base: base)
                 log("电脑保存完成，用了 \(spanText(Date().timeIntervalSince(saving)))")
                 return photo
-            } catch let error as APIError where error.canResumeUpload && retries < 3 {
+            } catch let error as APIError where error.canResumeUpload {
                 try Task.checkCancellation()
+                if case .server(503, let message) = error, message.contains("正在保存") {
+                    // 旧进程的确认尚未结束。只等待这一项，不能让整个队列进入离线状态。
+                    try await beforeConfirmation(total)
+                    let delay = [5, 15, 30, 60][min(retries, 3)]
+                    retries += 1
+                    try await Task.sleep(for: .seconds(delay))
+                    continue
+                }
+                guard retries < 3 else { throw error }
                 let wait = [2, 5, 15][retries]
                 retries += 1
                 log("传输中断，\(wait) 秒后重新核对断点（\(retries)/3）")
@@ -597,9 +602,9 @@ final class APIClient {
         return payload
     }
 
-    private func send(_ request: URLRequest, using session: URLSession? = nil) async throws -> (Int, Data) {
+    private func send(_ request: URLRequest) async throws -> (Int, Data) {
         do {
-            let (payload, response) = try await (session ?? jsonSession).data(for: request)
+            let (payload, response) = try await jsonSession.data(for: request)
             guard let http = response as? HTTPURLResponse else { throw APIError.decoding }
             return (http.statusCode, payload)
         } catch let error as APIError {
@@ -687,6 +692,8 @@ final class APIClient {
         file: URL,
         size: Int64,
         offset start: Int64,
+        otherBytes: Int64,
+        jobSize: Int64,
         trace: @escaping (String) -> Void,
         report: @escaping (Int64) -> Void
     ) async throws {
@@ -701,6 +708,7 @@ final class APIClient {
                 file: file,
                 offset: startAt,
                 total: size,
+                jobProgress: (otherBytes + startAt, jobSize),
                 trace: trace
             ) { handed in
                 report(min(startAt + handed, size))
@@ -720,12 +728,14 @@ final class APIClient {
         file: URL,
         offset: Int64,
         total: Int64,
+        jobProgress: (sent: Int64, total: Int64),
         trace: @escaping (String) -> Void,
         handed: @escaping (Int64) -> Void
     ) async throws -> Int64 {
-        let length = total - offset
+        // 后台 URLSession 只能从文件开头发送。首次直接交原文件，续传只暂存当前段。
+        let length = offset == 0 ? total : min(total - offset, 64 * 1024 * 1024)
         guard length > 0 else { return offset }
-        let end = total - 1
+        let end = offset + length - 1
         var request = makeRequest(base: base, path: "v1/uploads/\(session)/\(role)", method: "PUT", query: [])
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         request.setValue(String(length), forHTTPHeaderField: "Content-Length")
@@ -737,8 +747,15 @@ final class APIClient {
         let status: Int
         let payload: Data
         do {
-            (status, payload) = try await transfers.exchangeFile(
-                request: request, file: file, offset: offset, label: label, length: length, trace: trace
+            let source: URL
+            if offset == 0 {
+                source = file
+            } else {
+                source = try Self.stageRange(file, offset: offset, length: length)
+            }
+            (status, payload) = try await UploadSession.shared.exchange(
+                request: request, file: source, temporary: offset > 0, jobProgress: jobProgress,
+                label: label, length: length, trace: trace
             ) { sent, _ in
                 handed(min(max(sent, 0), length))
             }
@@ -757,6 +774,33 @@ final class APIClient {
         }
         guard object?["received"] != nil else { throw APIError.decoding }
         return received
+    }
+
+    private static func stageRange(_ file: URL, offset: Int64, length: Int64) throws -> URL {
+        let input = try FileHandle(forReadingFrom: file)
+        defer { try? input.close() }
+        try input.seek(toOffset: UInt64(offset))
+        let part = MultipartBody.spoolDirectory.appendingPathComponent(UUID().uuidString)
+        guard FileManager.default.createFile(atPath: part.path, contents: nil) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        do {
+            let output = try FileHandle(forWritingTo: part)
+            defer { try? output.close() }
+            var remaining = length
+            while remaining > 0 {
+                try Task.checkCancellation()
+                guard let data = try input.read(upToCount: min(Int(remaining), 1024 * 1024)), !data.isEmpty else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                try output.write(contentsOf: data)
+                remaining -= Int64(data.count)
+            }
+            return part
+        } catch {
+            try? FileManager.default.removeItem(at: part)
+            throw error
+        }
     }
 
     private func finishUpload(session: String, bundle: ExportBundle, base: URL) async throws -> CloudPhoto {
@@ -778,8 +822,11 @@ final class APIClient {
         }
         var request = makeRequest(base: base, path: "v1/uploads/\(session)/complete", method: "POST", query: [])
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONSerialization.data(withJSONObject: object)
-        let (status, payload) = try await send(request, using: confirmationSession)
+        let metadata = MultipartBody.spoolDirectory.appendingPathComponent(UUID().uuidString)
+        try JSONSerialization.data(withJSONObject: object).write(to: metadata, options: .atomic)
+        let (status, payload) = try await UploadSession.shared.exchange(
+            request: request, file: metadata, temporary: true
+        )
         if status == 409 && APIError.explain(data: payload, status: status).contains("校验失败") {
             throw UploadSessionMismatch()
         }
@@ -812,10 +859,6 @@ final class APIClient {
         let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
         return (attributes?[.size] as? NSNumber)?.int64Value
     }
-}
-
-private final class UploadTaskHolder: @unchecked Sendable {
-    var task: URLSessionTask?
 }
 
 private func byteText(_ bytes: Int64) -> String {
@@ -865,20 +908,15 @@ private final class ByteProgress: @unchecked Sendable {
 }
 
 private final class TransferBox {
-    var data = Data()
     var progress: ((Double) -> Void)?
     var lastReport: TimeInterval = 0
-    var uploadProgress: ((Int64, Int64) -> Void)?
     var destination: URL?
     var downloadResult: URL?
     var storedError: Error?
-    var completion: ((Result<Data, Error>) -> Void)?
-    var downloadCompletion: ((Result<URL, Error>) -> Void)?
-    var rawCompletion: ((Result<(Int, Data), Error>) -> Void)?
-    var makeStream: (() -> InputStream?)?
+    var completion: ((Result<URL, Error>) -> Void)?
 }
 
-private final class TransferCenter: NSObject, URLSessionDataDelegate, URLSessionDownloadDelegate {
+private final class TransferCenter: NSObject, URLSessionDownloadDelegate {
     private var session: URLSession!
 
     override init() {
@@ -893,135 +931,13 @@ private final class TransferCenter: NSObject, URLSessionDataDelegate, URLSession
     private let lock = NSLock()
     private var boxes: [Int: TransferBox] = [:]
 
-    func upload(request: URLRequest, file: URL, progress: @escaping (Int64, Int64) -> Void) async throws -> Data {
-        let holder = UploadTaskHolder()
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                let task = session.uploadTask(with: request, fromFile: file)
-                holder.task = task
-                let box = TransferBox()
-                box.uploadProgress = progress
-                box.completion = { result in
-                    continuation.resume(with: result)
-                }
-                store(box, for: task)
-                task.resume()
-            }
-        } onCancel: {
-            holder.task?.cancel()
-        }
-    }
-
-    func exchangeFile(
-        request: URLRequest,
-        file: URL,
-        offset: Int64,
-        label: String,
-        length: Int64,
-        trace: @escaping (String) -> Void,
-        progress: @escaping (Int64, Int64) -> Void
-    ) async throws -> (Int, Data) {
-        // 大文件和续传按 URLSession 的需求直接读文件流，不经过定时轮询的中间管道。
-        let streamed = offset > 0 || length >= 1024 * 1024
-        let task = streamed
-            ? session.uploadTask(withStreamedRequest: request)
-            : session.uploadTask(with: request, fromFile: file)
-        let gate = ByteProgress(progress)
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                let box = TransferBox()
-                if streamed {
-                    // URLSession 重新请求正文时必须创建新流，始终从同一个已确认偏移开始。
-                    box.makeStream = {
-                        guard let input = InputStream(url: file) else { return nil }
-                        if offset > 0, !input.setProperty(NSNumber(value: offset), forKey: .fileCurrentOffsetKey) {
-                            return nil
-                        }
-                        return input
-                    }
-                }
-                box.uploadProgress = { sent, _ in
-                    gate.submit(sent: sent, expected: length)
-                }
-                box.rawCompletion = { result in
-                    gate.close()
-                    continuation.resume(with: result)
-                }
-                store(box, for: task)
-                task.resume()
-                if Task.isCancelled { task.cancel() }
-                self.watch(task, gate, label: label, length: length, trace: trace)
-            }
-        } onCancel: {
-            // 注册回调前不能取消 URLSessionTask，否则完成通知可能先于 continuation 到达。
-            // 注册前的取消由 resume 后的 Task.isCancelled 处理。
-            self.cancelIfRegistered(task)
-        }
-    }
-
-    private func cancelIfRegistered(_ task: URLSessionTask) {
-        lock.lock()
-        let registered = boxes[task.taskIdentifier] != nil
-        lock.unlock()
-        if registered { task.cancel() }
-    }
-
-    private func watch(
-        _ task: URLSessionTask,
-        _ progress: ByteProgress,
-        label: String,
-        length: Int64,
-        trace: @escaping (String) -> Void
-    ) {
-        Task {
-            var mark: Int64 = 0
-            var markAt = ProcessInfo.processInfo.systemUptime
-            var movedAt = markAt
-            var sent: Int64 = 0
-            while !Task.isCancelled && (task.state == .running || task.state == .suspended) {
-                let now = ProcessInfo.processInfo.systemUptime
-                let bytes = min(task.countOfBytesSent, length)
-                if bytes > sent {
-                    sent = bytes
-                    movedAt = now
-                }
-                progress.submit(sent: sent, expected: length)
-                let elapsed = now - markAt
-                if elapsed >= 1 {
-                    let rate = Int64(Double(sent - mark) / elapsed)
-                    let state = sent == length ? "等待电脑回复" : Self.describe(task)
-                    let idle = sent == mark ? "，计数未变 \(spanText(now - movedAt))" : ""
-                    trace("\(label) 系统计数 \(rate) B/s，\(sent) / \(length)，\(state)\(idle)")
-                    mark = sent
-                    markAt = now
-                }
-                try? await Task.sleep(for: .milliseconds(200))
-            }
-        }
-    }
-
-    private static func describe(_ task: URLSessionTask) -> String {
-        switch task.state {
-        case .running:
-            return "状态 正在发送"
-        case .suspended:
-            return "状态 暂停，可能在等网络"
-        case .canceling:
-            return "状态 正在取消"
-        case .completed:
-            return "状态 已结束"
-        @unknown default:
-            return "状态 未知"
-        }
-    }
-
     func download(request: URLRequest, to destination: URL, progress: @escaping (Double) -> Void) async throws -> URL {
         try await withCheckedThrowingContinuation { continuation in
             let task = session.downloadTask(with: request)
             let box = TransferBox()
             box.destination = destination
             box.progress = progress
-            box.downloadCompletion = { result in
+            box.completion = { result in
                 continuation.resume(with: result)
             }
             store(box, for: task)
@@ -1033,36 +949,6 @@ private final class TransferCenter: NSObject, URLSessionDataDelegate, URLSession
         lock.lock()
         boxes[task.taskIdentifier] = box
         lock.unlock()
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        needNewBodyStream completionHandler: @escaping (InputStream?) -> Void
-    ) {
-        lock.lock()
-        let makeStream = boxes[task.taskIdentifier]?.makeStream
-        lock.unlock()
-        completionHandler(makeStream?())
-    }
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        lock.lock()
-        boxes[dataTask.taskIdentifier]?.data.append(data)
-        lock.unlock()
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        didSendBodyData bytesSent: Int64,
-        totalBytesSent: Int64,
-        totalBytesExpectedToSend: Int64
-    ) {
-        lock.lock()
-        let callback = boxes[task.taskIdentifier]?.uploadProgress
-        lock.unlock()
-        callback?(totalBytesSent, totalBytesExpectedToSend)
     }
 
     func urlSession(
@@ -1119,41 +1005,13 @@ private final class TransferCenter: NSObject, URLSessionDataDelegate, URLSession
         let box = boxes.removeValue(forKey: task.taskIdentifier)
         lock.unlock()
         guard let box else { return }
-        if box.rawCompletion != nil {
-            if let error {
-                box.rawCompletion?(.failure(Self.mapped(error)))
-            } else {
-                let status = (task.response as? HTTPURLResponse)?.statusCode ?? 0
-                box.rawCompletion?(.success((status, box.data)))
-            }
-            return
+        if let error = error ?? box.storedError {
+            box.completion?(.failure(Self.mapped(error)))
+        } else if let url = box.downloadResult {
+            box.completion?(.success(url))
+        } else {
+            box.completion?(.failure(APIError.decoding))
         }
-
-        if let error {
-            fail(box, error)
-            return
-        }
-        if let stored = box.storedError {
-            fail(box, stored)
-            return
-        }
-        if box.downloadCompletion != nil {
-            if let url = box.downloadResult {
-                box.downloadCompletion?(.success(url))
-            } else {
-                box.downloadCompletion?(.failure(APIError.decoding))
-            }
-            return
-        }
-        let status = (task.response as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200...299).contains(status) else {
-            box.completion?(.failure(APIError.server(
-                status: status,
-                message: APIError.explain(data: box.data, status: status)
-            )))
-            return
-        }
-        box.completion?(.success(box.data))
     }
 
     private func report(_ task: URLSessionTask, fraction: Double) {
@@ -1169,12 +1027,6 @@ private final class TransferCenter: NSObject, URLSessionDataDelegate, URLSession
         progress?(min(max(fraction, 0), 1))
     }
 
-    private func fail(_ box: TransferBox, _ error: Error) {
-        let mapped = Self.mapped(error)
-        box.completion?(.failure(mapped))
-        box.downloadCompletion?(.failure(mapped))
-    }
-
     private static func mapped(_ error: Error) -> Error {
         if let urlError = error as? URLError {
             return urlError.code == .cancelled ? CancellationError() : APIError.transport(urlError)
@@ -1187,63 +1039,229 @@ extension Notification.Name {
     static let yunceUploadsNeedRefresh = Notification.Name("yunceUploadsNeedRefresh")
 }
 
-final class UploadSession: NSObject, URLSessionDelegate, URLSessionTaskDelegate, URLSessionDataDelegate {
+final class UploadSession: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     static let shared = UploadSession()
     static let identifier = "com.yunce.photo.uploads"
 
     private let lock = NSLock()
     private var boxes: [Int: UploadBox] = [:]
+    private var waiters: [UUID: (taskID: Int, ready: CheckedContinuation<Void, Never>, progress: ByteProgress)] = [:]
     private var eventsHandler: (() -> Void)?
+    private var finishedBeforeHandler = false
     private var deliveredOrphan = false
     private var didSweep = false
+    private override init() { super.init() }
 
-    private lazy var session: URLSession = {
-        let configuration = URLSessionConfiguration.background(withIdentifier: Self.identifier)
+    // 冷启动时先保存 UIKit 的 completionHandler，再用同一标识恢复系统会话。
+    // static let 也确保多路上传同时首次访问时只创建一次。
+    private static let session: URLSession = {
+        let configuration = URLSessionConfiguration.background(withIdentifier: UploadSession.identifier)
         configuration.isDiscretionary = false
         configuration.sessionSendsLaunchEvents = true
         configuration.allowsCellularAccess = true
+        configuration.timeoutIntervalForRequest = 180
+        configuration.timeoutIntervalForResource = 24 * 60 * 60
+        // AppModel 分开计算发送和确认名额，连接数需同时覆盖两者。
         configuration.httpMaximumConnectionsPerHost = 16
-        return URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
+        return URLSession(configuration: configuration, delegate: UploadSession.shared, delegateQueue: nil)
     }()
-
-    private override init() {
-        super.init()
-    }
 
     func handleEvents(_ handler: @escaping () -> Void) {
         lock.lock()
         let previous = eventsHandler
-        eventsHandler = handler
+        let finished = finishedBeforeHandler
+        finishedBeforeHandler = false
+        eventsHandler = finished ? nil : handler
         lock.unlock()
         if let previous {
             DispatchQueue.main.async { previous() }
         }
+        if finished { DispatchQueue.main.async { handler() } }
         reconnect()
     }
 
     func reconnect() {
-        _ = session
-        sweepOldFiles()
+        _ = Self.session
+        lock.lock()
+        let needsSweep = !didSweep
+        didSweep = true
+        lock.unlock()
+        if needsSweep {
+            DispatchQueue.global(qos: .utility).async { self.sweepOldFiles() }
+        }
+    }
+
+    private static func uploadID(_ task: URLSessionTask) -> String? {
+        guard let path = (task.originalRequest ?? task.currentRequest)?.url?.pathComponents,
+              path.count >= 4, path[path.count - 3] == "uploads" else { return nil }
+        return path[path.count - 2]
+    }
+
+    // 旧进程可能已经退出，但系统仍持有文件任务。用服务器的上传 ID 认回任务。
+    func activeUploads() async -> [String: Bool] {
+        var active: [String: Bool] = [:]
+        for task in await Self.session.allTasks where task.state == .running {
+            if let id = Self.uploadID(task) {
+                active[id] = (task.originalRequest ?? task.currentRequest)?.url?.lastPathComponent == "complete"
+            }
+        }
+        return active
+    }
+
+    func waitForTransfer(
+        session id: String,
+        progress: @escaping (Int64, Int64) -> Void = { _, _ in }
+    ) async throws {
+        let tasks = await Self.session.allTasks
+        try Task.checkCancellation()
+        guard let task = tasks.first(where: { $0.state == .running && Self.uploadID($0) == id }) else { return }
+        let taskID = task.taskIdentifier
+        let checkpoint = UploadCheckpoint.read(task)
+        let gate = ByteProgress { sent, expected in
+            guard let checkpoint, checkpoint.total > 0 else { return }
+            let bytes = expected > 0 ? min(sent, expected) : sent
+            progress(min(checkpoint.sent + max(bytes, 0), checkpoint.total), checkpoint.total)
+        }
+        let key = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (ready: CheckedContinuation<Void, Never>) in
+                self.lock.lock()
+                self.waiters[key] = (taskID, ready, gate)
+                self.lock.unlock()
+                if Task.isCancelled {
+                    self.releaseWaiter(key)
+                    return
+                }
+                gate.submit(sent: task.countOfBytesSent, expected: task.countOfBytesExpectedToSend)
+                // 登记后再核对一次，避免系统在查询和登记之间已经送达完成事件。
+                Self.session.getAllTasks { tasks in
+                    if !tasks.contains(where: { $0.taskIdentifier == taskID && $0.state == .running }) {
+                        self.releaseWaiter(key)
+                    }
+                }
+            }
+        } onCancel: {
+            self.releaseWaiter(key)
+        }
+        try Task.checkCancellation()
+    }
+
+    private func releaseWaiter(_ key: UUID) {
+        lock.lock()
+        let waiter = waiters.removeValue(forKey: key)
+        lock.unlock()
+        waiter?.progress.close()
+        waiter?.ready.resume()
+    }
+
+    func cancel(session id: String) {
+        Self.session.getAllTasks { tasks in
+            for task in tasks where task.state == .running && Self.uploadID(task) == id {
+                task.cancel()
+            }
+        }
     }
 
     func upload(request: URLRequest, file: URL, progress: @escaping (Int64, Int64) -> Void) async throws -> Data {
-        reconnect()
-        let holder = UploadTaskHolder()
+        let (status, data) = try await exchange(request: request, file: file, temporary: true, progress: progress)
+        guard (200...299).contains(status) else {
+            throw APIError.server(status: status, message: APIError.explain(data: data, status: status))
+        }
+        return data
+    }
+
+    func exchange(
+        request: URLRequest,
+        file: URL,
+        temporary: Bool,
+        jobProgress: (sent: Int64, total: Int64) = (0, 0),
+        label: String? = nil,
+        length: Int64 = 0,
+        trace: @escaping (String) -> Void = { _ in },
+        progress: @escaping (Int64, Int64) -> Void = { _, _ in }
+    ) async throws -> (Int, Data) {
+        // 原片由队列在整项确认后释放。此处只删除本次请求独有的临时正文。
+        defer { if temporary { try? FileManager.default.removeItem(at: file) } }
+        try Task.checkCancellation()
+        let checkpoint = UploadCheckpoint(
+            sent: jobProgress.sent, total: jobProgress.total, temporaryFile: temporary ? file.lastPathComponent : nil
+        )
+        let description = try JSONEncoder().encode(checkpoint)
+        let task = Self.session.uploadTask(with: request, fromFile: file)
+        task.taskDescription = String(data: description, encoding: .utf8)
+        let gate = ByteProgress(progress)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                let task = session.uploadTask(with: request, fromFile: file)
-                holder.task = task
                 let box = UploadBox()
-                box.file = file
-                box.progress = progress
-                box.completion = { continuation.resume(with: $0) }
-                lock.lock()
-                boxes[task.taskIdentifier] = box
-                lock.unlock()
+                box.progress = { sent, expected in
+                    gate.submit(sent: sent, expected: length > 0 ? length : expected)
+                }
+                box.completion = { result in
+                    gate.close()
+                    continuation.resume(with: result)
+                }
+                self.lock.lock()
+                self.boxes[task.taskIdentifier] = box
+                self.lock.unlock()
                 task.resume()
+                if Task.isCancelled { task.cancel() }
+                if let label { self.watch(task, gate, label: label, length: length, trace: trace) }
             }
         } onCancel: {
-            holder.task?.cancel()
+            // 注册前取消可能使完成事件丢失；这种情况由上面的 Task.isCancelled 处理。
+            self.lock.lock()
+            let registered = self.boxes[task.taskIdentifier] != nil
+            self.lock.unlock()
+            if registered { task.cancel() }
+        }
+    }
+
+    private func watch(
+        _ task: URLSessionTask,
+        _ progress: ByteProgress,
+        label: String,
+        length: Int64,
+        trace: @escaping (String) -> Void
+    ) {
+        Task {
+            var mark: Int64 = 0
+            var markAt = ProcessInfo.processInfo.systemUptime
+            var movedAt = markAt
+            var sent: Int64 = 0
+            while !Task.isCancelled && (task.state == .running || task.state == .suspended) {
+                let now = ProcessInfo.processInfo.systemUptime
+                let bytes = min(task.countOfBytesSent, length)
+                if bytes > sent {
+                    sent = bytes
+                    movedAt = now
+                }
+                progress.submit(sent: sent, expected: length)
+                let elapsed = now - markAt
+                if elapsed >= 1 {
+                    let rate = Int64(Double(sent - mark) / elapsed)
+                    let state = sent == length ? "等待电脑回复" : Self.describe(task)
+                    let idle = sent == mark ? "，计数未变 \(spanText(now - movedAt))" : ""
+                    trace("\(label) 系统计数 \(rate) B/s，\(sent) / \(length)，\(state)\(idle)")
+                    mark = sent
+                    markAt = now
+                }
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+        }
+    }
+
+    private static func describe(_ task: URLSessionTask) -> String {
+        switch task.state {
+        case .running:
+            return "状态 正在发送"
+        case .suspended:
+            return "状态 暂停，可能在等网络"
+        case .canceling:
+            return "状态 正在取消"
+        case .completed:
+            return "状态 已结束"
+        @unknown default:
+            return "状态 未知"
         }
     }
 
@@ -1262,37 +1280,38 @@ final class UploadSession: NSObject, URLSessionDelegate, URLSessionTaskDelegate,
     ) {
         lock.lock()
         let callback = boxes[task.taskIdentifier]?.progress
+        let restored = waiters.values.first(where: { $0.taskID == task.taskIdentifier })?.progress
         lock.unlock()
         callback?(totalBytesSent, totalBytesExpectedToSend)
+        restored?.submit(sent: totalBytesSent, expected: totalBytesExpectedToSend)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         lock.lock()
         let box = boxes.removeValue(forKey: task.taskIdentifier)
         if box == nil { deliveredOrphan = true }
+        let finished = waiters.compactMap { key, waiter in waiter.taskID == task.taskIdentifier ? key : nil }
         lock.unlock()
-        if let file = box?.file {
-            try? FileManager.default.removeItem(at: file)
+        for key in finished { releaseWaiter(key) }
+        guard let box else {
+            // 进程重建后原来等待 exchange 的协程已消失，仅清理它自己的续传段或确认 JSON。
+            if let name = UploadCheckpoint.read(task)?.temporaryFile ?? task.taskDescription, UUID(uuidString: name) != nil {
+                try? FileManager.default.removeItem(at: MultipartBody.spoolDirectory.appendingPathComponent(name))
+            }
+            return
         }
-        guard let box else { return }
         if let error {
             box.completion?(.failure(Self.map(error)))
             return
         }
         let status = (task.response as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200...299).contains(status) else {
-            box.completion?(.failure(APIError.server(
-                status: status,
-                message: APIError.explain(data: box.data, status: status)
-            )))
-            return
-        }
-        box.completion?(.success(box.data))
+        box.completion?(.success((status, box.data)))
     }
 
     func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
         lock.lock()
         let handler = eventsHandler
+        finishedBeforeHandler = handler == nil
         let orphan = deliveredOrphan
         eventsHandler = nil
         deliveredOrphan = false
@@ -1306,23 +1325,15 @@ final class UploadSession: NSObject, URLSessionDelegate, URLSessionTaskDelegate,
     }
 
     private func sweepOldFiles() {
-        lock.lock()
-        if didSweep {
-            lock.unlock()
-            return
-        }
-        didSweep = true
-        lock.unlock()
         let cutoff = Date().addingTimeInterval(-7 * 24 * 60 * 60)
         let files = (try? FileManager.default.contentsOfDirectory(
             at: MultipartBody.spoolDirectory,
             includingPropertiesForKeys: [.contentModificationDateKey]
         )) ?? []
         for file in files {
-            let date = (try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-            if date < cutoff {
-                try? FileManager.default.removeItem(at: file)
-            }
+            guard let date = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+                  date < cutoff else { continue }
+            try? FileManager.default.removeItem(at: file)
         }
     }
 
@@ -1334,9 +1345,20 @@ final class UploadSession: NSObject, URLSessionDelegate, URLSessionTaskDelegate,
     }
 }
 
+// 系统保存的请求描述只用于重建显示进度和回收临时文件。续传位置始终以服务器响应为准。
+private struct UploadCheckpoint: Codable {
+    let sent: Int64
+    let total: Int64
+    let temporaryFile: String?
+
+    static func read(_ task: URLSessionTask) -> UploadCheckpoint? {
+        guard let text = task.taskDescription else { return nil }
+        return try? JSONDecoder().decode(Self.self, from: Data(text.utf8))
+    }
+}
+
 private final class UploadBox {
     var data = Data()
-    var file: URL?
     var progress: ((Int64, Int64) -> Void)?
-    var completion: ((Result<Data, Error>) -> Void)?
+    var completion: ((Result<(Int, Data), Error>) -> Void)?
 }

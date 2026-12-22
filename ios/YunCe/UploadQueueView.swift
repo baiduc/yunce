@@ -42,7 +42,6 @@ struct UploadQueueView: View {
                 }
             }
         }
-        .task { model.resumeUploads() }
     }
 
     private var summary: some View {
@@ -77,13 +76,13 @@ struct UploadQueueView: View {
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(Theme.ink)
             } else if model.waitingCount > 0 {
-                Text("没有正在上传的任务")
+                Text(model.waitingForNetwork ? "等待重连" : "等待上传")
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(Theme.ink)
-                Text("\(model.waitingCount) 项还在等待。点继续后从第一项接着传，服务器已经收到的部分不会重来。")
+                Text("\(model.waitingCount) 项还在等待。恢复后会自动从服务器已收到的位置继续。")
                     .font(.footnote)
                     .foregroundStyle(Theme.muted)
-                Button("继续上传") { model.resumeUploads() }
+                Button("立即重试") { model.resumeUploads() }
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Theme.live)
             } else if failedCount > 0 {

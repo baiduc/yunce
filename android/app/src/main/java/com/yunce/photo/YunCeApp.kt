@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
@@ -14,6 +15,12 @@ import androidx.lifecycle.ProcessLifecycleOwner
 import com.yunce.photo.model.AppModel
 import org.osmdroid.config.Configuration
 import java.io.File
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 class YunCeApp : Application() {
     lateinit var model: AppModel
@@ -70,15 +77,54 @@ object Notifications {
 }
 
 class UploadService : android.app.Service() {
+    private val scope = MainScope()
+    private val model get() = (application as YunCeApp).model
+
     override fun onBind(intent: Intent?) = null
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    override fun onCreate() {
+        super.onCreate()
         val notification = Notifications.build(this)
-        if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(Notifications.ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(Notifications.ID, notification)
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(Notifications.ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            } else {
+                startForeground(Notifications.ID, notification)
+            }
+        } catch (_: RuntimeException) {
+            model.serviceUnavailable()
+            stopSelf()
+            return
         }
-        return START_NOT_STICKY
+
+        // 不点亮屏幕。断网退避、队列清空或服务退出时立即释放。
+        val lock = getSystemService(PowerManager::class.java)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "com.yunce.photo:UploadService")
+        lock.setReferenceCounted(false)
+        scope.launch {
+            model.uploadWorkActive.collectLatest { active ->
+                if (!active) return@collectLatest
+                try {
+                    while (isActive) {
+                        lock.acquire(10 * 60_000L)
+                        delay(9 * 60_000L)
+                    }
+                } finally {
+                    if (lock.isHeld) lock.release()
+                }
+            }
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int) = START_NOT_STICKY
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        model.serviceTimeout()
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        scope.cancel()
+        super.onDestroy()
     }
 }

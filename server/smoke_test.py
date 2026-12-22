@@ -39,7 +39,8 @@ def check_upload_resume(client, yunce) -> None:
     prefix = b"video-prefix" * 8192
     body = prefix + bytes(range(256)) * 24576
     session = "resume-test"
-    spec = {"id": session, "video": len(body)}
+    digest = yunce.content_digest("video", video=body)
+    spec = {"id": session, "video": len(body), "sha256": digest}
     path = f"/v1/uploads/{session}/video"
     assert client.post("/v1/uploads", json=spec).json()["video"] == 0
 
@@ -68,12 +69,23 @@ def check_upload_resume(client, yunce) -> None:
     assert (session, "video") not in yunce.upload_busy
     offset = client.post("/v1/uploads", json=spec).json()["video"]
     assert offset == second
+    # 后台请求只发送一段。模拟系统重发同一段，以及应用重开后重新查询断点。
+    end = second + 1024 * 1024
+    headers = {"Content-Range": f"bytes {second}-{end - 1}/{len(body)}"}
+    for _ in range(2):
+        part = client.put(path, content=body[second:end], headers=headers)
+        assert part.status_code == 200 and part.json()["received"] == end
+    offset = client.post("/v1/uploads", json=spec).json()["video"]
+    assert offset == end
     headers = {"Content-Range": f"bytes {offset}-{len(body)-1}/{len(body)}"}
     result = client.put(path, content=body[offset:], headers=headers)
     assert result.status_code == 200 and result.json()["received"] == len(body)
     done = client.post(f"/v1/uploads/{session}/complete", json={"kind": "video", "video_filename": "test.mov"})
     assert done.status_code == 201, done.text
     photo_id = done.json()["id"]
+    # 确认响应丢失后，可仅凭本机队列保存的指纹找到已归档文件。
+    saved = client.post("/v1/photos/digest", json={"sha256": digest})
+    assert saved.status_code == 200 and saved.json()["id"] == photo_id and saved.json()["deduped"]
     assert client.get(f"/v1/photos/{photo_id}/video").content == body
     assert client.delete(f"/v1/photos/{photo_id}").status_code == 204
 

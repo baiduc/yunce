@@ -350,7 +350,7 @@ struct LibraryView: View {
         }
         let failed = model.failedCount
         if model.waitingCount > 0 {
-            return "\(model.waitingCount) 项等待上传"
+            return model.waitingForNetwork ? "\(model.waitingCount) 项等待重连" : "\(model.waitingCount) 项等待上传"
         }
         if failed > 0 {
             return "\(failed) 项失败"

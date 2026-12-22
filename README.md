@@ -57,13 +57,15 @@ iPhone App 只能在 macOS 上编译。没有 Mac 时，用 GitHub 提供的云�
 
 免费 Apple ID 签出的 App 大约 7 天后会打不开。再用 Sideloadly 装一次即可，云端照片还在电脑上。付费的 Apple Developer 账号（每年 99 美元）可以让同一次安装保持更久。
 
-上传过程中请先留在云册里。传输中断时，手机会尝试重新核对电脑已收到的字节数，再从断点继续。失败后也可以点重试。手机端队列保存在应用进程内，强制退出后需要重新选择照片，已归档的原片会通过指纹去重。
+锁屏或切换应用后，iOS 可以在后台继续发送已交给系统的文件。其余照片的导出和下一批上传由系统安排，可能有延迟。手动从多任务界面划掉云册会中止系统传输，重新打开后恢复队列。
 
 第一次云端编译如果失败，把 Actions 日志发出来即可。这台 Windows 电脑没有 iOS 编译器，没法提前在本地编一遍。
 
 ## 安装到 Android
 
 用 Android Studio 打开 `android/`，连上手机后直接运行。手机系统需要 Android 8 或更高。手机和电脑连同一个 Wi-Fi，扫电脑页面上的同一个二维码。
+
+上传时，安卓会启动前台服务。锁屏或切换应用后可继续上传，系统回收进程或后台运行时间用完时，重新打开云册可恢复队列。
 
 实况图在安卓上对应动态照片：上传时把静图和内嵌视频拆开，不转码；在云册里按住画面播放。保存回系统相册时写成 Google 动态照片。来自 iPhone 的 HEIC 和 MOV 会先换成 JPEG 和 MP4 容器，视频画面不重新压缩。Android 动态照片保存到 iPhone 时，会尝试用临时副本补充实况配对信息。两端遇到无法合成的格式时会尝试分别保存静图和视频，并提示结果。
 
@@ -75,6 +77,10 @@ gradlew.bat assembleDebug
 ```
 
 需要本机有 JDK 17 和 Android SDK。编译产物在 `android/app/build/outputs/apk/debug/app-debug.apk`。
+
+## 断点续传
+
+两个手机端都在本机按服务器地址保存队列和上传会话。网络恢复或重新打开云册后，会先核对电脑收到的文件和字节数，再补传缺少的内容。“正在确认”不占用上传名额。失败项可手动重试。重新扫码会清空原服务器的上传队列。
 
 ## 如果身边有 Mac
 
@@ -108,6 +114,7 @@ YunCe/
 │       ├── YunCeApp.swift
 │       ├── RootView.swift
 │       ├── AppModel.swift
+│       ├── UploadQueueStore.swift
 │       ├── APIClient.swift
 │       ├── Models.swift
 │       ├── PhotoArchive.swift
@@ -162,6 +169,7 @@ YunCe/
 | `YunCeApp.swift` | App 入口。创建 `AppModel`，并接上后台上传会话，避免切到后台时系统把还没传完的任务丢掉 |
 | `RootView.swift` | 按阶段切换界面：启动、扫码连接、相册。`BootView` 是启动时的「云册」画面 |
 | `AppModel.swift` | 整本相册的状态：已连接的电脑、照片列表、上传队列、缩略图，以及保存回系统相册 |
+| `UploadQueueStore.swift` | 按服务器保存和恢复上传队列及会话 |
 | `APIClient.swift` | 和电脑通信。探测二维码里的地址、拉列表、上传、下载。已看过的原文件缓存在手机本地 |
 | `Models.swift` | 照片类型（静图、实况图、视频）、云端记录、分页、上传任务，以及服务器地址的解析 |
 | `PhotoArchive.swift` | 和系统相册打交道。上传时用 `PHAssetResource` 原样导出静图和配套视频；保存时再成对写回。同时读出拍摄位置 |
@@ -184,6 +192,7 @@ YunCe/
 | `YunCeApp.kt` | 入口。创建 `AppModel`，上传时用前台服务保住进程 |
 | `MainActivity.kt` | 唯一界面入口，按阶段切换启动、扫码、相册 |
 | `model/AppModel.kt` | 连接的电脑、照片列表、上传队列、缩略图、保存回相册 |
+| `model/UploadStore.kt`、`model/UploadNetwork.kt` | 保存上传队列，网络恢复后唤醒续传 |
 | `model/Models.kt` | 照片类型、分页、地址解析、文案格式 |
 | `net/ApiClient.kt` | 探测地址、拉列表、按指纹核对、上传和下载 |
 | `media/PhotoArchive.kt` | 从系统相册读原文件，写回相册 |

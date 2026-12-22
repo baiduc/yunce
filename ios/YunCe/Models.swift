@@ -77,7 +77,7 @@ struct PhotoSection: Identifiable {
 
 @Observable
 final class UploadJob: Identifiable, Equatable {
-    let id = UUID()
+    let id: UUID
     let localIdentifier: String
     var title = "照片"
     var phase = "等待上传"
@@ -88,10 +88,26 @@ final class UploadJob: Identifiable, Equatable {
     var bytesSent: Int64 = 0
     var bytesExpected: Int64 = 0
     var uploadSession: String?
-    var exportDirectory: String?
+    var exportFolder: String?
+    var digest: String?
 
-    init(localIdentifier: String) {
+    init(localIdentifier: String, id: UUID = UUID()) {
+        self.id = id
         self.localIdentifier = localIdentifier
+    }
+
+    var stored: StoredUpload {
+        StoredUpload(id: id, localIdentifier: localIdentifier, session: uploadSession,
+                     exportFolder: exportFolder, error: error, digest: digest)
+    }
+
+    convenience init(restoring row: StoredUpload) {
+        self.init(localIdentifier: row.localIdentifier, id: row.id)
+        uploadSession = row.session
+        exportFolder = row.exportFolder
+        digest = row.digest
+        error = row.error
+        if error != nil { phase = "上传失败" }
     }
 
     static func == (lhs: UploadJob, rhs: UploadJob) -> Bool { lhs === rhs }

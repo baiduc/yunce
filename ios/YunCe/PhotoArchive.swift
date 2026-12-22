@@ -54,6 +54,26 @@ enum ArchiveError: LocalizedError {
 /// 不要转码、不要只传 JPEG，否则存回相册后就不再是实况图。
 /// 读取和导出都离开主线程。全选时这些调用若占着主线程，导出完成回调进不来，任务和手机会一起停住。
 enum PhotoArchive {
+    // 沙盒路径可能在重装更新时改变。队列只保存导出子目录名，丢失时重新导出。
+    private static let exportRoot = URL.cachesDirectory.appendingPathComponent("YunCeExport", isDirectory: true)
+
+    static func exportDirectory(_ folder: String?) -> URL? {
+        guard let folder, UUID(uuidString: folder) != nil else { return nil }
+        return exportRoot.appendingPathComponent(folder, isDirectory: true)
+    }
+
+    static func sweepExports(keeping folders: Set<String>) {
+        let manager = FileManager.default
+        let cutoff = Date().addingTimeInterval(-86400)
+        let files = try? manager.contentsOfDirectory(at: exportRoot, includingPropertiesForKeys: [.contentModificationDateKey])
+        for file in files ?? [] {
+            guard UUID(uuidString: file.lastPathComponent) != nil, !folders.contains(file.lastPathComponent),
+                  let modified = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+                  modified < cutoff else { continue }
+            try? manager.removeItem(at: file)
+        }
+    }
+
     static func previewTitle(for localIdentifier: String) -> String {
         guard let asset = fetch(localIdentifier) else { return "照片" }
         let resources = PHAssetResource.assetResources(for: asset)
@@ -88,10 +108,11 @@ enum PhotoArchive {
     ) async throws -> ExportBundle {
         try Task.checkCancellation()
         guard let asset = fetch(localIdentifier) else { throw ArchiveError.missingAsset }
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("YunCeExport", isDirectory: true)
-            .appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let directory = exportRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true,
+            attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+        )
 
         do {
             let resources = PHAssetResource.assetResources(for: asset)

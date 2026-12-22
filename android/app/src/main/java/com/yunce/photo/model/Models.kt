@@ -2,11 +2,17 @@ package com.yunce.photo.model
 
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONObject
+import java.io.FileNotFoundException
+import java.io.IOException
+import java.net.ProtocolException
+import java.net.UnknownServiceException
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import javax.net.ssl.SSLHandshakeException
+import javax.net.ssl.SSLPeerUnverifiedException
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -381,8 +387,10 @@ private fun JSONObject.optionalDouble(key: String): Double? {
 
 sealed class ApiException(message: String) : Exception(message) {
     class BadUrl : ApiException("服务器地址不正确。例如 http://192.168.1.8:8787")
-    class Server(val status: Int, message: String) : ApiException(message)
-    class Transport(message: String) : ApiException(message)
+    class Server(val status: Int, message: String) : ApiException(message) {
+        val savingUpload = status == 503 && message.contains("正在保存")
+    }
+    class Transport(message: String, val retryable: Boolean) : ApiException(message)
     class Decoding : ApiException("服务器返回的数据无法识别")
     class UploadSessionMismatch : ApiException("文件与已有会话不一致")
 
@@ -406,7 +414,10 @@ sealed class ApiException(message: String) : Exception(message) {
                     "连不上服务器。请确认电脑已启动云册，手机和电脑在同一个 Wi-Fi，地址填电脑的局域网 IP，不要填 localhost。"
                 else -> text.ifEmpty { "连不上服务器。请确认电脑已启动云册，手机和电脑在同一个 Wi-Fi。" }
             }
-            return Transport(message)
+            val retryable = error is IOException && error !is FileNotFoundException &&
+                error !is UnknownServiceException && error !is ProtocolException &&
+                error !is SSLHandshakeException && error !is SSLPeerUnverifiedException
+            return Transport(message, retryable)
         }
     }
 }
