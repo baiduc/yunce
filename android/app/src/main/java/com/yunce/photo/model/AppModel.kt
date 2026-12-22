@@ -21,6 +21,7 @@ import com.yunce.photo.media.decodePreview
 import com.yunce.photo.net.ContentDigest
 import com.yunce.photo.net.ApiClient
 import com.yunce.photo.net.MediaCache
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -47,6 +48,7 @@ private val android.content.Context.yunceStore by preferencesDataStore(name = "y
 
 private val serverKey = stringPreferencesKey("serverURL")
 private val concurrencyKey = intPreferencesKey("uploadConcurrency")
+private const val MAX_CONFIRMATION_BACKLOG = 4
 
 enum class Phase { Booting, Connect, Library }
 
@@ -143,7 +145,9 @@ class AppModel(private val app: Application) {
         private set
     var failedUploads by mutableIntStateOf(0)
         private set
-    val sending = androidx.compose.runtime.mutableStateListOf<String>()
+    private val sending = androidx.compose.runtime.mutableStateListOf<String>()
+    private val confirming = androidx.compose.runtime.mutableStateListOf<String>()
+    private val resumeWaiters = linkedMapOf<String, CompletableDeferred<Unit>>()
     private val paces = androidx.compose.runtime.mutableStateMapOf<String, UploadPace>()
     private val titles = androidx.compose.runtime.mutableStateMapOf<String, String>()
     private val emptyPace = UploadPace()
@@ -356,13 +360,15 @@ class AppModel(private val app: Application) {
 
     private fun jobById(id: String): UploadJob? = uploads.getOrNull(locate(id))
 
-    fun activeJob(): UploadJob? = (sending.firstOrNull() ?: inflight.keys.firstOrNull())?.let(::jobById)
+    fun activeJob(): UploadJob? = sending.firstOrNull()?.let(::jobById)
 
     fun runningJobs(): List<UploadJob> = sending.mapNotNull(::jobById)
 
     fun isRunning(id: String): Boolean = sending.contains(id)
 
     fun runningCount(): Int = sending.size
+
+    fun confirmingCount(): Int = confirming.size
 
     fun changeUploadConcurrency(value: Int) {
         val next = value.coerceIn(1, 4)
@@ -451,8 +457,7 @@ class AppModel(private val app: Application) {
         val job = jobById(id)
         val title = if (job == null) "照片" else displayTitle(job)
         if (job != null) discardUpload(job, sessionUrl())
-        val running = inflight.remove(id)
-        sending.remove(id)
+        val running = releaseTask(id)
         removeJob(id)
         queue.remove(id)
         speedMarks.remove(id)
@@ -471,8 +476,10 @@ class AppModel(private val app: Application) {
 
     fun cancelQueued() {
         enqueueEpoch++
-        val waiting = queue.toSet()
+        val waiting = queue.toMutableSet()
+        waiting.addAll(resumeWaiters.keys)
         queue.clear()
+        resumeWaiters.keys.toList().forEach { releaseTask(it)?.cancel() }
         val cancelled = uploads.filter { waiting.contains(it.id) }
         val count = cancelled.size
         val base = sessionUrl()
@@ -631,13 +638,42 @@ class AppModel(private val app: Application) {
     private fun ensureDrain() = fillSlots()
 
     private fun fillSlots() {
-        while (sending.size < uploadConcurrency && queue.isNotEmpty()) {
+        while (sending.size < uploadConcurrency) {
+            // 优先让需要补传的现有任务继续，沿用其会话和重试次数。
+            val resumeId = resumeWaiters.keys.firstOrNull()
+            if (resumeId != null) {
+                sending.add(resumeId)
+                ensureSpeedTick()
+                resumeWaiters.remove(resumeId)?.complete(Unit)
+                continue
+            }
+            // 确认不占发送名额，但服务器保存很慢时不能无限积压临时文件。
+            if (queue.isEmpty() || inflight.size >= uploadConcurrency + MAX_CONFIRMATION_BACKLOG) break
             val id = queue.removeFirst()
             val job = jobById(id) ?: continue
             if (job.error == null && id !in inflight) launch(id)
         }
-        waiting = queue.size
+        waiting = queue.size + resumeWaiters.size
         syncService()
+    }
+
+    private suspend fun acquireUploadSlot(id: String, sent: Long, expected: Long) {
+        if (id in sending) return
+        val index = locate(id)
+        if (index < 0 || !confirming.remove(id)) throw CancellationException()
+        uploads[index] = uploads[index].copy(phase = "等待续传")
+        putPace(id, UploadPace(bytesSent = sent, bytesExpected = expected, progress = sent.toDouble() / expected))
+        val ready = CompletableDeferred<Unit>()
+        resumeWaiters[id] = ready
+        fillSlots()
+        ready.await()
+    }
+
+    private fun releaseTask(id: String): Job? {
+        sending.remove(id)
+        confirming.remove(id)
+        resumeWaiters.remove(id)
+        return inflight.remove(id)
     }
 
     private fun launch(jobId: String) {
@@ -651,8 +687,8 @@ class AppModel(private val app: Application) {
         task.start()
         task.invokeOnCompletion {
             scope.launch {
-                sending.remove(jobId)
-                if (inflight[jobId] === task) inflight.remove(jobId)
+                if (inflight[jobId] !== task) return@launch
+                releaseTask(jobId)
                 fillSlots()
             }
         }
@@ -714,6 +750,11 @@ class AppModel(private val app: Application) {
                 while (uploaded == null) {
                     val session = current ?: break
                     try {
+                        // 确认响应丢失后先查重；查询本身断网也沿用原来的重试上限。
+                        if (jobId in confirming) {
+                            uploaded = withContext(Dispatchers.IO) { client.storedCopy(exported, base, digest) }
+                            if (uploaded != null) break
+                        }
                         uploaded = withContext(Dispatchers.IO) {
                             client.uploadResumable(
                                 session,
@@ -721,8 +762,14 @@ class AppModel(private val app: Application) {
                                 base,
                                 digest,
                                 trace = { message -> scope.launch { log("${jobTitle(jobId)}：$message") } },
-                            ) { sent, expected, committed ->
-                                scope.launch { noteBytes(jobId, token, sent, expected, committed) }
+                                beforeSending = { sent, expected ->
+                                    withContext(Dispatchers.Main.immediate) { acquireUploadSlot(jobId, sent, expected) }
+                                },
+                                beforeConfirming = { total ->
+                                    withContext(Dispatchers.Main.immediate) { beginConfirming(jobId, total) }
+                                },
+                            ) { sent, expected ->
+                                scope.launch { noteBytes(jobId, token, sent, expected) }
                             }
                         }
                     } catch (error: ApiException.UploadSessionMismatch) {
@@ -739,10 +786,6 @@ class AppModel(private val app: Application) {
                         val seconds = listOf(2, 5, 15)[retries++]
                         log("${jobTitle(jobId)}：传输中断，${seconds} 秒后核对断点")
                         delay(seconds * 1000L)
-                        // 确认响应丢失时，避免把已归档的大文件整个重发。
-                        if (uploads.getOrNull(locate(jobId))?.phase == "正在确认") {
-                            uploaded = withContext(Dispatchers.IO) { client.storedCopy(exported, base, digest) }
-                        }
                     }
                 }
                 uploaded ?: return
@@ -772,15 +815,10 @@ class AppModel(private val app: Application) {
         }
     }
 
-    private fun noteBytes(id: String, token: Int, sent: Long, expected: Long, committed: Boolean) {
-        if (runTokens[id] != token) return
+    private fun noteBytes(id: String, token: Int, sent: Long, expected: Long) {
+        if (runTokens[id] != token || id !in sending) return
         val index = locate(id)
         if (index < 0 || uploads[index].error != null) return
-        if (uploads[index].phase == "正在确认" && !committed) return
-        if (committed && expected > 0 && sent >= expected) {
-            beginConfirming(id, index, sent, expected)
-            return
-        }
         val current = paces[id] ?: emptyPace
         if (speedMarks[id] == null || sent < current.bytesSent) {
             speedMarks[id] = System.currentTimeMillis() to sent
@@ -842,25 +880,26 @@ class AppModel(private val app: Application) {
         }
     }
 
-    private fun beginConfirming(id: String, index: Int, sent: Long, expected: Long) {
+    private fun beginConfirming(id: String, total: Long) {
+        if (id in confirming) return
+        val index = locate(id)
+        if (index < 0 || !sending.remove(id)) throw CancellationException()
+        confirming.add(id)
         val job = uploads[index]
-        val already = job.phase == "正在确认"
-        if (!already) {
-            uploads[index] = job.copy(phase = "正在确认")
-            log("${displayTitle(uploads[index])}：正在确认")
-        }
+        uploads[index] = job.copy(phase = "正在确认")
+        log("${displayTitle(job)}：正在确认")
         putPace(
             id,
             (paces[id] ?: emptyPace).copy(
-                bytesSent = sent,
-                bytesExpected = expected.coerceAtLeast(0),
+                bytesSent = total,
+                bytesExpected = total,
                 progress = 1.0,
                 speedText = "",
                 speedBytes = 0.0,
             ),
         )
         speedMarks.remove(id)
-        // 确认和重试期间保留名额，避免慢磁盘引发无限并发。
+        fillSlots()
     }
 
     private fun clearSpeed(id: String) {
@@ -878,6 +917,8 @@ class AppModel(private val app: Application) {
         val jobs = inflight.values.toList()
         inflight.clear()
         sending.clear()
+        confirming.clear()
+        resumeWaiters.clear()
         stopSpeedTick()
         jobs.forEach { it.cancel() }
         syncService()
@@ -911,7 +952,7 @@ class AppModel(private val app: Application) {
         val index = locate(id)
         if (index < 0) return
         val job = uploads[index]
-        val locked = job.phase == "正在核对" || job.phase == "正在上传" || job.phase == "正在确认"
+        val locked = id !in sending || job.phase == "正在核对" || job.phase == "正在上传"
         val exporting = phase.startsWith("正在导出") || phase == "正在生成预览" || phase == "正在准备上传" || phase == "正在读取原文件"
         if (locked && exporting) return
         val changed = job.phase != phase

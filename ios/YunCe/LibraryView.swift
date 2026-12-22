@@ -345,6 +345,9 @@ struct LibraryView: View {
         if let active = model.activeJob {
             return "\(active.title) · \(active.phase)"
         }
+        if model.confirmingCount > 0 {
+            return "\(model.confirmingCount) 项正在确认"
+        }
         let failed = model.failedCount
         if model.waitingCount > 0 {
             return "\(model.waitingCount) 项等待上传"

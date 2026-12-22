@@ -365,6 +365,7 @@ enum ContentDigest {
 
 final class APIClient {
     private let jsonSession: URLSession
+    private let confirmationSession: URLSession
     private let probeSession: URLSession
     private let transfers = TransferCenter()
 
@@ -374,6 +375,14 @@ final class APIClient {
         configuration.timeoutIntervalForResource = 60
         configuration.waitsForConnectivity = true
         jsonSession = URLSession(configuration: configuration)
+
+        // 归档大文件时可能长时间等待磁盘，不占用传输原片的连接。
+        let confirmation = URLSessionConfiguration.default
+        confirmation.timeoutIntervalForRequest = 180
+        confirmation.timeoutIntervalForResource = 60 * 60
+        confirmation.waitsForConnectivity = true
+        confirmation.httpMaximumConnectionsPerHost = 4
+        confirmationSession = URLSession(configuration: confirmation)
 
         let probeConfiguration = URLSessionConfiguration.ephemeral
         probeConfiguration.timeoutIntervalForRequest = 2.5
@@ -481,7 +490,9 @@ final class APIClient {
         digest: String,
         bundle: ExportBundle,
         base: URL,
-        progress: @escaping (Int64, Int64, Bool) -> Void,
+        beforeTransfer: @MainActor (Int64, Int64) async throws -> Void,
+        beforeConfirmation: @MainActor (Int64) throws -> Void,
+        progress: @escaping (Int64, Int64) -> Void,
         trace: @escaping (String) -> Void = { _ in }
     ) async throws -> CloudPhoto {
         let imageSize = Self.length(bundle.imageURL)
@@ -498,7 +509,6 @@ final class APIClient {
                 if confirming, let stored = try await storedCopy(of: bundle, base: base, digest: digest) {
                     return stored
                 }
-                confirming = false
                 let opened = try await openUpload(
                     session: session, digest: digest, base: base, image: imageSize, video: videoSize, thumbnail: thumbSize
                 )
@@ -508,7 +518,11 @@ final class APIClient {
                     ("thumbnail", bundle.thumbnailURL, thumbSize, opened.thumbnail)
                 ]
                 var confirmed = opened.image + opened.video + opened.thumbnail
-                progress(confirmed, total, false)
+                if confirmed < total {
+                    // 确认超时后，只有确实缺少字节才需要重新取得上传名额。
+                    try await beforeTransfer(confirmed, total)
+                    confirming = false
+                }
                 for (role, file, size, offset) in parts {
                     guard let file, offset < size else { continue }
                     // 每个请求只捕获其他文件的固定字节数，避免异步进度回调改写下一项。
@@ -517,12 +531,12 @@ final class APIClient {
                         session: session, base: base, role: role, file: file,
                         size: size, offset: offset, trace: log
                     ) { bytes in
-                        progress(otherBytes + bytes, total, false)
+                        progress(otherBytes + bytes, total)
                     }
                     confirmed = otherBytes + size
                 }
                 try Task.checkCancellation()
-                progress(total, total, true)
+                try await beforeConfirmation(total)
                 confirming = true
                 log("文件已交完，开始等电脑保存")
                 let saving = Date()
@@ -583,9 +597,9 @@ final class APIClient {
         return payload
     }
 
-    private func send(_ request: URLRequest) async throws -> (Int, Data) {
+    private func send(_ request: URLRequest, using session: URLSession? = nil) async throws -> (Int, Data) {
         do {
-            let (payload, response) = try await jsonSession.data(for: request)
+            let (payload, response) = try await (session ?? jsonSession).data(for: request)
             guard let http = response as? HTTPURLResponse else { throw APIError.decoding }
             return (http.statusCode, payload)
         } catch let error as APIError {
@@ -762,14 +776,10 @@ final class APIClient {
             object["latitude"] = latitude
             object["longitude"] = longitude
         }
-        let body = try JSONSerialization.data(withJSONObject: object)
-        let temporary = FileManager.default.temporaryDirectory
-            .appendingPathComponent("yunce-complete-\(UUID().uuidString)")
-        try body.write(to: temporary, options: .atomic)
-        defer { try? FileManager.default.removeItem(at: temporary) }
         var request = makeRequest(base: base, path: "v1/uploads/\(session)/complete", method: "POST", query: [])
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let (status, payload) = try await transfers.exchange(request: request, file: temporary)
+        request.httpBody = try JSONSerialization.data(withJSONObject: object)
+        let (status, payload) = try await send(request, using: confirmationSession)
         if status == 409 && APIError.explain(data: payload, status: status).contains("校验失败") {
             throw UploadSessionMismatch()
         }
@@ -894,22 +904,6 @@ private final class TransferCenter: NSObject, URLSessionDataDelegate, URLSession
                 box.completion = { result in
                     continuation.resume(with: result)
                 }
-                store(box, for: task)
-                task.resume()
-            }
-        } onCancel: {
-            holder.task?.cancel()
-        }
-    }
-
-    func exchange(request: URLRequest, file: URL) async throws -> (Int, Data) {
-        let holder = UploadTaskHolder()
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                let task = session.uploadTask(with: request, fromFile: file)
-                holder.task = task
-                let box = TransferBox()
-                box.rawCompletion = { continuation.resume(with: $0) }
                 store(box, for: task)
                 task.resume()
             }

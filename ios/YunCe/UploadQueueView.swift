@@ -72,6 +72,10 @@ struct UploadQueueView: View {
                     .foregroundStyle(Theme.muted)
                 ProgressView(value: active.progress)
                     .tint(Theme.live)
+            } else if model.confirmingCount > 0 {
+                Text("\(model.confirmingCount) 项正在确认")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(Theme.ink)
             } else if model.waitingCount > 0 {
                 Text("没有正在上传的任务")
                     .font(.title3.weight(.semibold))
@@ -91,7 +95,7 @@ struct UploadQueueView: View {
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(Theme.ink)
             }
-            Text("\(model.uploads.count) 项 · 等待 \(model.waitingCount) · 失败 \(failedCount)")
+            Text("\(model.uploads.count) 项 · 上传 \(model.runningCount) · 确认 \(model.confirmingCount) · 等待 \(model.waitingCount) · 失败 \(failedCount)")
                 .font(.caption)
                 .foregroundStyle(Theme.muted)
         }

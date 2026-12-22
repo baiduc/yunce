@@ -423,6 +423,7 @@ private fun UploadBar(model: AppModel, onClick: () -> Unit) {
             val active = model.activeJob()!!
             "${model.displayTitle(active)} · ${active.phase}"
         }
+        model.confirmingCount() > 0 -> "${model.confirmingCount()} 项正在确认"
         model.waitingCount() > 0 -> "${model.waitingCount()} 项等待上传"
         model.failedCount() > 0 -> "${model.failedCount()} 项失败"
         else -> "查看上传进度"

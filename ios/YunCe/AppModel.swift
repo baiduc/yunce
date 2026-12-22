@@ -161,10 +161,10 @@ final class AppModel {
     private var bootstrapped = false
     private var generation = 0
     private var queue: ArraySlice<UUID> = []
-    private var draining = false
     private var inflight: [UUID: InflightWork] = [:]
     private var sending: Set<UUID> = []
-    private var runTokens: [UUID: Int] = [:]
+    private var retryWaiters: [(id: UUID, slot: CheckedContinuation<Void, Never>)] = []
+    private let confirmationBuffer = 4
     private var tokenSeed = 0
     private var speedMarks: [UUID: (time: Date, bytes: Int64)] = [:]
     private var speedTick: Task<Void, Never>?
@@ -201,7 +201,7 @@ final class AppModel {
     }
 
     func noteBackground() {
-        guard draining || !inflight.isEmpty || hasPendingUpload else { return }
+        guard hasPendingUpload else { return }
         beginBackgroundWindow()
         guard !announcedBackground else { return }
         announcedBackground = true
@@ -278,9 +278,7 @@ final class AppModel {
         failedCount = 0
         uploads = []
         logs = []
-        runTokens = [:]
         speedMarks = [:]
-        stopSpeedTick()
         cancelInflight()
         banner = nil
         generation += 1
@@ -331,9 +329,10 @@ final class AppModel {
         }
     }
 
-    var waitingCount: Int { queue.count }
+    var waitingCount: Int { queue.count + retryWaiters.count }
+    var confirmingCount: Int { inflight.keys.filter { jobs[$0]?.phase == "正在确认" }.count }
     var runningJobs: [UploadJob] { sending.compactMap { jobs[$0] } }
-    var activeJob: UploadJob? { (sending.first ?? inflight.keys.first).flatMap { jobs[$0] } }
+    var activeJob: UploadJob? { sending.first.flatMap { jobs[$0] } }
 
     func isRunning(_ id: UUID) -> Bool {
         sending.contains(id)
@@ -412,15 +411,12 @@ final class AppModel {
         if let job {
             discardUpload(job, base: sessionContext())
         }
-        let running = inflight.removeValue(forKey: id)
-        sending.remove(id)
+        let running = inflight[id] != nil
+        cancelWork(id)
         removeJob(id)
         queue.removeAll { $0 == id }
-        runTokens[id] = nil
         speedMarks[id] = nil
-        if let running {
-            running.task.cancel()
-            running.gate.fire()
+        if running {
             if !quiet { log("已跳过正在处理的\(title)，继续下一项") }
         } else if !quiet {
             log("已取消 \(title)")
@@ -434,7 +430,9 @@ final class AppModel {
 
     func cancelQueued() {
         enqueueEpoch += 1
-        let waiting = Set(queue)
+        let retries = retryWaiters.map { $0.id }
+        let waiting = Set(queue).union(retries)
+        for id in retries { cancelWork(id) }
         queue.removeAll()
         let cancelled = uploads.filter { waiting.contains($0.id) }
         let base = sessionContext()
@@ -444,7 +442,6 @@ final class AppModel {
             discardUpload(job, base: base)
         }
         uploads.removeAll { waiting.contains($0.id) }
-        for id in waiting { runTokens[id] = nil }
         if !cancelled.isEmpty {
             log("已取消 \(cancelled.count) 个等待中的任务")
         }
@@ -552,13 +549,20 @@ final class AppModel {
 
     private func fillSlots() {
         if backgroundGate.yielded {
-            if inflight.isEmpty {
-                draining = false
-                endBackgroundWindow()
-            }
+            if inflight.isEmpty { endBackgroundWindow() }
             return
         }
-        while sending.count < uploadConcurrency, !queue.isEmpty {
+        while sending.count < uploadConcurrency {
+            // 优先恢复需要补传的任务，保留原会话、导出文件和重试次数。
+            if !retryWaiters.isEmpty {
+                let waiter = retryWaiters.removeFirst()
+                sending.insert(waiter.id)
+                ensureSpeedTick()
+                waiter.slot.resume()
+                continue
+            }
+            // 确认不占上传槽，但慢磁盘不能让手机无限堆积导出的原片。
+            guard !queue.isEmpty, inflight.count < uploadConcurrency + confirmationBuffer else { break }
             let id = queue.removeFirst()
             guard let job = jobs[id], job.error == nil else { continue }
             if inflight[id] != nil {
@@ -568,41 +572,30 @@ final class AppModel {
             launch(id)
         }
         if inflight.isEmpty {
-            draining = false
             endBackgroundWindow()
             queue = []
             return
         }
-        draining = true
         beginBackgroundWindow()
     }
 
     private func launch(_ jobID: UUID) {
         tokenSeed += 1
         let token = tokenSeed
-        runTokens[jobID] = token
-        let gate = UploadResumeGate()
         let task = Task { @MainActor in
             await self.uploadOne(jobID, token: token)
-            gate.fire()
+            guard self.inflight[jobID]?.token == token else { return }
+            self.inflight[jobID] = nil
+            self.sending.remove(jobID)
+            self.fillSlots()
         }
-        inflight[jobID] = InflightWork(id: jobID, task: task, gate: gate)
+        inflight[jobID] = InflightWork(token: token, task: task)
         sending.insert(jobID)
         ensureSpeedTick()
-        gate.arm { [weak self] in
-            Task { @MainActor in
-                guard let self else { return }
-                self.sending.remove(jobID)
-                if self.inflight[jobID]?.task == task {
-                    self.inflight[jobID] = nil
-                }
-                self.fillSlots()
-            }
-        }
     }
 
     private func uploadOne(_ jobID: UUID, token: Int) async {
-        guard runTokens[jobID] == token, let job = jobs[jobID] else { return }
+        guard inflight[jobID]?.token == token, let job = jobs[jobID] else { return }
         guard phase == .library, let context = sessionContext() else {
             failUpload(jobID, token: token, "还没有连上电脑")
             return
@@ -617,7 +610,7 @@ final class AppModel {
             }
             let exported = try await preparedExport(jobID: jobID, token: token, identifier: identifier)
             try Task.checkCancellation()
-            guard runTokens[jobID] == token, phase == .library else { return }
+            guard inflight[jobID]?.token == token, phase == .library else { return }
             let photo: CloudPhoto
             updateUpload(jobID, token: token, phase: "正在核对", progress: 0.72)
             let digest = try await Task.detached(priority: .utility) {
@@ -628,15 +621,15 @@ final class AppModel {
                 photo = existing
             } else {
                 try Task.checkCancellation()
-                guard runTokens[jobID] == token, phase == .library else { return }
+                guard inflight[jobID]?.token == token, phase == .library else { return }
                 photo = try await sendParts(jobID: jobID, token: token, bundle: exported, base: context, digest: digest)
             }
             try Task.checkCancellation()
-            guard runTokens[jobID] == token, self.phase == .library else { return }
+            guard inflight[jobID]?.token == token, self.phase == .library else { return }
             if photo.deduped {
                 updateUpload(jobID, token: token, phase: "已在云册", progress: 1)
                 await Task.yield()
-                guard runTokens[jobID] == token else { return }
+                guard inflight[jobID]?.token == token else { return }
             } else {
                 log("\(self.jobTitle(jobID))：上传完成")
             }
@@ -647,7 +640,6 @@ final class AppModel {
                 Task { await self.client.deleteUpload(id: session, base: context) }
             }
             removeJob(jobID)
-            runTokens[jobID] = nil
             place(photo)
         } catch is CancellationError {
             clearSpeed(jobID)
@@ -675,7 +667,7 @@ final class AppModel {
         let exported = try await PhotoArchive.export(localIdentifier: identifier) { phase, value in
             self.updateUpload(jobID, token: token, phase: phase, progress: value * 0.7)
         }
-        guard runTokens[jobID] == token else {
+        guard inflight[jobID]?.token == token else {
             try? FileManager.default.removeItem(at: exported.directory)
             throw CancellationError()
         }
@@ -698,14 +690,18 @@ final class AppModel {
         var restarted = false
         while true {
             do {
-                return try await client.uploadParts(session: session, digest: digest, bundle: bundle, base: base) { sent, expected, committed in
+                return try await client.uploadParts(session: session, digest: digest, bundle: bundle, base: base) { sent, total in
+                    try await self.beginTransfer(jobID, token: token, sent: sent, expected: total)
+                } beforeConfirmation: { total in
+                    try self.beginConfirming(jobID, token: token, total: total)
+                } progress: { sent, expected in
                     // 进度和重连后的断点按产生顺序更新，避免旧进度盖过新断点。
                     DispatchQueue.main.async {
-                        self.noteBytes(jobID, token: token, sent: sent, expected: expected, committed: committed)
+                        self.noteBytes(jobID, token: token, sent: sent, expected: expected)
                     }
                 } trace: { message in
                     Task { @MainActor in
-                        guard self.runTokens[jobID] == token else { return }
+                        guard self.inflight[jobID]?.token == token else { return }
                         self.log("\(self.jobTitle(jobID))：\(message)")
                     }
                 }
@@ -716,7 +712,7 @@ final class AppModel {
                 restarted = true
                 let previous = session
                 session = UUID().uuidString
-                if let job = jobs[jobID], runTokens[jobID] == token {
+                if let job = jobs[jobID], inflight[jobID]?.token == token {
                     job.uploadSession = session
                 }
                 Task { await self.client.deleteUpload(id: previous, base: base) }
@@ -793,13 +789,26 @@ final class AppModel {
         )
     }
 
-    private func noteBytes(_ id: UUID, token: Int, sent: Int64, expected: Int64, committed: Bool) {
-        guard runTokens[id] == token, let job = jobs[id] else { return }
-        guard sending.contains(id), job.error == nil else { return }
-        if committed && expected > 0 && sent >= expected {
-            beginConfirming(id, job: job, sent: sent, expected: expected)
-            return
+    private func beginTransfer(_ id: UUID, token: Int, sent: Int64, expected: Int64) async throws {
+        try Task.checkCancellation()
+        guard inflight[id]?.token == token, let job = jobs[id] else { throw CancellationError() }
+        if !sending.contains(id) {
+            job.phase = "等待续传"
+            job.bytesSent = sent
+            job.progress = Double(sent) / Double(expected)
+            await withCheckedContinuation { (slot: CheckedContinuation<Void, Never>) in
+                retryWaiters.append((id, slot))
+                fillSlots()
+            }
+            try Task.checkCancellation()
+            guard inflight[id]?.token == token, sending.contains(id) else { throw CancellationError() }
         }
+        noteBytes(id, token: token, sent: sent, expected: expected)
+    }
+
+    private func noteBytes(_ id: UUID, token: Int, sent: Int64, expected: Int64) {
+        guard inflight[id]?.token == token, let job = jobs[id] else { return }
+        guard sending.contains(id), job.error == nil else { return }
         // 断点可能落后于系统发送计数。保留旧峰值会让重传期间的每秒速率一直为零。
         if speedMarks[id] == nil || sent < job.bytesSent {
             speedMarks[id] = (Date(), sent)
@@ -853,18 +862,19 @@ final class AppModel {
         }
     }
 
-    private func beginConfirming(_ id: UUID, job: UploadJob, sent: Int64, expected: Int64) {
-        job.bytesSent = sent
-        job.bytesExpected = max(expected, 0)
+    private func beginConfirming(_ id: UUID, token: Int, total: Int64) throws {
+        try Task.checkCancellation()
+        guard inflight[id]?.token == token, let job = jobs[id] else { throw CancellationError() }
+        guard sending.remove(id) != nil else { return }
+        job.bytesSent = total
+        job.bytesExpected = total
         job.progress = 1
         job.speedText = ""
         job.speedBytes = 0
         speedMarks[id] = nil
-        let already = job.phase == "正在确认"
         job.phase = "正在确认"
-        if !already {
-            log("\(job.title)：正在确认")
-        }
+        log("\(job.title)：正在确认")
+        fillSlots()
     }
 
     private func clearSpeed(_ id: UUID) {
@@ -875,15 +885,19 @@ final class AppModel {
         jobs[id]?.title ?? "照片"
     }
 
-    private func cancelInflight() {
-        let works = Array(inflight.values)
-        inflight.removeAll()
-        sending.removeAll()
-        stopSpeedTick()
-        for work in works {
-            work.task.cancel()
-            work.gate.fire()
+    private func cancelWork(_ id: UUID) {
+        guard let work = inflight.removeValue(forKey: id) else { return }
+        sending.remove(id)
+        work.task.cancel()
+        if let index = retryWaiters.firstIndex(where: { $0.id == id }) {
+            retryWaiters.remove(at: index).slot.resume()
         }
+    }
+
+    private func cancelInflight() {
+        for id in Array(inflight.keys) { cancelWork(id) }
+        stopSpeedTick()
+        endBackgroundWindow()
     }
 
     private func place(_ photo: CloudPhoto) {
@@ -911,9 +925,9 @@ final class AppModel {
     }
 
     private func updateUpload(_ id: UUID, token: Int, phase: String, progress: Double) {
-        guard runTokens[id] == token, let job = jobs[id] else { return }
+        guard inflight[id]?.token == token, let job = jobs[id] else { return }
         let previous = job.phase
-        if ["正在核对", "正在上传", "正在确认"].contains(previous) &&
+        if (!sending.contains(id) || previous == "正在核对" || previous == "正在上传") &&
             (phase.hasPrefix("正在导出") || phase == "正在生成预览" || phase == "正在准备上传") { return }
         job.phase = phase
         job.progress = min(max(progress, 0), 1)
@@ -923,7 +937,7 @@ final class AppModel {
     }
 
     private func failUpload(_ id: UUID, token: Int, _ message: String) {
-        guard runTokens[id] == token, let job = jobs[id] else { return }
+        guard inflight[id]?.token == token, let job = jobs[id] else { return }
         if job.error == nil { failedCount += 1 }
         job.phase = "上传失败"
         job.error = message
@@ -955,7 +969,7 @@ final class AppModel {
     }
 
     private func requeue(_ id: UUID, token: Int) {
-        guard runTokens[id] == token, let job = jobs[id] else { return }
+        guard inflight[id]?.token == token, let job = jobs[id] else { return }
         sending.remove(id)
         job.phase = "等待上传"
         job.error = nil
@@ -1008,9 +1022,8 @@ final class AppModel {
 }
 
 private struct InflightWork {
-    var id: UUID
-    var task: Task<Void, Never>
-    var gate: UploadResumeGate
+    let token: Int
+    let task: Task<Void, Never>
 }
 
 private final class BackgroundGate: @unchecked Sendable {
@@ -1069,31 +1082,5 @@ private final class BackgroundGate: @unchecked Sendable {
         yielded = false
         lock.unlock()
         return value
-    }
-}
-
-private final class UploadResumeGate: @unchecked Sendable {
-    private let lock = NSLock()
-    private var fired = false
-    private var resume: (() -> Void)?
-
-    func arm(_ resume: @escaping () -> Void) {
-        lock.lock()
-        if fired {
-            lock.unlock()
-            resume()
-            return
-        }
-        self.resume = resume
-        lock.unlock()
-    }
-
-    func fire() {
-        lock.lock()
-        let resume = self.resume
-        fired = true
-        self.resume = nil
-        lock.unlock()
-        resume?()
     }
 }

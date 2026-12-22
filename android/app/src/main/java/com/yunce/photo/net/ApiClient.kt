@@ -217,13 +217,15 @@ class ApiClient {
         }
     }
 
-    fun uploadResumable(
+    suspend fun uploadResumable(
         sessionId: String,
         bundle: ExportBundle,
         base: String,
         digest: String,
         trace: (String) -> Unit = {},
-        progress: (sent: Long, expected: Long, committed: Boolean) -> Unit,
+        beforeSending: suspend (sent: Long, expected: Long) -> Unit,
+        beforeConfirming: suspend (total: Long) -> Unit,
+        progress: (sent: Long, expected: Long) -> Unit,
     ): CloudPhoto = attempt {
         val sizes = longArrayOf(
             bundle.image?.length() ?: 0L,
@@ -234,21 +236,23 @@ class ApiClient {
         val roles = arrayOf("image", "video", "thumbnail")
         val total = sizes.sum()
         val opened = openSession(sessionId, base, sizes, digest)
-        val at = LongArray(3) { index -> opened[index].coerceAtMost(sizes[index]) }
-        fun report(committed: Boolean) = progress(at.sum(), total, committed)
-        report(true)
+        val at = LongArray(3) { index -> opened[index].coerceIn(0L, sizes[index]) }
+        // 确认响应丢失后，只有服务端仍缺字节才需要重新申请上传名额。
+        val confirmed = at.sum()
+        if (confirmed < total) beforeSending(confirmed, total)
         if (at.any { it > 0L }) {
             trace(
                 "接着传：照片 ${YunCeFormat.fileSize(at[0])}，视频 ${YunCeFormat.fileSize(at[1])}，预览 ${YunCeFormat.fileSize(at[2])}",
             )
         }
         for (index in roles.indices) {
-            at[index] = sendRole(sessionId, base, roles[index], files[index], sizes[index], at[index], trace) { offset, committed ->
+            if (at[index] >= sizes[index]) continue
+            at[index] = sendRole(sessionId, base, roles[index], files[index], sizes[index], at[index], trace) { offset ->
                 at[index] = offset
-                report(committed)
+                progress(at.sum(), total)
             }
         }
-        report(true)
+        beforeConfirming(total)
         trace("文件已交完，开始等电脑保存")
         val saveStarted = System.nanoTime()
         val photo = finishSession(sessionId, bundle, base)
@@ -287,14 +291,14 @@ class ApiClient {
         size: Long,
         start: Long,
         trace: (String) -> Unit,
-        onOffset: (Long, Boolean) -> Unit,
+        onOffset: (Long) -> Unit,
     ): Long {
         if (file == null || size <= 0L) {
-            onOffset(0L, true)
+            onOffset(0L)
             return 0L
         }
         var offset = start
-        onOffset(offset, true)
+        onOffset(offset)
         val label = roleLabel(role)
         while (offset < size) {
             val startAt = offset
@@ -338,10 +342,10 @@ class ApiClient {
                             if (due) {
                                 reported = handed
                                 pacedAt = now
-                                onOffset(startAt + handed, false)
+                                onOffset(startAt + handed)
                             }
                         }
-                        if (handed != reported) onOffset(startAt + handed, false)
+                        if (handed != reported) onOffset(startAt + handed)
                     }
                     trace("$label 已写进网络 ${YunCeFormat.fileSize(handedNow.get())} / ${YunCeFormat.fileSize(length)}，开始等电脑回复")
                     bodyDone.set(true)
@@ -399,7 +403,7 @@ class ApiClient {
             }
             val replyMs = if (bodyDone.get()) (System.nanoTime() - waitStarted.get()) / 1_000_000 else 0L
             trace("电脑回复$label，等了 ${seconds(replyMs)}，确认收到 ${YunCeFormat.fileSize(offset)}")
-            onOffset(offset, true)
+            onOffset(offset)
         }
         return offset
     }

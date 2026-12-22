@@ -106,6 +106,7 @@ private fun Summary(model: AppModel) {
     val active = model.activeJob()
     val pace = active?.let { model.pace(it.id) }
     val failed = model.failedCount()
+    val confirming = model.confirmingCount()
     when {
         model.runningCount() > 1 -> {
             Text("同时上传 ${model.runningCount()} 项", color = colors.ink, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
@@ -128,6 +129,7 @@ private fun Summary(model: AppModel) {
                 modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
             )
         }
+        confirming > 0 -> Text("$confirming 项正在确认", color = colors.ink, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
         model.waitingCount() > 0 -> {
             Text("没有正在上传的任务", color = colors.ink, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
             Text("还有 ${model.waitingCount()} 项在等待。", color = colors.muted, fontSize = 13.sp)
@@ -137,7 +139,7 @@ private fun Summary(model: AppModel) {
         else -> Text("没有上传任务", color = colors.ink, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
     }
     Text(
-        "${model.uploads.size} 项 · 等待 ${model.waitingCount()} · 失败 $failed",
+        "${model.uploads.size} 项 · 上传 ${model.runningCount()} · 确认 $confirming · 等待 ${model.waitingCount()} · 失败 $failed",
         color = colors.muted,
         fontSize = 12.sp,
         modifier = Modifier.padding(top = 8.dp),
