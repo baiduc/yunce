@@ -41,6 +41,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -192,9 +193,11 @@ fun LibraryScreen(model: AppModel) {
         }
     }
 
-    if (opened != null) {
-        Box(Modifier.fillMaxSize().zIndex(1f)) {
-            PhotoDetailScreen(model, opened!!) { opened = null }
+    opened?.let { photo ->
+        key(photo.id) {
+            Box(Modifier.fillMaxSize().zIndex(1f)) {
+                PhotoDetailScreen(model, photo) { opened = null }
+            }
         }
     }
     if (showSettings) SettingsScreen(model) { showSettings = false }
@@ -418,6 +421,7 @@ private fun UploadBar(model: AppModel, onClick: () -> Unit) {
         else -> null
     }
     val status = when {
+        model.uploadsPaused -> "${model.waitingCount()} 项已暂停"
         model.runningCount() > 1 -> "同时上传 ${model.runningCount()} 项"
         model.activeJob() != null -> {
             val active = model.activeJob()!!

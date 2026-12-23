@@ -26,6 +26,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
@@ -50,6 +51,7 @@ private val android.content.Context.yunceStore by preferencesDataStore(name = "y
 
 private val serverKey = stringPreferencesKey("serverURL")
 private val concurrencyKey = intPreferencesKey("uploadConcurrency")
+private val pausedServerKey = stringPreferencesKey("pausedUploadServer")
 private const val MAX_CONFIRMATION_BACKLOG = 4
 
 enum class Phase { Booting, Connect, Library }
@@ -143,6 +145,8 @@ class AppModel(private val app: Application) {
     var submittingLogs by mutableStateOf(false)
     var libraryLimited by mutableStateOf(false)
     var uploadConcurrency by mutableIntStateOf(1)
+    var uploadsPaused by mutableStateOf(false)
+        private set
     var waiting by mutableIntStateOf(0)
         private set
     var failedUploads by mutableIntStateOf(0)
@@ -243,7 +247,8 @@ class AppModel(private val app: Application) {
                 sweep(emptyList())
                 phase = Phase.Connect
             } else {
-                val restored = uploadStore.load(base)?.also { sweep(it) }.orEmpty()
+                val storedJobs = uploadStore.load(base)
+                val restored = storedJobs?.also { sweep(it) }.orEmpty()
                 for (start in restored.indices step 256) {
                     val batch = restored.subList(start, minOf(start + 256, restored.size))
                     for (job in batch) {
@@ -253,9 +258,12 @@ class AppModel(private val app: Application) {
                     uploads.addAll(batch)
                     kotlinx.coroutines.yield()
                 }
+                uploadsPaused = prefs[pausedServerKey] == base
+                if (uploadsPaused && storedJobs != null && queue.isEmpty()) recordPause(false)
                 phase = Phase.Library
                 if (restored.isNotEmpty()) {
-                    log("已恢复 ${restored.size} 项上传任务，等待 ${queue.size} 项")
+                    val state = if (uploadsPaused) "已暂停" else "等待"
+                    log("已恢复 ${restored.size} 项上传任务，$state ${queue.size} 项")
                     fillSlots()
                 }
                 reload()
@@ -309,7 +317,10 @@ class AppModel(private val app: Application) {
             return "试过 ${urls.size} 个地址，都连不上。确认电脑上的云册已启动，手机和电脑在同一个 Wi-Fi。"
         }
         serverURL = winner
-        app.yunceStore.edit { it[serverKey] = winner }
+        app.yunceStore.edit {
+            it[serverKey] = winner
+            it.remove(pausedServerKey)
+        }
         phase = Phase.Library
         reload()
         return null
@@ -322,7 +333,13 @@ class AppModel(private val app: Application) {
         serverURL = ""
         linking = null
         scope.launch { uploadStore.clear() }
-        scope.launch { app.yunceStore.edit { it.remove(serverKey) } }
+        uploadsPaused = false
+        scope.launch {
+            app.yunceStore.edit {
+                it.remove(serverKey)
+                it.remove(pausedServerKey)
+            }
+        }
         resetPhotos()
         total = 0
         liveCount = 0
@@ -524,7 +541,33 @@ class AppModel(private val app: Application) {
         ensureDrain()
     }
 
+    private fun recordPause(paused: Boolean) {
+        uploadsPaused = paused
+        val base = sessionUrl() ?: return
+        scope.launch {
+            try {
+                app.yunceStore.edit {
+                    if (paused) it[pausedServerKey] = base else it.remove(pausedServerKey)
+                }
+            } catch (error: java.io.IOException) {
+                log("无法保存暂停状态，重新打开后请检查上传队列：${error.message}")
+                banner = "无法保存暂停状态，请检查手机剩余空间"
+            }
+        }
+    }
+
+    fun pauseUploads() {
+        if (uploadsPaused || uploads.size <= failedUploads) return
+        recordPause(true)
+        requeueInflight()
+        log("全部暂停，保留 $waiting 项待传任务")
+    }
+
     fun resumeUploads() {
+        if (uploadsPaused) {
+            recordPause(false)
+            log("全部继续，核对断点后上传")
+        }
         network.retryNow()
         ensureDrain()
     }
@@ -695,7 +738,7 @@ class AppModel(private val app: Application) {
 
     private fun fillSlots() {
         if (phase != Phase.Library) return
-        while (!serviceTimedOut && sending.size < uploadConcurrency) {
+        while (!uploadsPaused && !serviceTimedOut && sending.size < uploadConcurrency) {
             // 优先让需要补传的现有任务继续，沿用其会话和重试次数。
             val resumeId = resumeWaiters.keys.firstOrNull()
             if (resumeId != null) {
@@ -761,6 +804,7 @@ class AppModel(private val app: Application) {
         }
         val identifier = jobById(jobId)?.localIdentifier ?: return
         val savedDir = jobById(jobId)?.exportDirectory
+        var untrackedExport: File? = null
         try {
             jobById(jobId)?.let { resolveTitle(it) }
             coroutineContext.ensureActive()
@@ -774,21 +818,17 @@ class AppModel(private val app: Application) {
                     PhotoArchive.export(app, Uri.parse(identifier)) { phaseName, value ->
                         exportContext.ensureActive()
                         scope.launch { updateUpload(jobId, token, phaseName, value * 0.7) }
+                    }.also {
+                        untrackedExport = it.directory
+                        storeExport(it)
                     }
                 }
             }
-            if (!current(jobId, token)) {
-                if (exported.directory.absolutePath != savedDir) {
-                    withContext(Dispatchers.IO) { exported.directory.deleteRecursively() }
-                }
-                return
-            }
-            if (exported.directory.absolutePath != savedDir) {
-                withContext(Dispatchers.IO) { storeExport(exported) }
-            }
+            if (!current(jobId, token)) return
             val previousSession = jobById(jobId)?.uploadSession
             val session = previousSession ?: jobId
             rememberUpload(jobId, token, session, exported.directory.absolutePath)
+            untrackedExport = null
             coroutineContext.ensureActive()
             if (phase != Phase.Library) return
             updateUpload(jobId, token, "正在核对", 0.72)
@@ -805,7 +845,8 @@ class AppModel(private val app: Application) {
                 log("${jobTitle(jobId)}：上传完成")
             }
             clearSpeed(jobId)
-            uploadStore.remove(listOf(jobId))
+            // 成功后一次性从界面移除，落盘不随此时到达的「全部暂停」一起取消。
+            scope.launch { uploadStore.remove(listOf(jobId)) }
             removeJob(jobId)
             place(photo)
             scope.launch(Dispatchers.IO) {
@@ -813,11 +854,16 @@ class AppModel(private val app: Application) {
                 if (previousSession != null && photo.deduped) client.deleteUpload(previousSession, base)
             }
         } catch (error: CancellationException) {
-            clearSpeed(jobId)
+            if (current(jobId, token)) clearSpeed(jobId)
             throw error
         } catch (error: Exception) {
-            clearSpeed(jobId)
+            if (current(jobId, token)) clearSpeed(jobId)
             failUpload(jobId, token, error.message ?: "上传失败")
+        } finally {
+            // 导出完成但还未来得及登记会话就被暂停时，清理这次产生的临时副本。
+            untrackedExport?.let { directory ->
+                scope.launch(Dispatchers.IO) { directory.deleteRecursively() }
+            }
         }
     }
 
@@ -847,10 +893,16 @@ class AppModel(private val app: Application) {
                         session, exported, base, digest,
                         trace = { message -> scope.launch { if (current(id, token)) log("${jobTitle(id)}：$message") } },
                         beforeSending = { sent, expected ->
-                            withContext(Dispatchers.Main.immediate) { acquireUploadSlot(id, sent, expected) }
+                            withContext(Dispatchers.Main.immediate) {
+                                if (!current(id, token)) throw CancellationException()
+                                acquireUploadSlot(id, sent, expected)
+                            }
                         },
                         beforeConfirming = { total ->
-                            withContext(Dispatchers.Main.immediate) { beginConfirming(id, total) }
+                            withContext(Dispatchers.Main.immediate) {
+                                if (!current(id, token)) throw CancellationException()
+                                beginConfirming(id, total)
+                            }
                         },
                     ) { sent, expected -> scope.launch { noteBytes(id, token, sent, expected) } }
                 }
@@ -1057,7 +1109,8 @@ class AppModel(private val app: Application) {
         )
         if (job == updated) return
         uploads[index] = updated
-        uploadStore.update(updated)
+        // 即便用户此时暂停，也要保留已导出的目录和续传会话。
+        withContext(NonCancellable) { uploadStore.update(updated) }
     }
 
     private fun discardUpload(job: UploadJob, base: String?) {
@@ -1158,6 +1211,7 @@ class AppModel(private val app: Application) {
     }
 
     private fun hasPendingUpload(): Boolean {
+        if (uploadsPaused) return false
         if (inflight.isNotEmpty() || queue.isNotEmpty()) return true
         return uploads.any { job ->
             job.error == null && job.phase != "上传失败"
@@ -1168,8 +1222,15 @@ class AppModel(private val app: Application) {
 
     fun serviceTimeout() {
         // Android 15 的 dataSync 时间用完后只能等待用户回到前台。
+        if (uploadsPaused) return
         serviceTimedOut = true
         serviceOn = false
+        requeueInflight()
+        log("后台上传时间已用完，回到云册后从断点继续")
+    }
+
+    private fun requeueInflight() {
+        // 先让旧回调失效，再中断请求。会话和已导出的文件留给下一次断点核对。
         for (id in inflight.keys.toList().asReversed()) {
             runTokens.remove(id)
             speedMarks.remove(id)
@@ -1181,11 +1242,11 @@ class AppModel(private val app: Application) {
         }
         cancelInflight()
         waiting = queue.size
-        log("后台上传时间已用完，回到云册后从断点继续")
     }
 
     private fun syncService() {
-        val busy = !serviceTimedOut && (enqueuing > 0 || inflight.isNotEmpty())
+        if (uploadsPaused && enqueuing == 0 && queue.isEmpty() && inflight.isEmpty()) recordPause(false)
+        val busy = !uploadsPaused && !serviceTimedOut && (enqueuing > 0 || inflight.isNotEmpty())
         activeWork.value = busy && (enqueuing > 0 || inflight.size > networkWaiters.size + resumeWaiters.size)
         network.watch(busy)
         if (busy && !serviceOn && !warnedService) {

@@ -10,7 +10,7 @@ import asyncio
 import hashlib
 import json
 import logging
-from logging.handlers import RotatingFileHandler
+from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
 import math
 import os
 import queue
@@ -22,7 +22,9 @@ import sys
 import threading
 import time
 import uuid
-from contextlib import asynccontextmanager
+from collections import deque
+from contextlib import asynccontextmanager, contextmanager
+from copy import copy
 from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
@@ -42,6 +44,9 @@ conn: sqlite3.Connection | None = None
 finishing: set[str] = set()
 MAX_BYTES = 64 * 1024 * 1024 * 1024
 COMMIT_EVERY = 4 * 1024 * 1024
+UPLOAD_BATCH_BYTES = 512 * 1024
+UPLOAD_BUFFER_BYTES = 8 * 1024 * 1024
+UPLOAD_BUFFER_BLOCKS = 1024  # 极小网络块也要限制对象数量。
 UPLOAD_IDLE_SECONDS = 30
 UPLOAD_ROLES = ("image", "video", "thumbnail")
 UPLOAD_ID = re.compile(r"^[A-Za-z0-9-]{8,80}$")
@@ -136,10 +141,48 @@ def data_root() -> Path:
     return Path(os.environ.get("YUNCE_DATA", Path(__file__).resolve().parent / "data"))
 
 
-def configure_logging() -> None:
-    if getattr(configure_logging, "ready", False):
+class BackgroundLogs(QueueHandler):
+    """控制台或日志文件写入过慢时，上传线程不等待日志队列。"""
+
+    def __init__(self):
+        super().__init__(queue.Queue(maxsize=4096))
+        self.skipped = 0
+
+    def prepare(self, record: logging.LogRecord) -> logging.LogRecord:
+        # Uvicorn 的访问日志格式器需要原始参数。异常则预先格式化，避免队列保留请求栈。
+        return super().prepare(record) if record.exc_info else copy(record)
+
+    def enqueue(self, record: logging.LogRecord) -> None:
+        try:
+            if self.skipped:
+                record.msg = f"日志队列已满，跳过 {self.skipped} 条日志。{record.msg}"
+            self.queue.put_nowait(record)
+            self.skipped = 0
+        except queue.Full:
+            self.skipped += 1
+
+
+@contextmanager
+def background_logs(logger: logging.Logger, *outputs: logging.Handler):
+    if not outputs:
+        yield
         return
-    configure_logging.ready = True
+    handler = BackgroundLogs()
+    listener = QueueListener(handler.queue, *outputs, respect_handler_level=True)
+    original = logger.handlers
+    listener.start()
+    logger.handlers = [handler]
+    try:
+        yield
+    finally:
+        logger.handlers = original
+        handler.queue.join()
+        listener.stop()
+        handler.close()
+
+
+@contextmanager
+def configure_logging():
     root = data_root()
     root.mkdir(parents=True, exist_ok=True)
     formatter = logging.Formatter("%(asctime)s %(message)s", datefmt="%H:%M:%S")
@@ -148,13 +191,14 @@ def configure_logging() -> None:
     stream_handler = logging.StreamHandler()
     stream_handler.setFormatter(formatter)
     log.setLevel(logging.INFO)
-    log.handlers.clear()
-    log.addHandler(file_handler)
-    log.addHandler(stream_handler)
     log.propagate = False
-
-
-configure_logging()
+    access = logging.getLogger("uvicorn.access")
+    try:
+        with background_logs(log, file_handler, stream_handler), background_logs(access, *access.handlers):
+            yield
+    finally:
+        file_handler.close()
+        stream_handler.close()
 
 
 def service_port() -> int:
@@ -597,15 +641,16 @@ async def lifespan(_app: FastAPI):
         sys.stdout.reconfigure(encoding="utf-8")
     except (AttributeError, OSError):
         pass
-    init_db()
-    print_banner()
-    maintenance = asyncio.create_task(maintain_uploads())
-    try:
-        yield
-    finally:
-        maintenance.cancel()
-        await asyncio.gather(maintenance, return_exceptions=True)
-        close_db()
+    with configure_logging():
+        init_db()
+        print_banner()
+        maintenance = asyncio.create_task(maintain_uploads())
+        try:
+            yield
+        finally:
+            maintenance.cancel()
+            await asyncio.gather(maintenance, return_exceptions=True)
+            close_db()
 
 
 app = FastAPI(title="云册", lifespan=lifespan)
@@ -952,6 +997,82 @@ def open_upload(body: UploadOpen):
     return {"id": upload_id, "image": received["image"], "video": received["video"], "thumbnail": received["thumbnail"]}
 
 
+class UploadBuffer:
+    """单个请求的接收缓冲。写线程只合并已经收到的数据，不等下一块。"""
+
+    def __init__(self):
+        self._loop = asyncio.get_running_loop()
+        self._available = threading.Condition()
+        self._space = asyncio.Event()
+        self._waiting = False
+        self._closed = False
+        self._blocks: deque[bytes] = deque()
+        self.queued = 0
+        self.waits = 0
+        self.wait_seconds = 0.0
+        self.wait_started = 0.0
+
+    async def put(self, block: bytes) -> bool:
+        if len(block) > UPLOAD_BATCH_BYTES:
+            for start in range(0, len(block), UPLOAD_BATCH_BYTES):
+                if not await self.put(block[start:start + UPLOAD_BATCH_BYTES]):
+                    return False
+            return True
+        while True:
+            with self._available:
+                if self._closed:
+                    return False
+                if self.queued + len(block) <= UPLOAD_BUFFER_BYTES and len(self._blocks) < UPLOAD_BUFFER_BLOCKS:
+                    self._blocks.append(block)
+                    self.queued += len(block)
+                    if len(self._blocks) == 1:
+                        self._available.notify()
+                    return True
+                self._space.clear()
+                self._waiting = True
+            self.waits += 1
+            self.wait_started = time.perf_counter()
+            await self._space.wait()
+            self.wait_seconds += time.perf_counter() - self.wait_started
+            self.wait_started = 0.0
+
+    def _wake_reader(self) -> None:
+        if self._waiting:
+            self._waiting = False
+            self._loop.call_soon_threadsafe(self._space.set)
+
+    def take(self) -> bytes | None:
+        with self._available:
+            while not self._blocks:
+                if self._closed:
+                    return None
+                self._available.wait()
+            first = self._blocks.popleft()
+            if not self._blocks:
+                self.queued = 0
+                self._wake_reader()
+                return first
+            batch = [first]
+            size = len(first)
+            while self._blocks and size + len(self._blocks[0]) <= UPLOAD_BATCH_BYTES:
+                batch.append(self._blocks.popleft())
+                size += len(batch[-1])
+            self.queued -= size
+            # 积压时一次腾出一段空间，避免每写一小块就让接收端反复暂停、唤醒。
+            if self.queued <= UPLOAD_BUFFER_BYTES // 2 and len(self._blocks) <= UPLOAD_BUFFER_BLOCKS // 2:
+                self._wake_reader()
+        return batch[0] if len(batch) == 1 else b"".join(batch)
+
+    def close(self, *, discard: bool = False) -> None:
+        with self._available:
+            self._closed = True
+            if discard:
+                self._blocks.clear()
+                self.queued = 0
+            self._wake_reader()
+            self._available.notify()
+
+
 @app.put("/v1/uploads/{upload_id}/{role}")
 async def append_upload(upload_id: str, role: str, request: Request):
     upload_id = check_upload_id(upload_id)
@@ -996,171 +1117,70 @@ async def append_upload(upload_id: str, role: str, request: Request):
 
     part = upload_part(folder, role)
     got = 0
-    committed_ref = [committed]
-    written_ref = [0]
-    # 磁盘落后时只保留有限数量的网络块。消费端腾出空间就唤醒接收端。
-    block_queue: queue.Queue[bytes | None] = queue.Queue(maxsize=32)
-    loop = asyncio.get_running_loop()
-    space = asyncio.Event()
-    waiting_for_space = threading.Event()
-    writer_done = threading.Event()
-    cancel_write = threading.Event()
+    written = 0
+    accepted = False
+    buffer = UploadBuffer()
+
+    def checkpoint(*, verify_size: bool = False) -> None:
+        nonlocal committed
+        size = have + written
+        with upload_lock:
+            fresh = read_upload_meta(folder)
+            if fresh.get("sealed"):
+                raise UploadSealed()
+            if verify_size and part.stat().st_size != size:
+                raise HTTPException(500, "写入这一段失败")
+            if committed != size:
+                commit_received(folder, fresh, role, size)
+                committed = size
 
     def spool() -> None:
-        local_committed = have
-        written = 0
+        nonlocal written
         try:
             with part.open("ab") as output:
-                while not cancel_write.is_set():
-                    try:
-                        block = block_queue.get(timeout=0.2)
-                    except queue.Empty:
-                        continue
-                    if waiting_for_space.is_set():
-                        waiting_for_space.clear()
-                        loop.call_soon_threadsafe(space.set)
-                    if block is None:
-                        output.flush()
-                        break
+                while (block := buffer.take()) is not None:
                     output.write(block)
                     written += len(block)
-                    written_ref[0] = written
-                    if have + written - local_committed >= COMMIT_EVERY:
+                    if have + written - committed >= COMMIT_EVERY:
                         output.flush()
-                        new_size = have + written
-                        with upload_lock:
-                            fresh = read_upload_meta(folder)
-                            if fresh.get("sealed"):
-                                raise UploadSealed()
-                            commit_received(folder, fresh, role, new_size)
-                        local_committed = new_size
-                        committed_ref[0] = local_committed
-            committed_ref[0] = local_committed
-            written_ref[0] = written
-        except UploadSealed:
-            raise
-        except Exception:
-            log.exception("上传 %s %s 写盘失败，已写 %s / %s", short, role, written, length)
-            raise
+                        checkpoint()
+            # 文件关闭后在写线程核对长度、更新断点，避免磁盘操作阻塞其他连接。
+            if accepted and written == got:
+                checkpoint(verify_size=True)
         finally:
-            writer_done.set()
-            loop.call_soon_threadsafe(space.set)
+            # 写盘出错也要唤醒正在等缓冲空间的接收端。
+            buffer.close(discard=True)
 
     spool_task = asyncio.create_task(asyncio.to_thread(spool))
-    spool_stopped = False
 
-    async def stop_spool() -> None:
-        nonlocal spool_stopped
-        if spool_stopped:
-            return
-        spool_stopped = True
-        cancel_write.set()
-        if not writer_done.is_set():
-            def signal() -> None:
-                while not writer_done.is_set():
-                    try:
-                        block_queue.put(None, timeout=0.2)
-                        return
-                    except queue.Full:
-                        continue
-
-            try:
-                await asyncio.shield(asyncio.to_thread(signal))
-            except Exception:
-                log.exception("结束上传写入时出错")
-        try:
-            await asyncio.shield(spool_task)
-        except Exception:
-            pass
-
-    disk_wait_logged = False
     last_byte_at = time.perf_counter()
-
-    async def push(item: bytes | None) -> bool:
-        nonlocal disk_wait_logged
-        waited = False
-        while not writer_done.is_set():
-            try:
-                block_queue.put_nowait(item)
-            except queue.Full:
-                waited = True
-                if not disk_wait_logged:
-                    disk_wait_logged = True
-                    log.info(
-                        "上传 %s %s 卡住：磁盘还没写完，队列满了 %s 块，网络先停住。已读 %s / %s，已写 %s",
-                        short,
-                        role,
-                        block_queue.maxsize,
-                        got,
-                        length,
-                        written_ref[0],
-                    )
-                space.clear()
-                waiting_for_space.set()
-                if block_queue.full() and not writer_done.is_set():
-                    await space.wait()
-                continue
-            if waited and disk_wait_logged:
-                log.info(
-                    "上传 %s %s 写盘追上了，继续收。已读 %s / %s，已写 %s",
-                    short,
-                    role,
-                    got,
-                    length,
-                    written_ref[0],
-                )
-                disk_wait_logged = False
-            return True
-        return False
-
-    beat_stop = asyncio.Event()
 
     async def beat() -> None:
         previous = 0
         sampled_at = started
         while True:
-            try:
-                await asyncio.wait_for(beat_stop.wait(), timeout=1)
-                return
-            except asyncio.TimeoutError:
-                pass
+            await asyncio.sleep(1)
             now = time.perf_counter()
             read = got
-            written = written_ref[0]
-            queued = block_queue.qsize()
-            idle = now - last_byte_at
             rate = (read - previous) / (now - sampled_at)
+            waited = buffer.wait_seconds
+            if buffer.wait_started:
+                waited += now - buffer.wait_started
+            status = ""
             if read == previous:
-                if read >= length and written < read:
+                if buffer.wait_started:
+                    why = "等待写盘腾出缓冲空间"
+                elif read >= length and written < read:
                     why = "正文已收完，还在写盘"
-                elif queued >= max(block_queue.maxsize - 1, 1):
-                    why = "队列满了，卡在写盘"
-                elif writer_done.is_set():
+                elif spool_task.done():
                     why = "写入已结束，准备回复"
                 else:
                     why = "网络没有新数据进来"
-                log.info(
-                    "上传 %s %s 接收 0 B/s，进度停住 %.1f 秒：已读 %s / %s，已写 %s，队列 %s 块（%s）",
-                    short,
-                    role,
-                    idle,
-                    read,
-                    length,
-                    written,
-                    queued,
-                    why,
-                )
-            else:
-                log.info(
-                    "上传 %s %s 接收 %.0f B/s：已读 %s / %s，已写 %s，队列 %s 块",
-                    short,
-                    role,
-                    rate,
-                    read,
-                    length,
-                    written,
-                    queued,
-                )
+                status = f"，已停留 {now - last_byte_at:.1f} 秒（{why}）"
+            log.info(
+                "上传 %s %s 接收 %.0f B/s，已读 %s / %s，已写 %s，缓冲 %s 字节，累计等写盘 %s 次 %.0f 毫秒%s",
+                short, role, rate, read, length, written, buffer.queued, buffer.waits, waited * 1000, status,
+            )
             previous = read
             sampled_at = now
 
@@ -1187,47 +1207,25 @@ async def append_upload(upload_id: str, role: str, request: Request):
                 raise HTTPException(400, "分段长度对不上")
             got += len(block)
             last_byte_at = time.perf_counter()
-            if not await push(block):
-                log.info(
-                    "上传 %s %s 写盘提前结束，网络读到 %s / %s，已写 %s",
-                    short,
-                    role,
-                    got,
-                    length,
-                    written_ref[0],
-                )
+            if not await buffer.put(block):
                 break
         network_at = time.perf_counter()
-        if not writer_done.is_set():
-            await push(None)
-        await spool_task
+        # 仅断线和超时允许保留不足声明长度的尾段，正常结束必须收足。
+        accepted = got == length or timed_out or disconnected
+        buffer.close()
+        # 请求取消不能取消线程的任务包装，否则可能在写线程退出前释放上传会话。
+        await asyncio.shield(spool_task)
         log.info(
-            "上传 %s %s 正文 %s/%s 字节，网络读完 %.1f 秒，写盘收尾 %.1f 秒",
-            short,
-            role,
-            got,
-            length,
-            network_at - started,
+            "上传 %s %s 正文 %s/%s 字节，接收 %.3f 秒，其中等写盘 %s 次 %.0f 毫秒，写盘收尾 %.3f 秒",
+            short, role, got, length, network_at - started, buffer.waits, buffer.wait_seconds * 1000,
             time.perf_counter() - network_at,
         )
-        # 正常结束必须收足声明长度。超时和断开时也保留已核对的前缀，避免反复从 0 重传。
-        if written_ref[0] != got or (got != length and not (timed_out or disconnected)):
-            await stop_spool()
+        if not accepted or written != got:
             with upload_lock:
-                truncate_part(folder, role, committed_ref[0])
-            log.info("上传 %s %s 没收全，停在 %s", short, role, committed_ref[0])
-            return partial_received(committed_ref[0])
-        final = have + got
-        with upload_lock:
-            fresh = read_upload_meta(folder)
-            if fresh.get("sealed"):
-                truncate_part(folder, role, committed_ref[0])
-                return offset_conflict(committed_ref[0])
-            output_size = part.stat().st_size
-            if output_size != final:
-                truncate_part(folder, role, committed_ref[0])
-                raise HTTPException(500, "写入这一段失败")
-            commit_received(folder, fresh, role, final)
+                truncate_part(folder, role, committed)
+            log.info("上传 %s %s 没收全，停在 %s", short, role, committed)
+            return partial_received(committed)
+        final = committed
         if disconnected:
             log.info("上传 %s %s 手机断开，已读 %s / %s，断点 %s", short, role, got, length, final)
             return partial_received(final)
@@ -1239,33 +1237,30 @@ async def append_upload(upload_id: str, role: str, request: Request):
                 status_code=408,
                 headers={"Connection": "close"},
             )
-        log.info("上传 %s %s 回复收到 %s，总耗时 %.1f 秒", short, role, final, time.perf_counter() - started)
+        log.info("上传 %s %s 回复收到 %s，总耗时 %.3f 秒", short, role, final, time.perf_counter() - started)
         return {"received": final}
-    except UploadSealed:
-        log.info("上传 %s %s 会话已经封上，停在已写 %s / %s", short, role, written_ref[0], length)
-        await stop_spool()
+    except (Exception, asyncio.CancelledError) as exc:
+        buffer.close(discard=True)
+        try:
+            await asyncio.shield(spool_task)
+        except Exception:
+            # 保留触发清理的原始异常。
+            pass
         with upload_lock:
-            truncate_part(folder, role, committed_ref[0])
-        return offset_conflict(committed_ref[0])
-    except HTTPException:
-        log.info("上传 %s %s 拒绝继续，已读 %s / %s，已写 %s", short, role, got, length, written_ref[0])
-        await stop_spool()
-        with upload_lock:
-            truncate_part(folder, role, committed_ref[0])
-        raise
-    except Exception:
-        log.exception("上传 %s %s 失败，已读 %s / %s，已写 %s", short, role, got, length, written_ref[0])
-        await stop_spool()
-        with upload_lock:
-            truncate_part(folder, role, committed_ref[0])
+            truncate_part(folder, role, committed)
+        if isinstance(exc, UploadSealed):
+            log.info("上传 %s %s 会话已经封上，停在已写 %s / %s", short, role, written, length)
+            return offset_conflict(committed)
+        if isinstance(exc, (HTTPException, asyncio.CancelledError)):
+            log.info("上传 %s %s 中止，已读 %s / %s，已写 %s，断点 %s", short, role, got, length, written, committed)
+        else:
+            log.exception("上传 %s %s 失败，已读 %s / %s，已写 %s", short, role, got, length, written)
         raise
     finally:
-        beat_stop.set()
-        try:
-            await stop_spool()
-        finally:
-            with upload_lock:
-                upload_busy.discard(key)
+        beat_task.cancel()
+        with upload_lock:
+            upload_busy.discard(key)
+        await asyncio.gather(beat_task, return_exceptions=True)
 
 
 def intact(row: sqlite3.Row) -> bool:

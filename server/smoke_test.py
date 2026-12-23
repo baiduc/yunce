@@ -11,6 +11,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from unittest.mock import patch
@@ -88,6 +89,115 @@ def check_upload_resume(client, yunce) -> None:
     assert saved.status_code == 200 and saved.json()["id"] == photo_id and saved.json()["deduped"]
     assert client.get(f"/v1/photos/{photo_id}/video").content == body
     assert client.delete(f"/v1/photos/{photo_id}").status_code == 204
+
+
+def check_upload_logging(client, yunce) -> None:
+    # 模拟控制台卡在第一行。上传必须能先收到成功响应，退出时日志仍要完整。
+    entered = threading.Event()
+    release = threading.Event()
+    lines = []
+
+    class SlowConsole(logging.Handler):
+        def emit(self, record):
+            entered.set()
+            if not release.wait(5):
+                lines.append("超时")
+            lines.append(record.getMessage())
+
+    session = "slow-log"
+    assert client.post("/v1/uploads", json={"id": session, "video": 3}).is_success
+    with yunce.background_logs(yunce.log, SlowConsole()):
+        try:
+            yunce.log.info("模拟控制台繁忙")
+            assert entered.wait(5)
+            response = client.put(f"/v1/uploads/{session}/video", content=b"abc",
+                                  headers={"Content-Range": "bytes 0-2/3"})
+            assert response.is_success and response.json()["received"] == 3
+            assert not lines
+        finally:
+            release.set()
+    assert any(session in line and "回复收到" in line for line in lines)
+    assert client.delete(f"/v1/uploads/{session}").status_code == 204
+
+
+def check_upload_buffer(client, yunce) -> None:
+    from starlette.requests import Request
+
+    session, prefix = "buffer-test", b"committed-prefix"
+    limit, batch, chunk = yunce.UPLOAD_BUFFER_BYTES, yunce.UPLOAD_BATCH_BYTES, 64 * 1024
+    body = b"".join(bytes([i % 256]) * chunk for i in range((limit + 2 * batch) // chunk)) + b"end"
+    total = len(prefix) + len(body)
+    spec = {"id": session, "video": total}
+    part = yunce.upload_root() / session / "video.part"
+    assert client.post("/v1/uploads", json=spec).is_success
+    assert client.put(f"/v1/uploads/{session}/video", content=prefix,
+                      headers={"Content-Range": f"bytes 0-{len(prefix)-1}/{total}"}).is_success
+
+    async def attempt(action):
+        buffer = yunce.UploadBuffer()
+        release = threading.Event()
+        writes = []
+        sent = 0
+        original_open = Path.open
+
+        def slow_open(path, mode="r", *args, **kwargs):
+            handle = original_open(path, mode, *args, **kwargs)
+            if path == part and mode == "ab":
+                write = handle.write
+
+                def slow_write(data):
+                    writes.append(len(data))
+                    if len(writes) == 1:
+                        assert release.wait(5)
+                        if action == "error":
+                            write(data[:13])
+                            raise OSError("模拟写盘失败")
+                    return write(data)
+
+                handle.write = slow_write
+            return handle
+
+        async def receive():
+            nonlocal sent
+            block = body[sent:sent + chunk]
+            sent += len(block)
+            return {"type": "http.request", "body": block, "more_body": sent < len(body)}
+
+        headers = [(b"content-range", f"bytes {len(prefix)}-{total-1}/{total}".encode())]
+        request = Request({"type": "http", "headers": headers}, receive=receive)
+        with (patch.object(Path, "open", slow_open),
+              patch.object(yunce, "UploadBuffer", return_value=buffer),
+              patch.object(yunce.log, "exception") as log_error):
+            task = asyncio.create_task(yunce.append_upload(session, "video", request))
+            try:
+                # 首次写入尚未结束时，除缓冲区外最多还有一个写入批次和一个刚读的网络块。
+                while not writes or not buffer.waits:
+                    assert not task.done()
+                    await asyncio.sleep(0)
+                assert buffer.queued <= limit
+                assert limit < sent <= limit + batch + chunk < len(body)
+                if action == "cancel":
+                    task.cancel()
+                    await asyncio.sleep(0)
+                    assert not task.done() and (session, "video") in yunce.upload_busy
+            finally:
+                release.set()
+            result, = await asyncio.gather(task, return_exceptions=True)
+        assert (session, "video") not in yunce.upload_busy
+        if action == "error":
+            assert isinstance(result, OSError) and str(result) == "模拟写盘失败"
+            log_error.assert_called_once()
+        elif action == "cancel":
+            assert isinstance(result, asyncio.CancelledError)
+        else:
+            assert result == {"received": total}
+            assert chunk < max(writes) <= batch and sum(writes) == len(body)
+
+    for action in ("error", "cancel", "resume"):
+        assert client.post("/v1/uploads", json=spec).json()["video"] == len(prefix)
+        asyncio.run(asyncio.wait_for(attempt(action), timeout=10))
+        assert part.read_bytes() == (prefix + body if action == "resume" else prefix)
+    assert client.delete(f"/v1/uploads/{session}").status_code == 204
 
 
 def check_storage(client, yunce, root: Path) -> None:
@@ -397,6 +507,8 @@ def main() -> None:
             assert client.get("/v1/photos").json()["live_count"] == 0
 
             check_upload_resume(client, yunce)
+            check_upload_logging(client, yunce)
+            check_upload_buffer(client, yunce)
             check_storage(client, yunce, Path(temp))
             check_pagination(client, yunce)
             blobs = Path(temp) / "blobs"

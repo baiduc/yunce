@@ -363,6 +363,7 @@ enum ContentDigest {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         while true {
+            try Task.checkCancellation()
             let chunk = try handle.read(upToCount: 1024 * 1024) ?? Data()
             if chunk.isEmpty { break }
             hasher.update(data: chunk)
@@ -1098,23 +1099,22 @@ final class UploadSession: NSObject, URLSessionDataDelegate, @unchecked Sendable
     }
 
     // 旧进程可能已经退出，但系统仍持有文件任务。用服务器的上传 ID 认回任务。
-    func activeUploads() async -> [String: Bool] {
-        var active: [String: Bool] = [:]
+    func activeUploads() async -> [String: URLSessionTask] {
+        var active: [String: URLSessionTask] = [:]
         for task in await Self.session.allTasks where task.state == .running {
             if let id = Self.uploadID(task) {
-                active[id] = (task.originalRequest ?? task.currentRequest)?.url?.lastPathComponent == "complete"
+                active[id] = task
             }
         }
         return active
     }
 
     func waitForTransfer(
-        session id: String,
+        _ task: URLSessionTask,
         progress: @escaping (Int64, Int64) -> Void = { _, _ in }
     ) async throws {
-        let tasks = await Self.session.allTasks
         try Task.checkCancellation()
-        guard let task = tasks.first(where: { $0.state == .running && Self.uploadID($0) == id }) else { return }
+        guard task.state == .running else { return }
         let taskID = task.taskIdentifier
         let checkpoint = UploadCheckpoint.read(task)
         let gate = ByteProgress { sent, expected in

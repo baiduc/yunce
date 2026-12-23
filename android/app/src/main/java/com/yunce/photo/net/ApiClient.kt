@@ -9,6 +9,7 @@ import com.yunce.photo.model.UploadLogLine
 import com.yunce.photo.model.YunCeFormat
 import com.yunce.photo.model.parseCloudPhoto
 import com.yunce.photo.model.parsePhotoPage
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
@@ -38,6 +39,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.cancellation.CancellationException
+import kotlin.coroutines.coroutineContext
 
 class MediaCache(private val root: File) {
     fun file(id: String, name: String): File = File(File(root, id), name)
@@ -57,7 +59,7 @@ class MediaCache(private val root: File) {
 }
 
 object ContentDigest {
-    fun hex(kind: String, image: File?, video: File?): String {
+    suspend fun hex(kind: String, image: File?, video: File?): String {
         val digest = MessageDigest.getInstance("SHA-256")
         digest.update(kind.toByteArray(Charsets.UTF_8))
         digest.update(0.toByte())
@@ -67,10 +69,11 @@ object ContentDigest {
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
-    private fun consume(file: File, digest: MessageDigest) {
+    private suspend fun consume(file: File, digest: MessageDigest) {
         file.inputStream().use { input ->
             val buffer = ByteArray(1024 * 1024)
             while (true) {
+                coroutineContext.ensureActive()
                 val read = input.read(buffer)
                 if (read < 0) break
                 digest.update(buffer, 0, read)

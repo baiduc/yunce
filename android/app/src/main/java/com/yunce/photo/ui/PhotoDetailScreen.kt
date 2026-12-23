@@ -25,17 +25,14 @@ import android.view.TextureView
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -171,9 +168,11 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
-    var currentId by remember { mutableStateOf(initial.id) }
+    // 列表可能在上传、分页或刷新时变化。只在翻页完成后切换当前资源。
+    var selected by remember { mutableStateOf(initial) }
+    val item = selected
+    val currentId = item.id
     var loadKey by remember { mutableStateOf(0) }
-    val item = model.photos.getOrNull(model.photoIndex(currentId)) ?: initial
     var stillFor by remember { mutableStateOf<String?>(null) }
     var remoteVideo by remember { mutableStateOf<String?>(null) }
     var videoFor by remember { mutableStateOf<String?>(null) }
@@ -181,7 +180,6 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
     var liveFor by remember { mutableStateOf<String?>(null) }
     var liveSurface by remember { mutableStateOf(false) }
     var introDone by remember { mutableStateOf(false) }
-    var playToken by remember { mutableIntStateOf(0) }
     var holdSerial by remember { mutableIntStateOf(0) }
     var progress by remember { mutableFloatStateOf(0f) }
     var imageProgress by remember { mutableStateOf<Float?>(null) }
@@ -262,7 +260,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
             }
             withContext(Dispatchers.IO) { decodePreview(file, 2048)?.asImageBitmap() }
         }
-        if (currentId != subject.id) return
+        if (selected.id != subject.id) return
         if (decoded != null) rememberStill(subject.id, decoded)
         imageProgress = null
     }
@@ -289,8 +287,10 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
         val subject = item
         val index = model.photoIndex(subject.id)
         launch { model.loadThumb(subject.id) }
-        model.photos.getOrNull(index - 1)?.let { launch { model.loadThumb(it.id) } }
-        model.photos.getOrNull(index + 1)?.let { launch { model.loadThumb(it.id) } }
+        if (index >= 0) {
+            model.photos.getOrNull(index - 1)?.let { launch { model.loadThumb(it.id) } }
+            model.photos.getOrNull(index + 1)?.let { launch { model.loadThumb(it.id) } }
+        }
         try {
             when (subject.kind) {
                 PhotoKind.Image -> {
@@ -298,7 +298,6 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                     videoFor = null
                     liveVideo = null
                     liveFor = null
-                    playToken += 1
                     showStill(subject)
                 }
                 PhotoKind.Video -> {
@@ -308,13 +307,11 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                     if (url == null) {
                         remoteVideo = null
                         videoFor = null
-                        playToken += 1
                         failure = "还没有连上电脑"
                         return@LaunchedEffect
                     }
                     remoteVideo = url
                     videoFor = subject.id
-                    playToken += 1
                 }
                 PhotoKind.Live -> {
                     remoteVideo = null
@@ -329,7 +326,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                     liveFor = subject.id
                     liveBuffer = null
                     showStill(subject)
-                    if (currentId != subject.id) return@LaunchedEffect
+                    if (selected.id != subject.id) return@LaunchedEffect
                     val url = model.videoPlaybackUrl(subject)
                     if (url == null) {
                         liveVideo = null
@@ -345,9 +342,8 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                             if (local != null && local.isFile) readVideoRotation(local) else 0
                         }
                     }
-                    if (currentId != subject.id) return@LaunchedEffect
+                    if (selected.id != subject.id) return@LaunchedEffect
                     liveVideo = url
-                    playToken += 1
                 }
             }
             status = ""
@@ -367,7 +363,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
         try {
             val file = model.file(item, MediaRole.Image) {}
             val larger = withContext(Dispatchers.IO) { decodePreview(file, limit)?.asImageBitmap() }
-            if (larger != null && larger.width > image.width && item.id == currentId) {
+            if (larger != null && larger.width > image.width && selected.id == currentId) {
                 rememberStill(currentId, larger)
             }
         } catch (error: CancellationException) {
@@ -377,18 +373,16 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
         }
     }
 
-    LaunchedEffect(playToken) {
-        if (playToken == 0) return@LaunchedEffect
-        val video = if (videoFor == currentId) remoteVideo else null
-        val live = if (liveFor == currentId) liveVideo else null
-        if (video != null) {
+    LaunchedEffect(currentId, loadKey, videoUrl, liveUrl) {
+        if (selected.id != currentId) return@LaunchedEffect
+        if (videoUrl != null) {
             livePlayback = false
-            player.setMediaItem(model.videos.item(video, currentId))
+            player.setMediaItem(model.videos.item(videoUrl, currentId))
             player.prepare()
             player.playWhenReady = true
             return@LaunchedEffect
         }
-        val url = live ?: return@LaunchedEffect
+        val url = liveUrl ?: return@LaunchedEffect
         introDone = false
         liveSurface = false
         livePlayback = true
@@ -457,13 +451,6 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
         }
     }
 
-    fun neighbor(direction: Int): CloudPhoto? {
-        val index = model.photoIndex(currentId)
-        if (index < 0) return null
-        val next = index + direction
-        return model.photos.getOrNull(next)
-    }
-
     fun playVideo() {
         val length = player.duration
         if (length > 0 && player.currentPosition >= length - 150) player.seekTo(0)
@@ -480,7 +467,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
         } else {
             -1
         }
-        val targetPhoto = if (flick || far) neighbor(direction) else null
+        val targetPhoto = if (flick || far) turn.neighbor(direction) else null
         if (targetPhoto == null && (flick || far) && direction > 0) model.loadMore()
         val target = when {
             targetPhoto == null -> 0f
@@ -501,12 +488,14 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
             } catch (_: CancellationException) {
                 return@launch
             }
-            if (token != turn.token || targetPhoto == null) return@launch
-            currentId = targetPhoto.id
+            if (token != turn.token) return@launch
+            slide = 0f
+            turn.clearNeighbors()
+            if (targetPhoto == null) return@launch
+            selected = targetPhoto
             zoom = 1f
             pan = Offset.Zero
             pull = 0f
-            slide = 0f
         }
     }
 
@@ -545,6 +534,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
     Box(
         Modifier
             .fillMaxSize()
+            .clipToBounds()
             .background(colors.bg.copy(alpha = cover))
             .pointerInput(currentId) {
                 val lockPx = 12.dp.toPx()
@@ -554,7 +544,9 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                     val down = awaitFirstDown(requireUnconsumed = false)
                     turn.token += 1
                     turn.job?.cancel()
-                    val origin = slide
+                    // 点按或缩放打断翻页时，不把邻页留在当前资源上方。
+                    slide = 0f
+                    turn.clearNeighbors()
                     val tracker = VelocityTracker()
                     tracker.addPosition(down.uptimeMillis, down.position)
                     val start = down.position
@@ -592,9 +584,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                                     onDismiss()
                                 } else if (axis == 1) {
                                     val velocity = tracker.calculateVelocity()
-                                    settlePage(origin + total.x, velocity.x, velocity.y, viewWidth)
-                                } else if (slide != 0f) {
-                                    settlePage(origin + total.x, 0f, 0f, viewWidth)
+                                    settlePage(total.x, velocity.x, velocity.y, viewWidth)
                                 } else {
                                     pull = 0f
                                 }
@@ -625,6 +615,8 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                             if (mode == 2) hold(false)
                             val distance = (pressed[0].position - pressed[1].position).getDistance().coerceAtLeast(1f)
                             if (mode != 3) {
+                                slide = 0f
+                                turn.clearNeighbors()
                                 mode = 3
                                 pinchStart = distance
                             } else {
@@ -640,14 +632,15 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                             holdJob?.cancel()
                             mode = 1
                             axis = if (abs(total.x) > abs(total.y)) 1 else 2
+                            if (axis == 1 && zoom <= 1.04f) turn.captureNeighbors(model, currentId)
                         }
                         if (mode == 1) {
                             if (zoom > 1.04f) {
                                 pan = clampedPan(panOrigin + total, zoom, viewWidth)
                             } else if (axis == 1) {
                                 pull = 0f
-                                val raw = origin + total.x
-                                val dest = if (raw < 0f) neighbor(1) else neighbor(-1)
+                                val raw = total.x
+                                val dest = turn.neighbor(if (raw < 0f) 1 else -1)
                                 slide = if (dest == null) raw * 0.28f else raw
                             } else if (axis == 2 && total.y > 0) {
                                 slide = 0f
@@ -657,6 +650,10 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                         }
                     }
                     } finally {
+                        if (fingerDown) {
+                            slide = 0f
+                            turn.clearNeighbors()
+                        }
                         fingerDown = false
                         holdJob?.cancel()
                         if (mode == 2) hold(false)
@@ -665,39 +662,26 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
             },
     ) {
         val showVideo = videoUrl != null || (liveUrl != null && liveSurface)
-        Box(Modifier.fillMaxSize().clipToBounds()) {
-        BoxWithConstraints(Modifier.fillMaxSize()) {
-            val pageWidth = maxWidth
-            Box(
-                Modifier
-                    .requiredWidth(pageWidth * 3)
-                    .fillMaxHeight()
-                    .offset(x = -pageWidth)
-                    .graphicsLayer { translationX = slide },
-            ) {
-            neighbor(-1)?.let { photo ->
-                NeighborStill(
-                    stills[photo.id] ?: model.thumbnails.images[photo.id],
-                    Modifier.requiredWidth(pageWidth).fillMaxHeight().align(Alignment.CenterStart),
-                )
-            }
-            neighbor(1)?.let { photo ->
-                NeighborStill(
-                    stills[photo.id] ?: model.thumbnails.images[photo.id],
-                    Modifier.requiredWidth(pageWidth).fillMaxHeight().align(Alignment.CenterEnd),
-                )
-            }
+        // 三页各占一屏，当前页的原点一直是 0。避免超宽布局自动居中后又手动偏移一屏。
+        turn.neighbor(-1)?.let { photo ->
+            NeighborStill(
+                stills[photo.id] ?: model.thumbnails.images[photo.id],
+                Modifier.fillMaxSize().graphicsLayer { translationX = slide - size.width },
+            )
+        }
+        turn.neighbor(1)?.let { photo ->
+            NeighborStill(
+                stills[photo.id] ?: model.thumbnails.images[photo.id],
+                Modifier.fillMaxSize().graphicsLayer { translationX = slide + size.width },
+            )
+        }
         Box(
-            Modifier
-                .requiredWidth(pageWidth)
-                .fillMaxHeight()
-                .align(Alignment.Center)
-                .graphicsLayer {
-                    scaleX = zoom
-                    scaleY = zoom
-                    translationX = pan.x
-                    translationY = pan.y + pull
-                },
+            Modifier.fillMaxSize().graphicsLayer {
+                scaleX = zoom
+                scaleY = zoom
+                translationX = slide + pan.x
+                translationY = pan.y + pull
+            },
             contentAlignment = Alignment.Center,
         ) {
             val bitmap = stills[item.id] ?: model.thumbnails.images[item.id]
@@ -786,9 +770,6 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                     CircularProgressIndicator(color = colors.ink)
                 }
             }
-        }
-            }
-        }
         }
         if (item.kind == PhotoKind.Video && videoUrl != null && failure == null && started && !playing && !buffering && !scrubbing) {
             VideoCenterPlay(onClick = { playVideo() }, modifier = Modifier.align(Alignment.Center))
@@ -935,6 +916,23 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
 private class PagerTurn {
     var token = 0
     var job: Job? = null
+    private var previous by mutableStateOf<CloudPhoto?>(null)
+    private var next by mutableStateOf<CloudPhoto?>(null)
+
+    // 一次滑动以手势开始时的相邻资源为准，期间有上传插入也不改变翻页目标。
+    fun captureNeighbors(model: AppModel, id: String) {
+        val index = model.photoIndex(id)
+        if (index < 0) return
+        previous = model.photos.getOrNull(index - 1)
+        next = model.photos.getOrNull(index + 1)
+    }
+
+    fun neighbor(direction: Int): CloudPhoto? = if (direction < 0) previous else next
+
+    fun clearNeighbors() {
+        previous = null
+        next = null
+    }
 }
 
 @Composable

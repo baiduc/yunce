@@ -3,6 +3,7 @@ import SwiftUI
 struct UploadQueueView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    @State private var confirmCancelPaused = false
 
     var body: some View {
         NavigationStack {
@@ -33,11 +34,24 @@ struct UploadQueueView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    if model.waitingCount > 0 {
+                    if model.uploadsPaused {
+                        Button("取消待传", role: .destructive) { confirmCancelPaused = true }
+                            .confirmationDialog("取消全部已暂停的任务？", isPresented: $confirmCancelPaused, titleVisibility: .visible) {
+                                Button("取消 \(model.waitingCount) 个任务", role: .destructive) { model.cancelQueued() }
+                                Button("保留任务", role: .cancel) {}
+                            } message: {
+                                Text("将丢弃这些任务的上传进度，不影响手机相册里的原文件。")
+                            }
+                    } else if model.waitingCount > 0 {
                         Button("取消等待") { model.cancelQueued() }
                     }
                 }
-                ToolbarItem(placement: .confirmationAction) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if model.uploadsPaused {
+                        Button("全部继续") { model.resumeAllUploads() }
+                    } else if model.hasPendingUpload {
+                        Button("全部暂停") { model.pauseAllUploads() }
+                    }
                     Button("完成") { dismiss() }
                 }
             }
@@ -46,7 +60,14 @@ struct UploadQueueView: View {
 
     private var summary: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if model.runningCount > 1 {
+            if model.uploadsPaused {
+                Text("\(model.waitingCount) 项已暂停")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(Theme.ink)
+                Text("点“全部继续”后，将从服务器已收到的位置续传。")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.muted)
+            } else if model.runningCount > 1 {
                 Text("同时上传 \(model.runningCount) 项")
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(Theme.ink)
@@ -94,9 +115,15 @@ struct UploadQueueView: View {
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(Theme.ink)
             }
-            Text("\(model.uploads.count) 项 · 上传 \(model.runningCount) · 确认 \(model.confirmingCount) · 等待 \(model.waitingCount) · 失败 \(failedCount)")
-                .font(.caption)
-                .foregroundStyle(Theme.muted)
+            if model.uploadsPaused && failedCount > 0 {
+                Text("\(model.uploads.count) 项 · 已暂停 \(model.waitingCount) · 失败 \(failedCount)")
+                    .font(.caption)
+                    .foregroundStyle(Theme.muted)
+            } else if !model.uploadsPaused {
+                Text("\(model.uploads.count) 项 · 上传 \(model.runningCount) · 确认 \(model.confirmingCount) · 等待 \(model.waitingCount) · 失败 \(failedCount)")
+                    .font(.caption)
+                    .foregroundStyle(Theme.muted)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -111,7 +138,7 @@ struct UploadQueueView: View {
                     .lineLimit(1)
                 Spacer(minLength: 8)
                 if job.error != nil {
-                    Button("重试") { model.retry(job) }
+                    Button(model.uploadsPaused ? "加入队列" : "重试") { model.retry(job) }
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(Theme.live)
                 } else if running, !job.speedText.isEmpty {
@@ -205,11 +232,12 @@ struct UploadQueueView: View {
     }
 
     private func detail(_ job: UploadJob) -> String {
+        let phase = model.uploadsPaused ? "已暂停" : job.phase
         if job.bytesExpected > 0 {
             let sent = ByteCountFormatter.string(fromByteCount: job.bytesSent, countStyle: .file)
             let total = ByteCountFormatter.string(fromByteCount: job.bytesExpected, countStyle: .file)
-            return "\(job.phase) · \(sent) / \(total)"
+            return "\(phase) · \(sent) / \(total)"
         }
-        return job.phase
+        return phase
     }
 }

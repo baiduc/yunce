@@ -172,6 +172,7 @@ final class AppModel {
     @ObservationIgnored private var reconnectTask: Task<Void, Never>?
     @ObservationIgnored private var pathMonitor: NWPathMonitor?
     private(set) var waitingForNetwork = false
+    private(set) var uploadsPaused = false
     private var reconnectDelay = 5
     private var generation = 0
     private var queue: ArraySlice<UUID> = []
@@ -194,13 +195,16 @@ final class AppModel {
     private enum Keys {
         static let server = "yunce.serverURL"
         static let concurrency = "yunce.uploadConcurrency"
+        static let pausedServer = "yunce.pausedUploadServer"
     }
 
     init() {
         let stored = UserDefaults.standard
-        serverURL = stored.string(forKey: Keys.server) ?? ""
+        let server = stored.string(forKey: Keys.server) ?? ""
+        serverURL = server
         let savedConcurrency = stored.integer(forKey: Keys.concurrency)
         uploadConcurrency = savedConcurrency == 0 ? 1 : min(max(savedConcurrency, 1), 4)
+        uploadsPaused = !server.isEmpty && stored.string(forKey: Keys.pausedServer) == server
     }
 
     func bootstrap() async {
@@ -238,7 +242,7 @@ final class AppModel {
         }
         let rows = loaded ?? []
         let active = await UploadSession.shared.activeUploads()
-        var attached: [(UUID, Bool)] = []
+        var attached: [(UUID, URLSessionTask)] = []
         for start in stride(from: 0, to: rows.count, by: 256) {
             let end = min(start + 256, rows.count)
             let batch = rows[start..<end].map { UploadJob(restoring: $0) }
@@ -246,11 +250,14 @@ final class AppModel {
             for job in batch {
                 jobs[job.id] = job
                 byLocal[job.localIdentifier] = job.id
-                if let session = job.uploadSession, let confirming = active[session] {
+                if let session = job.uploadSession, let task = active[session] {
                     job.error = nil
-                    job.phase = confirming ? "正在确认" : "正在上传"
-                    if confirming { job.progress = 1 }
-                    attached.append((job.id, confirming))
+                    if uploadsPaused {
+                        task.cancel()
+                        pending.append(job.id)
+                    } else {
+                        attached.append((job.id, task))
+                    }
                 } else if job.error == nil {
                     pending.append(job.id)
                 } else {
@@ -267,15 +274,16 @@ final class AppModel {
             }
         }
         phase = .library
-        for (id, confirming) in attached {
-            launch(id, restoring: true, confirming: confirming)
+        for (id, task) in attached {
+            launch(id, restoring: task)
         }
         if !rows.isEmpty { log("已恢复 \(rows.count) 个上传任务") }
+        if loaded == nil && uploadsPaused { return }
         fillSlots()
     }
 
     func noteBackground() {
-        guard hasPendingUpload else { return }
+        guard !uploadsPaused, hasPendingUpload else { return }
         beginBackgroundWindow()
         scheduleProcessing()
         guard !announcedBackground else { return }
@@ -288,7 +296,7 @@ final class AppModel {
         let paused = backgroundGate.takeYield()
         announcedBackground = false
         finishProcessing(success: true)
-        guard phase == .library, hasPendingUpload || paused else { return }
+        guard !uploadsPaused, phase == .library, hasPendingUpload || paused else { return }
         if paused {
             log("回到前台，继续上传")
         }
@@ -348,6 +356,7 @@ final class AppModel {
     }
 
     func forgetServer() {
+        setUploadsPaused(false)
         stopReconnect()
         pathMonitor?.cancel()
         pathMonitor = nil
@@ -521,7 +530,56 @@ final class AppModel {
         ensureDrain()
     }
 
+    private func setUploadsPaused(_ paused: Bool) {
+        guard uploadsPaused != paused else { return }
+        uploadsPaused = paused
+        if paused {
+            defaults.set(serverURL, forKey: Keys.pausedServer)
+        } else {
+            defaults.removeObject(forKey: Keys.pausedServer)
+        }
+    }
+
+    func pauseAllUploads() {
+        guard !uploadsPaused, hasPendingUpload else { return }
+        setUploadsPaused(true)
+        stopReconnect()
+        pathMonitor?.cancel()
+        pathMonitor = nil
+
+        // 只处理在途的少数任务。保留原片、指纹和服务器会话，继续时先核对断点。
+        let active = inflight.sorted { $0.value.token < $1.value.token }
+        var interrupted: [UUID] = []
+        for (id, _) in active {
+            guard let job = jobs[id], job.error == nil else { continue }
+            // 网络中断时 requeue 可能已把任务放回队首，完成回调尚未移出 inflight。
+            if !sending.contains(id) && queue.contains(id) { continue }
+            job.phase = "等待上传"
+            job.speedText = ""
+            job.speedBytes = 0
+            interrupted.append(id)
+        }
+        cancelInflight()
+        speedMarks.removeAll()
+        queue.insert(contentsOf: interrupted, at: queue.startIndex)
+        if queue.isEmpty {
+            setUploadsPaused(false)
+            return
+        }
+        log("已全部暂停，保留 \(waitingCount) 项上传任务")
+    }
+
+    func resumeAllUploads() {
+        guard uploadsPaused else { return }
+        setUploadsPaused(false)
+        reconnectDelay = 5
+        log("继续全部上传，先核对服务器断点")
+        resumeUploads()
+    }
+
+    // 网络、前台和系统唤醒都能触发重连，只有用户操作可以解除手动暂停。
     func resumeUploads() {
+        guard !uploadsPaused else { return }
         stopReconnect()
         ensureDrain()
     }
@@ -650,6 +708,7 @@ final class AppModel {
         // 启动恢复会分批让出主线程，必须先把系统仍在传输的任务计入并发。
         guard phase != .booting else { return }
         if !hasPendingUpload {
+            setUploadsPaused(false)
             stopReconnect()
             reconnectDelay = 5
             stopSpeedTick()
@@ -659,6 +718,7 @@ final class AppModel {
             endBackgroundWindow()
             return
         }
+        guard !uploadsPaused else { return }
         startPathMonitor()
         if backgroundGate.yielded || waitingForNetwork {
             if inflight.isEmpty {
@@ -694,7 +754,14 @@ final class AppModel {
         beginBackgroundWindow()
     }
 
-    private func launch(_ jobID: UUID, restoring: Bool = false, confirming: Bool = false) {
+    private func launch(_ jobID: UUID, restoring: URLSessionTask? = nil) {
+        guard !uploadsPaused else { return }
+        var confirming = false
+        if let restoring {
+            confirming = (restoring.originalRequest ?? restoring.currentRequest)?.url?.lastPathComponent == "complete"
+            jobs[jobID]?.phase = confirming ? "正在确认" : "正在上传"
+            if confirming { jobs[jobID]?.progress = 1 }
+        }
         tokenSeed += 1
         let token = tokenSeed
         let task = Task { @MainActor in
@@ -704,14 +771,14 @@ final class AppModel {
             self.sending.remove(jobID)
             self.fillSlots()
         }
-        inflight[jobID] = InflightWork(token: token, task: task)
+        inflight[jobID] = InflightWork(token: token, task: task, restoredTransfer: restoring)
         if !confirming {
             sending.insert(jobID)
             ensureSpeedTick()
         }
     }
 
-    private func uploadOne(_ jobID: UUID, token: Int, restoring: Bool) async {
+    private func uploadOne(_ jobID: UUID, token: Int, restoring: URLSessionTask?) async {
         guard inflight[jobID]?.token == token, let job = jobs[jobID] else { return }
         guard phase == .library, let context = sessionContext() else {
             failUpload(jobID, token: token, "还没有连上电脑")
@@ -719,8 +786,8 @@ final class AppModel {
         }
         do {
             // 上次进程退出时交给系统的请求仍可能在传。等待其结束后再查服务器断点。
-            if restoring, let session = job.uploadSession {
-                try await UploadSession.shared.waitForTransfer(session: session) { sent, expected in
+            if let restoring {
+                try await UploadSession.shared.waitForTransfer(restoring) { sent, expected in
                     DispatchQueue.main.async {
                         self.noteBytes(jobID, token: token, sent: sent, expected: expected)
                     }
@@ -750,6 +817,7 @@ final class AppModel {
             }
             place(photo)
         } catch is CancellationError {
+            guard inflight[jobID]?.token == token else { return }
             clearSpeed(jobID)
             requeue(jobID, token: token)
             return
@@ -780,15 +848,20 @@ final class AppModel {
         let bundle = try await preparedExport(jobID: job.id, token: token, identifier: job.localIdentifier)
         try Task.checkCancellation()
         if sending.contains(job.id) {
-            updateUpload(job.id, token: token, phase: "正在核对", progress: 0.72)
+            updateUpload(job.id, token: token, phase: "正在核对", progress: job.bytesExpected > 0 ? job.progress : 0.72)
         }
         let digest: String
         if let cached = job.digest {
             digest = cached
         } else {
-            digest = try await Task.detached(priority: .utility) {
+            let hashing = Task.detached(priority: .utility) {
                 try ContentDigest.hex(kind: bundle.kind, image: bundle.imageURL, video: bundle.videoURL)
-            }.value
+            }
+            digest = try await withTaskCancellationHandler {
+                try await hashing.value
+            } onCancel: {
+                hashing.cancel()
+            }
             try Task.checkCancellation()
             job.digest = digest
             uploadStore.save([job.stored], server: serverURL)
@@ -863,6 +936,8 @@ final class AppModel {
                     }
                 }
             } catch is UploadSessionMismatch {
+                try Task.checkCancellation()
+                guard inflight[jobID]?.token == token else { throw CancellationError() }
                 if restarted {
                     throw APIError.server(status: 409, message: "文件与已有会话不一致")
                 }
@@ -1056,6 +1131,8 @@ final class AppModel {
         guard let work = inflight.removeValue(forKey: id) else { return }
         sending.remove(id)
         work.task.cancel()
+        // 冷启动接管的任务由旧进程创建，只取消这次接管的对象，避免误伤刚恢复的新请求。
+        work.restoredTransfer?.cancel()
         if let index = retryWaiters.firstIndex(where: { $0.id == id }) {
             retryWaiters.remove(at: index).slot.resume()
         }
@@ -1120,7 +1197,7 @@ final class AppModel {
         }
     }
 
-    private var hasPendingUpload: Bool {
+    var hasPendingUpload: Bool {
         !inflight.isEmpty || !queue.isEmpty
     }
 
@@ -1175,6 +1252,10 @@ final class AppModel {
     // 系统分配的处理时间用来导出后续原片，已交给 URLSession 的传输可独立运行。
     func runProcessing(_ task: BGTask) {
         requestedProcessing = false
+        guard !uploadsPaused else {
+            task.setTaskCompleted(success: true)
+            return
+        }
         processingTask = task
         backgroundGate.end()
         _ = backgroundGate.takeYield()
@@ -1195,6 +1276,7 @@ final class AppModel {
     }
 
     func wakeForTransfer() {
+        guard !uploadsPaused else { return }
         _ = backgroundGate.takeYield()
         beginBackgroundWindow()
         Task { @MainActor in
@@ -1209,7 +1291,7 @@ final class AppModel {
     }
 
     private func scheduleProcessing() {
-        guard !requestedProcessing, processingTask == nil, hasPendingUpload else { return }
+        guard !uploadsPaused, !requestedProcessing, processingTask == nil, hasPendingUpload else { return }
         let request = BGProcessingTaskRequest(identifier: Self.processingID)
         request.requiresNetworkConnectivity = true
         request.requiresExternalPower = false
@@ -1230,12 +1312,13 @@ final class AppModel {
     }
 
     private func beginBackgroundWindow() {
-        guard processingTask == nil else { return }
+        guard !uploadsPaused, processingTask == nil else { return }
         if UIApplication.shared.applicationState == .background { scheduleProcessing() }
         backgroundGate.begin(name: "YunCeUpload") { [weak self] in
             Task { @MainActor in
-                self?.log("已提交的文件由系统继续传输，后续文件等系统唤醒后处理")
-                self?.scheduleProcessing()
+                guard let self, self.hasPendingUpload, !self.uploadsPaused else { return }
+                self.log("已提交的文件由系统继续传输，后续文件等系统唤醒后处理")
+                self.scheduleProcessing()
             }
         }
     }
@@ -1247,7 +1330,7 @@ final class AppModel {
         }
         Task { @MainActor in
             await self.uploadStore.flush()
-            guard !self.hasPendingUpload else { return }
+            guard self.uploadsPaused || !self.hasPendingUpload else { return }
             self.backgroundGate.end()
             self.finishProcessing(success: true)
         }
@@ -1309,6 +1392,7 @@ final class AppModel {
 private struct InflightWork {
     let token: Int
     let task: Task<Void, Never>
+    let restoredTransfer: URLSessionTask?
 }
 
 private final class BackgroundGate: @unchecked Sendable {

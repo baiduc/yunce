@@ -339,6 +339,9 @@ struct LibraryView: View {
     }
 
     private var uploadStatus: String {
+        if model.uploadsPaused {
+            return "\(model.waitingCount) 项已暂停"
+        }
         if model.runningCount > 1 {
             return "同时上传 \(model.runningCount) 项"
         }

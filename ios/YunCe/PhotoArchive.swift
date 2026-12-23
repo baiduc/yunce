@@ -204,6 +204,7 @@ enum PhotoArchive {
                 }
             }
 
+            try Task.checkCancellation()
             let contentID = await contentIdentifier(image: imageURL, video: videoURL)
             let located = await PhotoLocation.read(image: imageURL, video: videoURL)
                 ?? PhotoLocation.coordinate(asset.location)
@@ -441,6 +442,7 @@ enum PhotoArchive {
                 }
             }
         }
+        try Task.checkCancellation()
         return WrittenFile(url: url, name: name, mime: mime(for: resource, fallback: "application/octet-stream"))
     }
 

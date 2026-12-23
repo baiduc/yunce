@@ -16,6 +16,7 @@ import com.yunce.photo.model.ArchiveException
 import com.yunce.photo.model.CloudPhoto
 import com.yunce.photo.model.ExportBundle
 import com.yunce.photo.model.PhotoKind
+import kotlinx.coroutines.ensureActive
 import java.io.File
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
@@ -23,6 +24,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import kotlin.coroutines.coroutineContext
 import kotlin.math.roundToInt
 
 object PhotoArchive {
@@ -33,7 +35,7 @@ object PhotoArchive {
         return if (mime.startsWith("video/")) "视频" else "照片"
     }
 
-    fun export(
+    suspend fun export(
         context: Context,
         uri: Uri,
         progress: (String, Double) -> Unit,
@@ -259,7 +261,7 @@ object PhotoArchive {
         return Saved.Original
     }
 
-    private fun copyUri(
+    private suspend fun copyUri(
         context: Context,
         uri: Uri,
         dest: File,
@@ -276,6 +278,7 @@ object PhotoArchive {
                 var sent = 0L
                 var lastReport = 0L
                 while (true) {
+                    coroutineContext.ensureActive()
                     val read = input.read(buffer)
                     if (read < 0) break
                     output.write(buffer, 0, read)
@@ -292,13 +295,14 @@ object PhotoArchive {
         } ?: throw ArchiveException("在相册里找不到这张照片。请允许云册访问照片后再试。")
     }
 
-    private fun copyRange(source: File, start: Long, end: Long, dest: File) {
+    private suspend fun copyRange(source: File, start: Long, end: Long, dest: File) {
         RandomAccessFile(source, "r").use { input ->
             FileOutputStream(dest).use { output ->
                 input.seek(start)
                 val buffer = ByteArray(1024 * 1024)
                 var left = end - start
                 while (left > 0) {
+                    coroutineContext.ensureActive()
                     val read = input.read(buffer, 0, minOf(buffer.size.toLong(), left).toInt())
                     if (read <= 0) throw ArchiveException("动态照片原片读取不完整")
                     output.write(buffer, 0, read)
