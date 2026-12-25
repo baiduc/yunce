@@ -70,19 +70,25 @@ class ThumbnailStore {
         val version = epoch
         slots.withPermit {
             if (version != epoch || id in images || id in failed) return@withPermit
+            var interrupted = false
             suspend fun preview(role: MediaRole): ImageBitmap? {
                 return try {
                     val file = fetch(role)
                     withContext(Dispatchers.IO) { decodePreview(file, 320)?.asImageBitmap() }
                 } catch (error: CancellationException) {
                     throw error
+                } catch (error: ApiException.Transport) {
+                    interrupted = error.retryable
+                    null
                 } catch (_: Exception) {
                     null
                 }
             }
             val thumb = if (photo.hasThumbnail != false) preview(MediaRole.Thumbnail) else null
+            // 短暂断网时不改拉更大的原图，也不把这张图长期标记为加载失败。
+            if (interrupted) return@withPermit
             val image = thumb ?: if (photo.hasImage) preview(MediaRole.Image) else null
-            if (epoch != version || id in images) return@withPermit
+            if (interrupted || epoch != version || id in images) return@withPermit
             if (image == null) failed.add(id) else remember(id, image)
         }
     }
@@ -136,8 +142,11 @@ class AppModel(private val app: Application) {
     var total by mutableIntStateOf(0)
     var liveCount by mutableIntStateOf(0)
     var filter by mutableStateOf(LibraryFilter.All)
-    var isLoading by mutableStateOf(false)
-    var isLoadingMore by mutableStateOf(false)
+    private val libraryRequests = LibraryRequests()
+    val isLoading get() = libraryRequests.loading == LibraryRequests.Load.Initial
+    val isLoadingMore get() = libraryRequests.loading == LibraryRequests.Load.More
+    var libraryError by mutableStateOf<String?>(null)
+        private set
     var nextBefore by mutableStateOf<String?>(null)
     var banner by mutableStateOf<String?>(null)
     val uploads = androidx.compose.runtime.mutableStateListOf<UploadJob>()
@@ -199,7 +208,6 @@ class AppModel(private val app: Application) {
     }
 
     private var bootstrapped = false
-    private var generation = 0
     private val queue = ArrayDeque<String>()
     private val byLocal = HashMap<String, String>()
     private var enqueueEpoch = 0
@@ -360,33 +368,25 @@ class AppModel(private val app: Application) {
         stopSpeedTick()
         cancelInflight()
         banner = null
-        generation += 1
+        libraryError = null
+        libraryRequests.cancel()
         thumbnails.clear()
     }
 
-    suspend fun reload() {
-        generation += 1
-        val current = generation
+    private suspend fun reload() {
+        libraryError = null
         thumbnails.retryFailed()
-        if (photos.isEmpty()) isLoading = true
-        try {
-            fetch(reset = true, generation = current)
-        } finally {
-            if (current == generation) isLoading = false
-        }
+        fetch(LibraryRequests.Load.Initial)
+    }
+
+    suspend fun refresh(): String? {
+        thumbnails.retryFailed()
+        return fetch(LibraryRequests.Load.Refresh)
     }
 
     fun loadMore() {
-        if (isLoading || isLoadingMore || nextBefore == null) return
-        val current = generation
-        isLoadingMore = true
-        scope.launch {
-            try {
-                fetch(reset = false, generation = current)
-            } finally {
-                isLoadingMore = false
-            }
-        }
+        if (libraryRequests.loading != null || nextBefore == null) return
+        scope.launch { fetch(LibraryRequests.Load.More) }
     }
 
     fun selectFilter(next: LibraryFilter) {
@@ -707,17 +707,16 @@ class AppModel(private val app: Application) {
         return remoteUrl(photo, MediaRole.Video)
     }
 
-    private suspend fun fetch(reset: Boolean, generation: Int) {
-        val base = sessionUrl()
-        if (base == null) {
-            banner = ApiException.BadUrl().message
-            return
-        }
+    private suspend fun fetch(type: LibraryRequests.Load): String? {
+        val reset = type != LibraryRequests.Load.More
         try {
+            val base = sessionUrl() ?: throw ApiException.BadUrl()
             val kind = filter.kindQuery
             val cursor = if (reset) null else nextBefore
-            val page = withContext(Dispatchers.IO) { client.listPhotos(base, kind, cursor) }
-            if (generation != this.generation) return
+            val page = libraryRequests.load(type) {
+                withContext(Dispatchers.IO) { client.listPhotos(base, kind, cursor) }
+            } ?: return null
+            libraryError = null
             if (reset) {
                 resetPhotos()
                 banner = null
@@ -726,11 +725,13 @@ class AppModel(private val app: Application) {
             nextBefore = page.nextBefore
             total = page.total
             liveCount = page.liveCount
+            return null
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
-            if (generation != this.generation) return
-            banner = error.message
+            val message = error.message ?: "同步失败，请重试"
+            if (type != LibraryRequests.Load.Refresh || photos.isEmpty()) libraryError = message
+            return message
         }
     }
 

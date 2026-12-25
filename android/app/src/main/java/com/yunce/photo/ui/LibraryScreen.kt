@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -34,9 +35,15 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.rememberCoroutineScope
@@ -159,32 +166,15 @@ fun LibraryScreen(model: AppModel) {
                 modifier = Modifier.padding(start = 18.dp, end = 18.dp, bottom = 10.dp),
             )
         }
-        Box(Modifier.weight(1f)) {
-            when {
-                model.isLoading && model.photos.isEmpty() -> {
+        Box(Modifier.fillMaxWidth().weight(1f)) {
+            key(model.filter) {
+                if (model.isLoading && model.photos.isEmpty()) {
                     Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
                         CircularProgressIndicator(color = colors.live)
                         Text("正在同步", color = colors.muted, fontSize = 14.sp, modifier = Modifier.padding(top = 12.dp))
                     }
-                }
-                model.photos.isEmpty() -> {
-                    PullToRefreshBox(
-                        isRefreshing = model.isLoading,
-                        onRefresh = { scope.launch { model.reload() } },
-                        modifier = Modifier.fillMaxSize(),
-                    ) {
-                        EmptyLibrary(model)
-                    }
-                }
-                else -> {
-                    val sections = model.sections
-                    PullToRefreshBox(
-                        isRefreshing = model.isLoading,
-                        onRefresh = { scope.launch { model.reload() } },
-                        modifier = Modifier.fillMaxSize(),
-                    ) {
-                        LibraryGrid(model, sections, onOpen = { opened = it }, onDelete = { pendingDelete = it })
-                    }
+                } else {
+                    RefreshableLibrary(model, onOpen = { opened = it }, onDelete = { pendingDelete = it })
                 }
             }
         }
@@ -246,9 +236,60 @@ fun LibraryScreen(model: AppModel) {
 
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun EmptyLibrary(model: AppModel) {
+private fun RefreshableLibrary(model: AppModel, onOpen: (CloudPhoto) -> Unit, onDelete: (CloudPhoto) -> Unit) {
     val colors = palette()
+    val state = rememberPullToRefreshState()
+    val messages = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+    var refreshing by remember { mutableStateOf(false) }
+
+    // 先让下拉控件进入刷新状态，再请求数据。即使局域网响应很快，也能正常触发收起动画。
+    LaunchedEffect(refreshing) {
+        if (!refreshing) return@LaunchedEffect
+        messages.currentSnackbarData?.dismiss()
+        val error = try {
+            model.refresh()
+        } finally {
+            refreshing = false
+        }
+        if (error != null && model.photos.isNotEmpty()) {
+            scope.launch {
+                val result = messages.showSnackbar(error, actionLabel = "重试", duration = SnackbarDuration.Short)
+                if (result == SnackbarResult.ActionPerformed) refreshing = true
+            }
+        }
+    }
+
+    PullToRefreshBox(
+        isRefreshing = refreshing,
+        onRefresh = { refreshing = true },
+        state = state,
+        modifier = Modifier.fillMaxSize(),
+        indicator = {
+            PullToRefreshDefaults.Indicator(
+                state = state,
+                isRefreshing = refreshing,
+                modifier = Modifier.align(Alignment.TopCenter),
+                containerColor = colors.bg,
+                color = colors.live,
+            )
+        },
+    ) {
+        if (model.photos.isEmpty()) {
+            EmptyLibrary(model, refreshing, onRetry = { refreshing = true })
+        } else {
+            LibraryGrid(model, model.sections, onOpen, onDelete)
+        }
+        SnackbarHost(messages, Modifier.align(Alignment.BottomCenter))
+    }
+}
+
+@Composable
+private fun EmptyLibrary(model: AppModel, refreshing: Boolean, onRetry: () -> Unit) {
+    val colors = palette()
+    val error = model.libraryError
     val title = when (model.filter) {
         LibraryFilter.All -> "相册还是空的"
         LibraryFilter.Live -> "还没有实况图"
@@ -261,15 +302,18 @@ private fun EmptyLibrary(model: AppModel) {
         LibraryFilter.Image, LibraryFilter.Video -> "这个分类里还没有内容。"
     }
     Column(
-        Modifier.fillMaxSize().padding(top = 72.dp),
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(top = 72.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         LiveMark(54.dp)
         Spacer(Modifier.height(14.dp))
-        Text(title, color = colors.ink, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
-        Text(message, color = colors.muted, fontSize = 14.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(horizontal = 36.dp, vertical = 8.dp))
-        if (model.banner != null) {
-            Text(model.banner!!, color = colors.danger, fontSize = 13.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(horizontal = 28.dp))
+        Text(if (error == null) title else "未能加载相册", color = colors.ink, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+        Text(error ?: message, color = colors.muted, fontSize = 14.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(horizontal = 36.dp, vertical = 8.dp))
+        if (error != null) {
+            TextButton(onClick = onRetry, enabled = !refreshing) { Text("重试") }
+        }
+        model.banner?.let { banner ->
+            Text(banner, color = colors.danger, fontSize = 13.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(horizontal = 28.dp))
         }
     }
 }
@@ -287,9 +331,10 @@ private fun LibraryGrid(
         snapshotFlow {
             val layout = gridState.layoutInfo
             val last = layout.visibleItemsInfo.lastOrNull()?.index ?: -1
-            last to layout.totalItemsCount
-        }.collect { (last, total) ->
-            if (last >= 0 && total > 0 && last >= total - 12) model.loadMore()
+            // 等网格重新排版再判断位置，避免分页游标刚更新就按旧位置多请求一页。
+            if (last >= 0 && last >= layout.totalItemsCount - 12) layout.totalItemsCount else null
+        }.collect { count ->
+            if (count != null && model.libraryError == null) model.loadMore()
         }
     }
     BoxWithGrid { columns, gridModifier ->
@@ -315,14 +360,20 @@ private fun LibraryGrid(
             }
             if (model.nextBefore != null) {
                 item(key = "more", span = { GridItemSpan(columns) }) {
-                    Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator(color = colors.live, modifier = Modifier.size(28.dp))
+                    Box(Modifier.fillMaxWidth().height(56.dp), contentAlignment = Alignment.Center) {
+                        if (model.isLoadingMore) {
+                            CircularProgressIndicator(color = colors.live, modifier = Modifier.size(24.dp))
+                        } else {
+                            TextButton(onClick = model::loadMore) {
+                                Text(if (model.libraryError == null) "加载更多" else "加载失败，点击重试", color = colors.live)
+                            }
+                        }
                     }
                 }
             }
-            if (model.banner != null) {
+            model.banner?.let { banner ->
                 item(key = "banner", span = { GridItemSpan(columns) }) {
-                    Text(model.banner!!, color = colors.danger, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp))
+                    Text(banner, color = colors.danger, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp))
                 }
             }
         }

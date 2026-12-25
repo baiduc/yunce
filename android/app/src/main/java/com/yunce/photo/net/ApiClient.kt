@@ -13,6 +13,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.ConnectionPool
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -132,6 +133,15 @@ class ApiClient {
         .retryOnConnectionFailure(false)
         .build()
 
+    // 预览只发 GET，允许重试失效的连接。短时复用独立连接池，避免借用上传的空闲连接。
+    private val previewClient = OkHttpClient.Builder()
+        .directOnLan()
+        .connectionPool(ConnectionPool(5, 3, TimeUnit.SECONDS))
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .build()
+
     private val transferClient = OkHttpClient.Builder()
         .directOnLan()
         // 为 4 路发送和 4 个额外确认留足连接名额，实际并发由上传队列控制。
@@ -155,13 +165,15 @@ class ApiClient {
         return probeRound(urls).winner
     }
 
-    fun listPhotos(base: String, kind: String?, before: String?): PhotoPage = attempt {
+    suspend fun listPhotos(base: String, kind: String?, before: String?): PhotoPage = attempt {
         val url = httpUrl(base, "v1/photos") {
             addQueryParameter("limit", "40")
             if (kind != null) addQueryParameter("kind", kind)
             if (before != null) addQueryParameter("before", before)
         }
-        val body = data(Request.Builder().url(url).get().header("Accept", "application/json").build(), jsonClient)
+        val request = Request.Builder().url(url).get().header("Accept", "application/json").build()
+        val (status, body) = jsonClient.awaitResponse(request)
+        if (status !in 200..299) throw ApiException.Server(status, ApiException.explain(body, status))
         parsePhotoPage(JSONObject(body))
     }
 
@@ -174,8 +186,8 @@ class ApiClient {
         execute(request, jsonClient).close()
     }
 
-    // 取消任务或后台服务到期时同时中止 HTTP，不能让旧 PUT 继续写入同一会话。
-    private suspend fun OkHttpClient.uploadResponse(request: Request): Pair<Int, String> =
+    // 切换分类、离开刷新页或停止上传时，同时中止对应的 HTTP 请求。
+    private suspend fun OkHttpClient.awaitResponse(request: Request): Pair<Int, String> =
         suspendCancellableCoroutine { continuation ->
             val call = newCall(request)
             continuation.invokeOnCancellation { call.cancel() }
@@ -203,7 +215,7 @@ class ApiClient {
             .post(objectJson.toString().toRequestBody("application/json".toMediaType()))
             .header("Accept", "application/json")
             .build()
-        val (status, payload) = jsonClient.uploadResponse(request)
+        val (status, payload) = jsonClient.awaitResponse(request)
         if (status == 404) return@attempt null
         if (status !in 200..299) {
             throw ApiException.Server(status, ApiException.explain(payload, status))
@@ -300,7 +312,7 @@ class ApiClient {
             .post(body.toString().toRequestBody("application/json".toMediaType()))
             .header("Accept", "application/json")
             .build()
-        val (status, payload) = jsonClient.uploadResponse(request)
+        val (status, payload) = jsonClient.awaitResponse(request)
         if (status == 409) throw UploadSessionMismatch()
         if (status !in 200..299) {
             throw ApiException.Server(status, ApiException.explain(payload, status))
@@ -410,7 +422,7 @@ class ApiClient {
             watcher.isDaemon = true
             watcher.start()
             try {
-                val (status, payload) = transferClient.uploadResponse(request)
+                val (status, payload) = transferClient.awaitResponse(request)
                 val json = runCatching { JSONObject(payload) }.getOrNull()
                 val received = json?.optLong("received", -1L) ?: -1L
                 if ((status == 409 || status in 200..299) && received >= 0L) {
@@ -468,7 +480,7 @@ class ApiClient {
             .post(body.toString().toRequestBody("application/json".toMediaType()))
             .header("Accept", "application/json")
             .build()
-        val (status, payload) = transferClient.uploadResponse(request)
+        val (status, payload) = transferClient.awaitResponse(request)
         if (status !in 200..299) {
             val message = ApiException.explain(payload, status)
             if (status == 409 && message.contains("校验失败")) throw UploadSessionMismatch()
@@ -498,65 +510,13 @@ class ApiClient {
         data(request, jsonClient)
     }
 
-    fun download(
+    suspend fun download(
         url: String,
         destination: File,
         progress: (Double) -> Unit,
         active: AtomicReference<Call?>? = null,
     ): File = attempt {
-        if (destination.isFile && destination.length() > 0) {
-            progress(1.0)
-            return destination
-        }
-        destination.parentFile?.mkdirs()
-        val request = Request.Builder().url(url).get().header("Accept", "application/json").build()
-        val call = transferClient.newCall(request)
-        active?.set(call)
-        try {
-            if (call.isCanceled()) throw CancellationException()
-            call.execute().use { response ->
-                val payload = response.body ?: throw ApiException.Decoding()
-                if (response.code !in 200..299) {
-                    val text = payload.string()
-                    throw ApiException.Server(response.code, ApiException.explain(text, response.code))
-                }
-                val total = payload.contentLength()
-                val partial = File.createTempFile("download-", ".part", destination.parentFile)
-                try {
-                    partial.outputStream().use { output ->
-                        val source = payload.byteStream()
-                        val buffer = ByteArray(256 * 1024)
-                        var sent = 0L
-                        var lastReport = 0L
-                        while (true) {
-                            if (call.isCanceled()) throw CancellationException()
-                            val read = source.read(buffer)
-                            if (read < 0) break
-                            output.write(buffer, 0, read)
-                            sent += read
-                            if (total > 0) {
-                                val now = System.currentTimeMillis()
-                                if (now - lastReport >= 100L) {
-                                    lastReport = now
-                                    progress((sent.toDouble() / total).coerceIn(0.0, 1.0))
-                                }
-                            }
-                        }
-                    }
-                    if (call.isCanceled()) throw CancellationException()
-                    if (partial.length() == 0L || total >= 0 && partial.length() != total) {
-                        throw IOException("下载不完整，请重试")
-                    }
-                    if (!partial.renameTo(destination)) throw IOException("无法保存缓存")
-                } finally {
-                    partial.delete()
-                }
-                progress(1.0)
-                return destination
-            }
-        } finally {
-            active?.compareAndSet(call, null)
-        }
+        previewClient.downloadPreview(url, destination, progress, active)
     }
 
     private inline fun <T> attempt(block: () -> T): T {
