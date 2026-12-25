@@ -1,5 +1,6 @@
 import Photos
 import SwiftUI
+import UIKit
 
 struct LibraryView: View {
     @Environment(AppModel.self) private var model
@@ -8,26 +9,42 @@ struct LibraryView: View {
     @State private var showSettings = false
     @State private var showUploads = false
     @State private var showDenied = false
-    @State private var pendingDelete: CloudPhoto?
+    @State private var returnToPicker = false
+    @State private var selected: Set<String> = []
+    @State private var pendingDelete: [CloudPhoto]?
+    @State private var report: (message: String, denied: Bool)?
 
     private let columns = [GridItem(.adaptive(minimum: 108), spacing: 2)]
+    private var selecting: Bool { !selected.isEmpty || model.libraryBatch != nil }
+    private var snapshot: [CloudPhoto] { model.photos.filter { selected.contains($0.id) } }
 
     var body: some View {
         VStack(spacing: 0) {
-            header
-            filters
-            if model.libraryLimited {
-                Text("当前只能上传你允许访问的照片。实况图若选不到，请在系统设置里允许云册访问所有照片。")
-                    .font(.footnote)
-                    .foregroundStyle(Theme.muted)
-                    .padding(.horizontal, 18)
-                    .padding(.bottom, 10)
-            }
+            if selecting { selectionHeader } else { header }
+            filters.disabled(selecting)
             content
+        }
+        .onAppear { model.prepareDeviceLibrary() }
+        .onChange(of: !selected.isEmpty && model.libraryBatch == nil ? model.photos : []) {
+            guard !selected.isEmpty, model.libraryBatch == nil else { return }
+            selected.formIntersection(model.photos.lazy.map(\.id))
+            if let pendingDelete, pendingDelete.count != selected.count { self.pendingDelete = nil }
+        }
+        .onChange(of: model.libraryRevision) {
+            if returnToPicker {
+                returnToPicker = false
+                showPicker = model.canReadLibrary
+            }
         }
         .background(Theme.bg)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if !model.uploads.isEmpty { bottomBar }
+            if let batch = model.libraryBatch {
+                progressBar(batch)
+            } else if selecting {
+                selectionBar
+            } else if !model.uploads.isEmpty {
+                bottomBar
+            }
         }
         .fullScreenCover(isPresented: $showPicker) {
             DeviceLibraryView(
@@ -41,6 +58,7 @@ struct LibraryView: View {
                     }
                 }
             )
+            .environment(model)
         }
         .sheet(isPresented: $showSettings) {
             SettingsView()
@@ -55,28 +73,101 @@ struct LibraryView: View {
                 .environment(model)
         }
         .alert("需要相册权限", isPresented: $showDenied) {
-            Button("去设置") { openSettings() }
+            Button("去设置") {
+                returnToPicker = true
+                openLibrarySettings()
+            }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("实况图要连同原始视频一起上传，需要读取相册里的原文件。")
+            Text("允许完全访问后，可以浏览整个相册。也可以只授权部分照片和视频。")
+        }
+        .alert("操作结果", isPresented: Binding(
+            get: { report != nil },
+            set: { if !$0 { report = nil } }
+        ), presenting: report) { result in
+            if result.denied { Button("去设置") { openLibrarySettings() } }
+            Button("好", role: .cancel) {}
+        } message: { result in
+            Text(result.message)
         }
         .confirmationDialog(
-            "从云册删除？",
+            "从云册删除 \(pendingDelete?.count ?? 0) 项？",
             isPresented: Binding(
                 get: { pendingDelete != nil },
                 set: { if !$0 { pendingDelete = nil } }
             ),
-            titleVisibility: .visible
-        ) {
-            Button("删除", role: .destructive) {
-                if let photo = pendingDelete {
-                    Task { await remove(photo) }
+            titleVisibility: .visible,
+            presenting: pendingDelete
+        ) { items in
+            Button("删除 \(items.count) 项", role: .destructive) { process(items, action: .delete) }
+            Button("取消", role: .cancel) {}
+        } message: { _ in
+            Text("只删除云册中的文件，无法撤销。手机相册里的原件会保留。")
+        }
+    }
+
+    private var selectionHeader: some View {
+        let allSelected = !model.photos.isEmpty && selected.count == model.photos.count
+        let selectAll = model.nextBefore == nil ? "全选" : "全选已加载"
+        return HStack {
+            Button("取消") { selected.removeAll() }
+            Spacer()
+            Text("已选 \(selected.count) 项")
+                .font(.headline.monospacedDigit())
+            Spacer()
+            Button(allSelected ? "取消全选" : selectAll) {
+                if allSelected {
+                    selected.removeAll()
+                } else {
+                    selected = Set(model.photos.map(\.id))
                 }
             }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("只从云册删除，手机相册里的原图还在。")
         }
+        .foregroundStyle(Theme.ink)
+        .disabled(model.libraryBatch != nil)
+        .padding(.horizontal, 18)
+        .frame(minHeight: 76)
+    }
+
+    private var selectionBar: some View {
+        HStack(spacing: 0) {
+            Button {
+                process(snapshot, action: .download)
+            } label: {
+                Label("下载", systemImage: "arrow.down.to.line")
+                    .foregroundStyle(Theme.ink)
+                    .frame(maxWidth: .infinity, minHeight: 52)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityHint("保存到手机相册")
+            Button(role: .destructive) {
+                pendingDelete = snapshot
+            } label: {
+                Label("删除", systemImage: "trash")
+                    .frame(maxWidth: .infinity, minHeight: 52)
+                    .contentShape(Rectangle())
+            }
+        }
+        .font(.body.weight(.medium))
+        .background(Theme.bg)
+        .overlay(alignment: .top) { Divider() }
+    }
+
+    private func progressBar(_ batch: LibraryBatch) -> some View {
+        HStack(spacing: 16) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("正在\(batch.action.rawValue) \(batch.current)/\(batch.count)")
+                    .font(.subheadline.monospacedDigit())
+                ProgressView(value: Double(max(0, batch.current - 1)) + batch.progress,
+                             total: Double(batch.count))
+                    .tint(Theme.live)
+            }
+            Button(batch.stopping ? "本项完成后停止" : "停止后续") { batch.stopping = true }
+                .disabled(batch.stopping || batch.current == batch.count)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
+        .background(Theme.bg)
     }
 
     private var header: some View {
@@ -160,7 +251,7 @@ struct LibraryView: View {
 
     @ViewBuilder
     private var content: some View {
-        if model.isLoading && model.photos.isEmpty {
+        if (model.isLoading || model.libraryBatch != nil) && model.photos.isEmpty {
             ProgressView("正在同步")
                 .tint(Theme.live)
                 .foregroundStyle(Theme.muted)
@@ -187,7 +278,7 @@ struct LibraryView: View {
                             }
                         }
                     }
-                    if model.nextBefore != nil {
+                    if model.nextBefore != nil && model.libraryBatch == nil {
                         ProgressView()
                             .tint(Theme.live)
                             .frame(maxWidth: .infinity)
@@ -199,7 +290,7 @@ struct LibraryView: View {
                 }
                 .padding(.bottom, 12)
             }
-            .refreshable { await model.reload() }
+            .refreshable { [selecting] in if !selecting { await model.reload() } }
         }
     }
 
@@ -251,14 +342,49 @@ struct LibraryView: View {
     }
 
     private func cell(_ photo: CloudPhoto) -> some View {
-        Button { opened = photo } label: { thumb(photo) }
-            .buttonStyle(.plain)
-        .accessibilityLabel(accessibilityName(photo))
-        .contextMenu {
-            Button("查看", systemImage: "eye") { opened = photo }
-            Button("删除", systemImage: "trash", role: .destructive) { pendingDelete = photo }
-        }
-        .task(id: photo.id) { await model.loadThumb(photo.id) }
+        let checked = selected.contains(photo.id)
+        return thumb(photo)
+            .overlay { if checked { Color.black.opacity(0.32) } }
+            .overlay(alignment: .topTrailing) {
+                if selecting {
+                    Image(systemName: checked ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 24, weight: .medium))
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(.white, .black)
+                        .background(Color.black.opacity(0.35), in: Circle())
+                        .padding(6)
+                }
+            }
+            .contentShape(Rectangle())
+            .gesture(
+                LongPressGesture(minimumDuration: 0.35)
+                    .exclusively(before: TapGesture())
+                    .onEnded { value in
+                        switch value {
+                        case .first:
+                            UISelectionFeedbackGenerator().selectionChanged()
+                            toggle(photo)
+                        case .second:
+                            tap(photo)
+                        }
+                    }
+            )
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(accessibilityName(photo))
+            .accessibilityAddTraits(checked ? [.isButton, .isSelected] : .isButton)
+            .accessibilityAction { tap(photo) }
+            .accessibilityAction(named: Text(checked ? "取消选择" : "选择")) { toggle(photo) }
+            .disabled(model.libraryBatch != nil)
+            .task(id: photo.id) { await model.loadThumb(photo.id) }
+    }
+
+    private func tap(_ photo: CloudPhoto) {
+        if selecting { toggle(photo) } else { opened = photo }
+    }
+
+    private func toggle(_ photo: CloudPhoto) {
+        guard model.libraryBatch == nil else { return }
+        if !selected.insert(photo.id).inserted { selected.remove(photo.id) }
     }
 
     private func thumb(_ photo: CloudPhoto) -> some View {
@@ -371,54 +497,46 @@ struct LibraryView: View {
         }
     }
 
-    private func remove(_ photo: CloudPhoto) async {
-        do {
-            try await model.delete(photo)
-        } catch {
-            model.banner = error.localizedDescription
+    private func process(_ items: [CloudPhoto], action: LibraryBatch.Action) {
+        guard !items.isEmpty, model.libraryBatch == nil else { return }
+        Task { @MainActor in
+            let message = await model.processSelection(items, action: action) { id in
+                selected.remove(id)
+            }
+            if let message {
+                report = (message, action == .download && !model.canReadLibrary)
+            }
         }
     }
-
-    private func openSettings() {
-        guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
-        UIApplication.shared.open(url)
-    }
 }
 
-private struct DeviceMedia: Identifiable, Hashable, Sendable {
-    let id: String
-    let video: Bool
-}
-
-private func loadDeviceMedia() -> [DeviceMedia] {
-    let options = PHFetchOptions()
-    options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
-    options.predicate = NSPredicate(
-        format: "mediaType == %d OR mediaType == %d",
-        PHAssetMediaType.image.rawValue,
-        PHAssetMediaType.video.rawValue
-    )
-    let result = PHAsset.fetchAssets(with: options)
-    var found: [DeviceMedia] = []
-    found.reserveCapacity(result.count)
-    result.enumerateObjects { asset, _, _ in
-        found.append(DeviceMedia(id: asset.localIdentifier, video: asset.mediaType == .video))
-    }
-    return found
+@MainActor
+func openLibrarySettings() {
+    guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+    UIApplication.shared.open(url)
 }
 
 private struct DeviceLibraryView: View {
+    @Environment(AppModel.self) private var model
     var onCancel: () -> Void
     var onUpload: ([String]) -> Void
 
     @State private var items: [DeviceMedia]?
+    @State private var loadedRevision: Int?
     @State private var selected: Set<String> = []
     @State private var inverted = false
     @State private var preparing = false
+    @State private var drag: SelectionDrag?
 
-    private let columns = [GridItem(.adaptive(minimum: 108), spacing: 2)]
-    private var media: [DeviceMedia] { items ?? [] }
-    private var selectionCount: Int { inverted ? media.count - selected.count : selected.count }
+    private struct SelectionDrag {
+        let anchor: Int
+        let original: Set<String>
+        var end: Int
+    }
+
+    private var ready: Bool { loadedRevision == model.libraryRevision && model.canReadLibrary }
+    private var media: [DeviceMedia] { ready ? (items ?? []) : [] }
+    private var selectionCount: Int { !ready ? 0 : (inverted ? media.count - selected.count : selected.count) }
     private var allSelected: Bool { !media.isEmpty && selectionCount == media.count }
 
     private var selectionLabel: String {
@@ -433,7 +551,7 @@ private struct DeviceLibraryView: View {
                 Button("取消", action: onCancel)
                     .foregroundStyle(Theme.ink)
                 VStack(spacing: 2) {
-                    Text("全部照片")
+                    Text(model.libraryAccess == .limited ? "已授权的照片和视频" : "全部照片和视频")
                         .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(Theme.ink)
                         .lineLimit(1)
@@ -449,7 +567,7 @@ private struct DeviceLibraryView: View {
                     inverted = !allSelected
                     selected.removeAll()
                 }
-                .disabled(media.isEmpty)
+                .disabled(media.isEmpty || drag != nil)
                 .foregroundStyle(media.isEmpty ? Theme.muted : Theme.ink)
             }
             .buttonStyle(.plain)
@@ -457,8 +575,15 @@ private struct DeviceLibraryView: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
 
+            if model.libraryAccess == .limited {
+                Button("仅显示已授权的项目，去设置管理权限") { openLibrarySettings() }
+                    .font(.footnote)
+                    .foregroundStyle(Theme.ink)
+                    .padding(.vertical, 8)
+            }
+
             Group {
-                if items == nil {
+                if !ready {
                     VStack(spacing: 12) {
                         ProgressView()
                             .tint(Theme.live)
@@ -468,15 +593,16 @@ private struct DeviceLibraryView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if media.isEmpty {
-                    Text("相册里没有照片或视频")
+                    Text(model.libraryAccess == .limited ? "还没有可访问的照片或视频" : "相册里没有照片或视频")
                         .font(.system(size: 15))
                         .foregroundStyle(Theme.muted)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     ScrollView {
-                        LazyVGrid(columns: columns, spacing: 2) {
+                        LazyVGrid(columns: DeviceGridGesture.columns, spacing: DeviceGridGesture.spacing) {
                             ForEach(media) { item in
                                 DeviceCell(item: item, selected: inverted != selected.contains(item.id)) {
+                                    guard drag == nil else { return }
                                     if selected.contains(item.id) {
                                         selected.remove(item.id)
                                     } else {
@@ -484,6 +610,14 @@ private struct DeviceLibraryView: View {
                                     }
                                 }
                             }
+                        }
+                        .background {
+                            DeviceGridGesture(
+                                count: media.count,
+                                active: drag != nil,
+                                select: selectRange,
+                                finish: finishSelection
+                            )
                         }
                     }
                 }
@@ -494,6 +628,10 @@ private struct DeviceLibraryView: View {
                 Rectangle()
                     .fill(Theme.line)
                     .frame(height: 1)
+                Text("长按并拖动可连选或取消选择")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.muted)
+                    .padding(.top, 8)
                 Button(selectionCount == 0 ? "上传" : "上传 \(selectionCount) 项") {
                     preparing = true
                     let all = inverted, exceptions = selected, snapshot = media
@@ -501,23 +639,188 @@ private struct DeviceLibraryView: View {
                         let ids = await Task.detached(priority: .userInitiated) {
                             snapshot.compactMap { all != exceptions.contains($0.id) ? $0.id : nil }
                         }.value
-                        if preparing { onUpload(ids) }
+                        if preparing && ready { onUpload(ids) }
                     }
                 }
                 .buttonStyle(LiveButtonStyle(enabled: selectionCount > 0))
-                .disabled(selectionCount == 0)
+                .disabled(selectionCount == 0 || drag != nil)
                 .padding(.horizontal, 18)
                 .padding(.vertical, 12)
             }
         }
         .background(Theme.bg)
         .disabled(preparing)
-        .onDisappear { preparing = false }
-        .task {
-            let loaded = await Task.detached(priority: .userInitiated) {
-                loadDeviceMedia()
-            }.value
+        .onDisappear {
+            finishSelection()
+            preparing = false
+        }
+        .task(id: model.libraryRevision) {
+            finishSelection()
+            preparing = false
+            guard model.canReadLibrary else { onCancel(); return }
+            let revision = model.libraryRevision
+            let loaded = await model.deviceMedia()
+            guard !Task.isCancelled, revision == model.libraryRevision else { return }
+            if let previous = items, inverted || !selected.isEmpty {
+                let recorded = selected, all = inverted
+                let updated = await Task.detached(priority: .userInitiated) {
+                    let available = Set(loaded.lazy.map(\.id))
+                    var result = recorded.intersection(available)
+                    // 保持原来的全选范围，新增或新授权的项目需单独勾选。
+                    if all { result.formUnion(available.subtracting(previous.lazy.map(\.id))) }
+                    return result
+                }.value
+                guard !Task.isCancelled, revision == model.libraryRevision else { return }
+                selected = updated
+            }
             items = loaded
+            loadedRevision = revision
+        }
+    }
+
+    private func selectRange(_ index: Int, beginning: Bool) {
+        guard !preparing, media.indices.contains(index) else { return }
+        if beginning {
+            drag = SelectionDrag(anchor: index, original: selected, end: index)
+        }
+        guard var gesture = drag, beginning || index != gesture.end else { return }
+        // “全选”后 selected 存放例外。两种模式都只需反转起点的集合成员状态。
+        let include = !gesture.original.contains(media[gesture.anchor].id)
+        let range = min(gesture.anchor, index)...max(gesture.anchor, index)
+        var result = selected
+        // 只处理两次落点之间的项目，往回拖时恢复它们原来的状态。
+        for i in min(gesture.end, index)...max(gesture.end, index) {
+            let id = media[i].id
+            if range.contains(i) ? include : gesture.original.contains(id) {
+                result.insert(id)
+            } else {
+                result.remove(id)
+            }
+        }
+        selected = result
+        gesture.end = index
+        drag = gesture
+    }
+
+    private func finishSelection() {
+        drag = nil
+    }
+}
+
+// 识别器挂在滚动视图上，起点滑出屏幕、对应的懒加载单元格被回收后仍能继续连选。
+private struct DeviceGridGesture: UIViewRepresentable {
+    static let spacing: CGFloat = 2
+    static let minimum: CGFloat = 108
+    static let columns = [GridItem(.adaptive(minimum: minimum), spacing: spacing)]
+
+    let count: Int
+    let active: Bool
+    let select: (Int, Bool) -> Void
+    let finish: () -> Void
+
+    func makeUIView(context: Context) -> Tracker {
+        let tracker = Tracker()
+        tracker.isUserInteractionEnabled = false
+        return tracker
+    }
+
+    func updateUIView(_ view: Tracker, context: Context) {
+        view.gesture = self
+        if !active { view.stop() }
+    }
+
+    final class Tracker: UIView {
+        var gesture: DeviceGridGesture?
+        private weak var scroll: UIScrollView?
+        private var ticker: CADisplayLink?
+        private var finger = CGPoint.zero
+        private var speed: CGFloat = 0
+        private var last: Int?
+        private lazy var press: UILongPressGestureRecognizer = {
+            let recognizer = UILongPressGestureRecognizer(target: self, action: #selector(handlePress))
+            recognizer.minimumPressDuration = 0.35
+            return recognizer
+        }()
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            stop()
+            scroll?.removeGestureRecognizer(press)
+            guard window != nil else { return }
+            var ancestor = superview
+            while let view = ancestor, !(view is UIScrollView) { ancestor = view.superview }
+            scroll = ancestor as? UIScrollView
+            scroll?.addGestureRecognizer(press)
+        }
+
+        @objc private func handlePress() {
+            guard let scroll else { return }
+            finger = press.location(in: nil)
+            switch press.state {
+            case .began:
+                updateIndex(beginning: true)
+                if last != nil { UISelectionFeedbackGenerator().selectionChanged() }
+            case .changed:
+                guard last != nil else { return }
+                updateIndex(beginning: false)
+                let rect = scroll.bounds.inset(by: scroll.adjustedContentInset)
+                let y = press.location(in: scroll).y
+                let edge = min(52, rect.height / 4)
+                guard edge > 0 else { return }
+                let distance = max(0, y - rect.maxY + edge) - max(0, rect.minY + edge - y)
+                speed = min(1, max(-1, distance / edge)) * 620
+                if speed == 0 {
+                    stopScrolling()
+                } else if ticker == nil {
+                    let link = CADisplayLink(target: self, selector: #selector(advance(_:)))
+                    link.add(to: .main, forMode: .common)
+                    ticker = link
+                }
+            default:
+                stop()
+                gesture?.finish()
+            }
+        }
+
+        @objc private func advance(_ link: CADisplayLink) {
+            guard let scroll else { stop(); return }
+            let top = -scroll.adjustedContentInset.top
+            let bottom = max(top, scroll.contentSize.height - scroll.bounds.height + scroll.adjustedContentInset.bottom)
+            let step = speed * CGFloat(link.targetTimestamp - link.timestamp)
+            let y = min(bottom, max(top, scroll.contentOffset.y + step))
+            guard y != scroll.contentOffset.y else { stopScrolling(); return }
+            scroll.contentOffset.y = y
+            updateIndex(beginning: false)
+        }
+
+        private func updateIndex(beginning: Bool) {
+            guard let gesture, let scroll, gesture.count > 0, bounds.width > 0, bounds.height > 0 else { return }
+            let point = convert(finger, from: nil)
+            if beginning && !bounds.contains(point) { return }
+            let gap = DeviceGridGesture.spacing
+            let columns = max(1, Int((bounds.width + gap) / (DeviceGridGesture.minimum + gap)))
+            let rows = (gesture.count + columns - 1) / columns
+            let visible = convert(scroll.bounds.inset(by: scroll.adjustedContentInset), from: scroll)
+            let y = min(visible.maxY - 1, max(visible.minY, point.y))
+            let x = effectiveUserInterfaceLayoutDirection == .rightToLeft ? bounds.width - point.x : point.x
+            let column = min(columns - 1, max(0, Int((x + gap / 2) * CGFloat(columns) / (bounds.width + gap))))
+            let row = min(rows - 1, max(0, Int((y + gap / 2) * CGFloat(rows) / (bounds.height + gap))))
+            let index = row * columns + column
+            if beginning && index >= gesture.count { return }
+            let target = min(gesture.count - 1, index)
+            guard target != last else { return }
+            last = target
+            gesture.select(target, beginning)
+        }
+
+        private func stopScrolling() {
+            ticker?.invalidate()
+            ticker = nil
+        }
+
+        func stop() {
+            stopScrolling()
+            last = nil
         }
     }
 }
@@ -571,7 +874,10 @@ private struct DeviceCell: View {
                 .padding(6)
             }
             .contentShape(Rectangle())
-            .accessibilityLabel(selected ? "已选择" : "未选择")
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(item.video ? "视频" : "照片")
+            .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+            .accessibilityAction { onTap() }
             .onTapGesture(perform: onTap)
             .task(id: item.id) {
                 image = await DeviceThumb.load(item.id)

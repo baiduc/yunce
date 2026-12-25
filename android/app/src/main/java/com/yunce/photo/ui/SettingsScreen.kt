@@ -2,6 +2,8 @@ package com.yunce.photo.ui
 
 import android.content.pm.PackageManager
 import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -15,6 +17,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -30,6 +33,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.yunce.photo.media.Access
+import com.yunce.photo.media.LibraryAccess
 import com.yunce.photo.model.AppModel
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -39,6 +44,10 @@ fun SettingsScreen(model: AppModel, onDismiss: () -> Unit) {
     val context = LocalContext.current
     var cacheText by remember { mutableStateOf("正在计算") }
     var versionTick by remember { mutableIntStateOf(0) }
+    val requestAccess = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        model.refreshLibraryAccess()
+        if (model.libraryAccess != LibraryAccess.None) model.changePreloadLibrary(true)
+    }
     LaunchedEffect(versionTick) {
         if (versionTick > 0) model.clearCache()
         cacheText = model.cacheSizeText()
@@ -75,6 +84,24 @@ fun SettingsScreen(model: AppModel, onDismiss: () -> Unit) {
                 model.forgetServer()
                 onDismiss()
             }) { Text("重新扫码", color = colors.ink) }
+
+            SectionTitle("手机相册")
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("打开云册时预读相册", color = colors.ink, modifier = Modifier.weight(1f))
+                Switch(checked = model.preloadLibrary, onCheckedChange = { enabled ->
+                    if (enabled && model.libraryAccess == LibraryAccess.None) {
+                        requestAccess.launch(Access.requestLibrary(context))
+                    } else {
+                        model.changePreloadLibrary(enabled)
+                    }
+                })
+            }
+            Text("提前读取照片和视频列表，点「＋」即可选择。只有点「上传」后才会发送到电脑。", color = colors.muted, fontSize = 13.sp)
+            if (model.libraryAccess != LibraryAccess.Full) {
+                TextButton(onClick = { context.startActivity(librarySettingsIntent(context)) }) {
+                    Text(if (model.libraryAccess == LibraryAccess.None) "未授权，去设置允许访问" else "仅可访问部分项目，去设置管理权限", color = colors.ink)
+                }
+            }
 
             SectionTitle("上传")
             Row(verticalAlignment = Alignment.CenterVertically) {

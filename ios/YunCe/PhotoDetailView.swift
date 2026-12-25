@@ -31,7 +31,7 @@ struct PhotoDetailView: View {
     @State private var panOrigin: CGSize = .zero
     @State private var playbackAttempt = 0
     @State private var stills: [String: UIImage] = [:]
-    @State private var stillOrder: [String] = []
+    @State private var decoding: [String: Task<UIImage?, Never>] = [:]
     @State private var bridge = PagerBridge()
     @State private var chromeVisible = true
     @State private var playback = VideoPlayback()
@@ -52,6 +52,8 @@ struct PhotoDetailView: View {
     }
 
     var body: some View {
+        let previous = neighbor(-1)
+        let next = neighbor(1)
         GeometryReader { geo in
             let bleed = geo.safeAreaInsets
             let fullWidth = max(geo.size.width + bleed.leading + bleed.trailing, 1)
@@ -63,8 +65,8 @@ struct PhotoDetailView: View {
                 PhotoStrip(
                     width: fullWidth,
                     height: fullHeight,
-                    previous: neighbor(-1),
-                    next: neighbor(1),
+                    previous: previous,
+                    next: next,
                     zoom: zoom,
                     pan: pan,
                     zoomed: zoomed,
@@ -134,6 +136,17 @@ struct PhotoDetailView: View {
         .background(UnclippedScreen())
         .presentationBackground(Theme.bg.opacity(coverOpacity))
         .task(id: currentID) { await load() }
+        .task(id: currentID) { await model.loadThumb(currentID) }
+        .task(id: previous?.id, priority: .utility) {
+            if let previous { await preload(previous) }
+        }
+        .task(id: next?.id, priority: .utility) {
+            if let next {
+                await preload(next)
+            } else if model.photoIndex(currentID) != nil {
+                await model.loadMore(silently: true)
+            }
+        }
         .sheet(isPresented: $showInfo) {
             PhotoInfoSheet(photo: item)
         }
@@ -548,8 +561,6 @@ struct PhotoDetailView: View {
         imageProgress = nil
         liveBuffer = nil
         let subject = item
-        let nearby = [subject.id, neighbor(-1)?.id, neighbor(1)?.id].compactMap { $0 }
-        for id in nearby { Task { await model.loadThumb(id) } }
         switch subject.kind {
         case .video:
             playbackAttempt += 1
@@ -584,48 +595,60 @@ struct PhotoDetailView: View {
             videoFor = nil
             liveBufferFor = nil
         }
-        if let cached = stills[subject.id] {
-            rememberStill(subject.id, cached)
-            return
-        }
+        if stills[subject.id] != nil { return }
         imageProgress = 0
         imageProgressFor = subject.id
         do {
-            let url = try await model.file(subject, role: .image) { value in
-                guard self.imageProgressFor == subject.id else { return }
+            try await loadStill(subject) { value in
+                guard self.currentID == subject.id, self.imageProgressFor == subject.id else { return }
                 self.imageProgress = value
             }
-            guard currentID == subject.id else { return }
-            let image = await decodedStill(at: url.path)
-            guard currentID == subject.id else { return }
-            if let image {
-                rememberStill(subject.id, image)
-            }
-            if imageProgressFor == subject.id {
+            if currentID == subject.id, imageProgressFor == subject.id {
                 imageProgress = nil
             }
         } catch is CancellationError {
             return
         } catch {
+            guard !Task.isCancelled, currentID == subject.id else { return }
             failure = error.localizedDescription
             status = ""
         }
     }
 
-    private func rememberStill(_ id: String, _ image: UIImage) {
-        stills[id] = image
-        stillOrder.removeAll { $0 == id }
-        stillOrder.append(id)
-        while stillOrder.count > 3 {
-            let dropped = stillOrder.removeFirst()
-            stills.removeValue(forKey: dropped)
+    private func preload(_ photo: CloudPhoto) async {
+        async let thumbnail: Void = model.loadThumb(photo.id)
+        // 快速翻页时只显示缩略图。已开始的下载可以由切到前台的同一资源接手。
+        try? await Task.sleep(for: .milliseconds(180))
+        if !Task.isCancelled, photo.hasImage, stills[photo.id] == nil {
+            try? await loadStill(photo)
         }
+        if !Task.isCancelled, photo.hasVideo,
+           let remote = model.videoPlaybackURL(photo), !remote.isFileURL {
+            let file = MediaCache.file(id: photo.id, name: MediaRole.video.filename(for: photo))
+            _ = try? await VideoRanges.shared.block(remote: remote, file: file, at: 0, prefetch: true)
+        }
+        await thumbnail
+    }
+
+    private func loadStill(_ photo: CloudPhoto, progress: @escaping (Double) -> Void = { _ in }) async throws {
+        let url = try await model.file(photo, role: .image, progress: progress)
+        try Task.checkCancellation()
+        let image = await decodedStill(at: url.path)
+        try Task.checkCancellation()
+        let visible = [currentID, neighbor(-1)?.id, neighbor(1)?.id].compactMap { $0 }
+        guard let image, visible.contains(photo.id) else { return }
+        stills = stills.filter { visible.contains($0.key) }
+        stills[photo.id] = image
     }
 
     private func decodedStill(at path: String) async -> UIImage? {
-        await Task.detached(priority: .userInitiated) {
+        if let existing = decoding[path] { return await existing.value }
+        let task = Task.detached(priority: Task.currentPriority) {
             ThumbnailStore.preview(URL(fileURLWithPath: path), limit: 3072) ?? UIImage(contentsOfFile: path)
-        }.value
+        }
+        decoding[path] = task
+        defer { decoding[path] = nil }
+        return await task.value
     }
 
     private func save() async {

@@ -1,3 +1,4 @@
+import Photos
 import SwiftUI
 
 struct SettingsView: View {
@@ -22,6 +23,31 @@ struct SettingsView: View {
                             dismiss()
                         }
                         .foregroundStyle(Theme.ink)
+                    }
+
+                    section("手机相册") {
+                        Toggle("打开云册时预读相册", isOn: Binding(
+                            get: { model.preloadLibrary },
+                            set: { enabled in
+                                if enabled {
+                                    Task {
+                                        if await model.ensureLibraryAccess() { model.setPreloadLibrary(true) }
+                                    }
+                                } else {
+                                    model.setPreloadLibrary(false)
+                                }
+                            }
+                        ))
+                        .foregroundStyle(Theme.ink)
+                        Text("提前读取照片和视频列表，点「＋」即可选择。只有点「上传」后才会发送到电脑。")
+                            .font(.footnote)
+                            .foregroundStyle(Theme.muted)
+                        if model.libraryAccess != .authorized && model.libraryAccess != .notDetermined {
+                            Button(model.libraryAccess == .limited ? "仅可访问部分项目，去设置管理权限" : "未授权，去设置允许访问") {
+                                openLibrarySettings()
+                            }
+                            .foregroundStyle(Theme.ink)
+                        }
                     }
 
                     section("上传") {

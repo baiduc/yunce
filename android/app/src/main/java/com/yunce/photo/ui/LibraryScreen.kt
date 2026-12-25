@@ -1,9 +1,12 @@
 package com.yunce.photo.ui
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -54,10 +57,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -71,12 +77,17 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.runtime.snapshotFlow
 import com.yunce.photo.media.Access
+import com.yunce.photo.media.LibraryAccess
 import kotlinx.coroutines.launch
 import com.yunce.photo.model.AppModel
 import com.yunce.photo.model.CloudPhoto
+import com.yunce.photo.model.LibraryAction
 import com.yunce.photo.model.LibraryFilter
 import com.yunce.photo.model.PhotoKind
 import com.yunce.photo.model.YunCeFormat
+
+internal fun librarySettingsIntent(context: Context) =
+    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null))
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
@@ -87,54 +98,84 @@ fun LibraryScreen(model: AppModel) {
     var showSettings by remember { mutableStateOf(false) }
     var showUploads by remember { mutableStateOf(false) }
     var showDenied by remember { mutableStateOf(false) }
-    var pendingDelete by remember { mutableStateOf<CloudPhoto?>(null) }
     var showDevice by remember { mutableStateOf(false) }
-    val scope = rememberCoroutineScope()
+    val selection = model.selection
+    val writePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) {
+            model.confirmSelection(LibraryAction.Download)
+        } else {
+            selection.dismissRequest()
+            Toast.makeText(context, "未获得写入相册的权限，已保留所选项目", Toast.LENGTH_LONG).show()
+        }
+    }
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) {
-        model.libraryLimited = Access.isLimited(context)
-        if (Access.hasFullLibrary(context)) showDevice = true else showDenied = true
+        model.refreshLibraryAccess()
+        if (model.libraryAccess != LibraryAccess.None) showDevice = true else showDenied = true
     }
-
-    if (showDevice) {
-        DeviceLibraryScreen(
-            onCancel = { showDevice = false },
-            onUpload = { ids ->
-                showDevice = false
-                if (ids.isNotEmpty()) model.enqueue(ids)
-            },
-        )
-        return
+    val permissionSettings = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        model.refreshLibraryAccess()
+        showDevice = model.libraryAccess != LibraryAccess.None
     }
+    LaunchedEffect(model.libraryAccess) {
+        if (showDevice && model.libraryAccess == LibraryAccess.None) {
+            showDevice = false
+            showDenied = true
+        }
+    }
+    DeviceLibraryScreen(
+        model = model,
+        visible = showDevice,
+        onCancel = { showDevice = false },
+        onUpload = { ids ->
+            showDevice = false
+            if (ids.isNotEmpty()) model.enqueue(ids)
+        },
+    )
+    if (showDevice) return
+    BackHandler(enabled = selection.active && !selection.locked) { selection.clear() }
 
     Column(Modifier.fillMaxSize().safeDrawingPadding().background(colors.bg)) {
-        Row(
-            Modifier.fillMaxWidth().padding(start = 18.dp, top = 8.dp, end = 18.dp, bottom = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(Modifier.weight(1f)) {
-                Text("云册", color = colors.ink, fontSize = 34.sp, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Serif)
-                Text(
-                    if (model.total == 0) "把自己的照片放在这里" else "${model.total} 张 · ${model.liveCount} 张实况",
-                    color = colors.muted,
-                    fontSize = 14.sp,
-                )
-            }
-            CircleIconButton(Icons.Filled.Add, "上传照片") {
-                model.libraryLimited = Access.isLimited(context)
-                if (Access.hasFullLibrary(context)) {
-                    showDevice = true
-                } else {
-                    val needed = Access.requestForUpload(context)
-                    if (needed.isEmpty()) showDenied = true else permissionLauncher.launch(needed)
+        if (selection.active) {
+            SelectionHeader(
+                count = selection.count,
+                allLoadedSelected = selection.count == model.photos.size,
+                hasMore = model.nextBefore != null,
+                onCancel = selection::clear,
+                onSelectAll = { selection.toggleAll(model.photos) },
+            )
+        } else {
+            Row(
+                Modifier.fillMaxWidth().padding(start = 18.dp, top = 8.dp, end = 18.dp, bottom = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("云册", color = colors.ink, fontSize = 34.sp, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Serif)
+                    Text(
+                        if (model.total == 0) "把自己的照片放在这里" else "${model.total} 张 · ${model.liveCount} 张实况",
+                        color = colors.muted,
+                        fontSize = 14.sp,
+                    )
                 }
+                CircleIconButton(Icons.Filled.Add, "上传照片") {
+                    val access = Access.library(context)
+                    if (access != model.libraryAccess) model.refreshLibraryAccess()
+                    if (access != LibraryAccess.None) {
+                        showDevice = true
+                    } else {
+                        val needed = Access.requestLibrary(context, includeNotifications = true)
+                        if (needed.isEmpty()) showDenied = true else permissionLauncher.launch(needed)
+                    }
+                }
+                Spacer(Modifier.size(8.dp))
+                CircleIconButton(Icons.Filled.Settings, "设置") { showSettings = true }
             }
-            Spacer(Modifier.size(8.dp))
-            CircleIconButton(Icons.Filled.Settings, "设置") { showSettings = true }
         }
         Row(
-            Modifier.horizontalScroll(rememberScrollState()).padding(start = 18.dp, end = 18.dp, bottom = 12.dp),
+            Modifier.horizontalScroll(rememberScrollState())
+                .alpha(if (selection.active) 0.55f else 1f)
+                .padding(start = 18.dp, end = 18.dp, bottom = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             LibraryFilter.entries.forEach { item ->
@@ -146,7 +187,7 @@ fun LibraryScreen(model: AppModel) {
                         .clip(CircleShape)
                         .background(bg)
                         .border(1.dp, if (selected) colors.live else colors.line, CircleShape)
-                        .combinedClickable(onClick = { model.selectFilter(item) })
+                        .combinedClickable(enabled = !selection.active, onClick = { model.selectFilter(item) })
                         .padding(horizontal = 12.dp, vertical = 7.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -158,27 +199,32 @@ fun LibraryScreen(model: AppModel) {
                 }
             }
         }
-        if (model.libraryLimited) {
-            Text(
-                "当前只能上传你允许访问的照片。实况图若选不到，请在系统设置里允许云册访问所有照片。",
-                color = colors.muted,
-                fontSize = 13.sp,
-                modifier = Modifier.padding(start = 18.dp, end = 18.dp, bottom = 10.dp),
-            )
-        }
         Box(Modifier.fillMaxWidth().weight(1f)) {
             key(model.filter) {
-                if (model.isLoading && model.photos.isEmpty()) {
+                if ((model.isLoading || model.isLoadingMore) && model.photos.isEmpty()) {
                     Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
                         CircularProgressIndicator(color = colors.live)
                         Text("正在同步", color = colors.muted, fontSize = 14.sp, modifier = Modifier.padding(top = 12.dp))
                     }
                 } else {
-                    RefreshableLibrary(model, onOpen = { opened = it }, onDelete = { pendingDelete = it })
+                    RefreshableLibrary(model, onOpen = { opened = it })
                 }
             }
         }
-        if (model.uploads.isNotEmpty()) {
+        if (selection.active) {
+            SelectionActions(
+                onDownload = {
+                    if (selection.prepare(LibraryAction.Download, model.photos)) {
+                        if (Access.needsWritePermission(context)) {
+                            writePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                        } else {
+                            model.confirmSelection(LibraryAction.Download)
+                        }
+                    }
+                },
+                onDelete = { selection.prepare(LibraryAction.Delete, model.photos) },
+            )
+        } else if (model.uploads.isNotEmpty()) {
             UploadBar(model) { showUploads = true }
         }
     }
@@ -192,42 +238,16 @@ fun LibraryScreen(model: AppModel) {
     }
     if (showSettings) SettingsScreen(model) { showSettings = false }
     if (showUploads) UploadQueueScreen(model) { showUploads = false }
-    if (pendingDelete != null) {
-        AlertDialog(
-            onDismissRequest = { pendingDelete = null },
-            title = { Text("从云册删除？") },
-            text = { Text("只从云册删除，手机相册里的原图还在。") },
-            confirmButton = {
-                TextButton(onClick = {
-                    val photo = pendingDelete
-                    pendingDelete = null
-                    if (photo != null) {
-                        scope.launch {
-                            try {
-                                model.delete(photo)
-                            } catch (error: Exception) {
-                                model.banner = error.message
-                            }
-                        }
-                    }
-                }) { Text("删除") }
-            },
-            dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text("取消") } },
-        )
-    }
+    SelectionDialogs(model)
     if (showDenied) {
         AlertDialog(
             onDismissRequest = { showDenied = false },
             title = { Text("需要相册权限") },
-            text = { Text("需要允许云册访问全部照片和视频。只允许最近或选中的几张时，更早的照片读不到。") },
+            text = { Text("允许访问所有照片和视频后，可以浏览整个相册。也可以只授权部分项目。") },
             confirmButton = {
                 TextButton(onClick = {
                     showDenied = false
-                    context.startActivity(
-                        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                            data = Uri.fromParts("package", context.packageName, null)
-                        },
-                    )
+                    permissionSettings.launch(librarySettingsIntent(context))
                 }) { Text("去设置") }
             },
             dismissButton = { TextButton(onClick = { showDenied = false }) { Text("取消") } },
@@ -238,7 +258,7 @@ fun LibraryScreen(model: AppModel) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun RefreshableLibrary(model: AppModel, onOpen: (CloudPhoto) -> Unit, onDelete: (CloudPhoto) -> Unit) {
+private fun RefreshableLibrary(model: AppModel, onOpen: (CloudPhoto) -> Unit) {
     val colors = palette()
     val state = rememberPullToRefreshState()
     val messages = remember { SnackbarHostState() }
@@ -264,7 +284,7 @@ private fun RefreshableLibrary(model: AppModel, onOpen: (CloudPhoto) -> Unit, on
 
     PullToRefreshBox(
         isRefreshing = refreshing,
-        onRefresh = { refreshing = true },
+        onRefresh = { if (!model.selection.active) refreshing = true },
         state = state,
         modifier = Modifier.fillMaxSize(),
         indicator = {
@@ -280,7 +300,7 @@ private fun RefreshableLibrary(model: AppModel, onOpen: (CloudPhoto) -> Unit, on
         if (model.photos.isEmpty()) {
             EmptyLibrary(model, refreshing, onRetry = { refreshing = true })
         } else {
-            LibraryGrid(model, model.sections, onOpen, onDelete)
+            LibraryGrid(model, model.sections, onOpen)
         }
         SnackbarHost(messages, Modifier.align(Alignment.BottomCenter))
     }
@@ -323,12 +343,12 @@ private fun LibraryGrid(
     model: AppModel,
     sections: List<com.yunce.photo.model.PhotoSection>,
     onOpen: (CloudPhoto) -> Unit,
-    onDelete: (CloudPhoto) -> Unit,
 ) {
     val colors = palette()
     val gridState = rememberLazyGridState()
     LaunchedEffect(gridState) {
         snapshotFlow {
+            if (model.selection.running != null) return@snapshotFlow null
             val layout = gridState.layoutInfo
             val last = layout.visibleItemsInfo.lastOrNull()?.index ?: -1
             // 等网格重新排版再判断位置，避免分页游标刚更新就按旧位置多请求一页。
@@ -355,7 +375,7 @@ private fun LibraryGrid(
                 }
                 items(section.photos.size, key = { section.photos[it].id }) { index ->
                     val photo = section.photos[index]
-                    PhotoCell(model, photo, onOpen, onDelete)
+                    PhotoCell(model, photo, onOpen)
                 }
             }
             if (model.nextBefore != null) {
@@ -403,16 +423,23 @@ private fun PhotoCell(
     model: AppModel,
     photo: CloudPhoto,
     onOpen: (CloudPhoto) -> Unit,
-    onDelete: (CloudPhoto) -> Unit,
 ) {
     val colors = palette()
-    var menu by remember { mutableStateOf(false) }
+    val selection = model.selection
+    val checked = photo.id in selection
     LaunchedEffect(photo.id) { model.loadThumb(photo.id) }
     Box(
         Modifier
             .padding(1.dp)
             .aspectRatio(1f)
-            .combinedClickable(onClick = { onOpen(photo) }, onLongClick = { menu = true }),
+            .semantics { if (selection.active) selected = checked }
+            .combinedClickable(
+                enabled = !selection.locked,
+                onClickLabel = if (selection.active) "切换选择" else "预览",
+                onLongClickLabel = "多选",
+                onClick = { if (selection.active) model.toggleSelection(photo) else onOpen(photo) },
+                onLongClick = { model.toggleSelection(photo) },
+            ),
     ) {
         val image = model.thumbnails.images[photo.id]
         if (image != null) {
@@ -432,25 +459,7 @@ private fun PhotoCell(
                 if (photo.kind == PhotoKind.Live) LiveMark(12.dp) else Icon(Icons.Filled.PlayArrow, null, tint = colors.ink, modifier = Modifier.size(12.dp))
             }
         }
-    }
-    if (menu) {
-        AlertDialog(
-            onDismissRequest = { menu = false },
-            title = { Text(photo.kind.title) },
-            text = { Text(YunCeFormat.fullDate(photo.displayDate)) },
-            confirmButton = {
-                TextButton(onClick = {
-                    menu = false
-                    onOpen(photo)
-                }) { Text("查看") }
-            },
-            dismissButton = {
-                TextButton(onClick = {
-                    menu = false
-                    onDelete(photo)
-                }) { Text("删除") }
-            },
-        )
+        if (selection.active) SelectionOverlay(checked)
     }
 }
 

@@ -90,12 +90,32 @@ actor VideoRanges {
         let total: Int64
         let type: String
     }
-    private var fetching: [URL: Task<Block, Error>] = [:]
+    private var fetching: [URL: (task: Task<Block, Error>, prefetch: Bool)] = [:]
 
-    func block(remote: URL, file: URL, at start: Int64, cache: Bool = true) async throws -> Block {
+    // 旧服务器可能忽略 Range。预加载时中止整片下载，正常播放仍走原有兼容逻辑。
+    private final class PrefetchLimit: NSObject, URLSessionDownloadDelegate {
+        func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {}
+
+        func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                        didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+            if (downloadTask.response as? HTTPURLResponse)?.statusCode != 206 ||
+                totalBytesExpectedToWrite > VideoRanges.blockSize || totalBytesWritten > VideoRanges.blockSize {
+                downloadTask.cancel()
+            }
+        }
+    }
+
+    func block(remote: URL, file: URL, at start: Int64, cache: Bool = true, prefetch: Bool = false) async throws -> Block {
+        try Task.checkCancellation()
         let folder = file.deletingLastPathComponent().appendingPathComponent("ranges", isDirectory: true)
         let path = folder.appendingPathComponent(String(start))
-        if let task = fetching[path] { return try await task.value }
+        if let active = fetching[path] {
+            do {
+                return try await active.task.value
+            } catch where active.prefetch && !prefetch {
+                return try await block(remote: remote, file: file, at: start, cache: cache)
+            }
+        }
         if FileManager.default.fileExists(atPath: file.path) {
             return try Self.readLocal(file, start: start)
         }
@@ -104,13 +124,18 @@ actor VideoRanges {
            cached.total > start,
            Int64(cached.bytes.count) == min(Self.blockSize, cached.total - start) { return cached }
         let task = Task<Block, Error> {
+            defer { self.fetching[path] = nil }
             var request = URLRequest(url: remote, cachePolicy: .reloadIgnoringLocalCacheData)
             request.setValue("bytes=\(start)-\(start + Self.blockSize - 1)", forHTTPHeaderField: "Range")
             request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-            let (temporary, response) = try await URLSession.shared.download(for: request)
+            if prefetch { request.networkServiceType = .background }
+            let (temporary, response) = try await URLSession.shared.download(
+                for: request, delegate: prefetch ? PrefetchLimit() : nil
+            )
             defer { try? FileManager.default.removeItem(at: temporary) }
             guard let http = response as? HTTPURLResponse else { throw APIError.decoding }
             if http.statusCode == 200 {
+                guard !prefetch else { throw APIError.decoding }
                 let actual = try temporary.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
                 guard actual > 0, http.expectedContentLength < 0 || Int64(actual) == http.expectedContentLength else {
                     throw APIError.decoding
@@ -139,8 +164,7 @@ actor VideoRanges {
             }
             return result
         }
-        fetching[path] = task
-        defer { fetching[path] = nil }
+        fetching[path] = (task, prefetch)
         return try await task.value
     }
 

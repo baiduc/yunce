@@ -26,7 +26,9 @@
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>把云端照片和实况图保存回系统相册。实况图会连同动态和声音一起写回，保存后可在「照片」里按住播放。</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>读取照片和实况图的原始文件。实况图会同时取出静图和配套视频，避免上传后变成普通照片。</string>
+	<string>列出允许访问的照片和视频，供你选择上传。允许完全访问即可查看整个相册。上传实况图时会读取原图和配套视频。</string>
+	<key>PHPhotoLibraryPreventAutomaticLimitedAccessAlert</key>
+	<true/>
 	<key>UILaunchScreen</key>
 	<dict>
 		<key>UIColorName</key>

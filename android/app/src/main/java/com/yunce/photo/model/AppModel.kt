@@ -3,6 +3,7 @@ package com.yunce.photo.model
 import android.app.Application
 import android.content.Intent
 import android.net.Uri
+import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -11,6 +12,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.core.content.ContextCompat
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -51,6 +53,7 @@ private val android.content.Context.yunceStore by preferencesDataStore(name = "y
 
 private val serverKey = stringPreferencesKey("serverURL")
 private val concurrencyKey = intPreferencesKey("uploadConcurrency")
+private val preloadLibraryKey = booleanPreferencesKey("preloadLibrary")
 private val pausedServerKey = stringPreferencesKey("pausedUploadServer")
 private const val MAX_CONFIRMATION_BACKLOG = 4
 
@@ -143,6 +146,7 @@ class AppModel(private val app: Application) {
     var liveCount by mutableIntStateOf(0)
     var filter by mutableStateOf(LibraryFilter.All)
     private val libraryRequests = LibraryRequests()
+    internal val selection = LibrarySelection()
     val isLoading get() = libraryRequests.loading == LibraryRequests.Load.Initial
     val isLoadingMore get() = libraryRequests.loading == LibraryRequests.Load.More
     var libraryError by mutableStateOf<String?>(null)
@@ -152,7 +156,12 @@ class AppModel(private val app: Application) {
     val uploads = androidx.compose.runtime.mutableStateListOf<UploadJob>()
     val logs = androidx.compose.runtime.mutableStateListOf<UploadLogLine>()
     var submittingLogs by mutableStateOf(false)
-    var libraryLimited by mutableStateOf(false)
+    var libraryAccess by mutableStateOf(Access.library(app))
+        private set
+    var libraryRevision by mutableIntStateOf(0)
+        private set
+    var preloadLibrary by mutableStateOf(false)
+        private set
     var uploadConcurrency by mutableIntStateOf(1)
     var uploadsPaused by mutableStateOf(false)
         private set
@@ -176,6 +185,7 @@ class AppModel(private val app: Application) {
     private val byPhoto = HashMap<String, CloudPhoto>()
 
     private fun resetPhotos() {
+        selection.clear()
         photos.clear()
         sections.clear()
         byPhoto.clear()
@@ -249,7 +259,7 @@ class AppModel(private val app: Application) {
             serverURL = prefs[serverKey] ?: ""
             val saved = prefs[concurrencyKey] ?: 0
             uploadConcurrency = if (saved == 0) 1 else saved.coerceIn(1, 4)
-            libraryLimited = Access.isLimited(app)
+            preloadLibrary = prefs[preloadLibraryKey] ?: false
             val base = sessionUrl()
             if (base == null) {
                 sweep(emptyList())
@@ -291,7 +301,6 @@ class AppModel(private val app: Application) {
         serviceTimedOut = false
         warnedService = false
         network.retryNow()
-        libraryLimited = Access.isLimited(app)
         if (was && hasPendingUpload()) log("回到前台，继续上传")
         if (hasPendingUpload()) ensureDrain()
     }
@@ -380,17 +389,23 @@ class AppModel(private val app: Application) {
     }
 
     suspend fun refresh(): String? {
+        if (selection.active) return null
         thumbnails.retryFailed()
         return fetch(LibraryRequests.Load.Refresh)
     }
 
     fun loadMore() {
-        if (libraryRequests.loading != null || nextBefore == null) return
+        if (libraryRequests.loading != null || nextBefore == null || selection.running != null) return
         scope.launch { fetch(LibraryRequests.Load.More) }
     }
 
+    suspend fun prefetchMore() {
+        if (libraryRequests.loading != null || nextBefore == null) return
+        fetch(LibraryRequests.Load.More, silent = true)
+    }
+
     fun selectFilter(next: LibraryFilter) {
-        if (next == filter) return
+        if (next == filter || selection.active) return
         filter = next
         resetPhotos()
         nextBefore = null
@@ -421,6 +436,18 @@ class AppModel(private val app: Application) {
     fun runningCount(): Int = sending.size
 
     fun confirmingCount(): Int = confirming.size
+
+    fun refreshLibraryAccess() {
+        libraryAccess = Access.library(app)
+        // 部分授权的范围可以改变，即使权限状态本身没有变化。
+        libraryRevision++
+    }
+
+    fun changePreloadLibrary(enabled: Boolean) {
+        if (enabled == preloadLibrary) return
+        preloadLibrary = enabled
+        scope.launch { app.yunceStore.edit { it[preloadLibraryKey] = enabled } }
+    }
 
     fun changeUploadConcurrency(value: Int) {
         val next = value.coerceIn(1, 4)
@@ -619,6 +646,30 @@ class AppModel(private val app: Application) {
         }
     }
 
+    internal fun toggleSelection(photo: CloudPhoto) {
+        if (libraryRequests.loading == LibraryRequests.Load.Refresh || photo.id !in byPhoto) return
+        selection.toggle(photo.id)
+    }
+
+    internal fun confirmSelection(action: LibraryAction) {
+        if (selection.pending?.action != action) return
+        // 已经发出的分页可能带回删除前的数量，批次结束后再接着取下一页。
+        if (action == LibraryAction.Delete) libraryRequests.cancel()
+        scope.launch {
+            val result = selection.run(action) { photo, progress ->
+                when (action) {
+                    LibraryAction.Download -> saveToLibrary(photo, refreshDevice = false, progress = progress)
+                    LibraryAction.Delete -> {
+                        delete(photo)
+                        null
+                    }
+                }
+            } ?: return@launch
+            if (action == LibraryAction.Download && result.succeeded > 0) libraryRevision++
+            if (photos.isEmpty() && nextBefore != null) loadMore()
+        }
+    }
+
     suspend fun delete(photo: CloudPhoto) {
         val base = sessionUrl() ?: throw ApiException.BadUrl()
         withContext(Dispatchers.IO) { client.delete(photo.id, base) }
@@ -633,7 +684,17 @@ class AppModel(private val app: Application) {
         total = (total - 1).coerceAtLeast(0)
         if (photo.kind == PhotoKind.Live) liveCount = (liveCount - 1).coerceAtLeast(0)
         thumbnails.remove(photo.id)
-        withContext(Dispatchers.IO) { cache.remove(photo.id); videos.remove(photo.id) }
+        // 云端已删除，清理本地缓存失败时不能把这一项留在待重试列表中。
+        withContext(Dispatchers.IO) {
+            try {
+                cache.remove(photo.id)
+                videos.remove(photo.id)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                Log.w("YunCe", "清理媒体缓存失败", failure)
+            }
+        }
     }
 
     suspend fun file(photo: CloudPhoto, role: MediaRole, progress: (Double) -> Unit): File {
@@ -667,7 +728,11 @@ class AppModel(private val app: Application) {
         }
     }
 
-    suspend fun saveToLibrary(photo: CloudPhoto, progress: (Double) -> Unit): PhotoArchive.Saved {
+    suspend fun saveToLibrary(
+        photo: CloudPhoto,
+        refreshDevice: Boolean = true,
+        progress: (Double) -> Unit,
+    ): PhotoArchive.Saved {
         return when (photo.kind) {
             PhotoKind.Image -> {
                 val image = file(photo, MediaRole.Image, progress)
@@ -683,7 +748,7 @@ class AppModel(private val app: Application) {
                 val video = file(photo, MediaRole.Video, progress)
                 withContext(Dispatchers.IO) { PhotoArchive.save(app, photo, null, video) }
             }
-        }
+        }.also { if (refreshDevice) libraryRevision++ }
     }
 
     suspend fun cacheSizeText(): String = withContext(Dispatchers.IO) {
@@ -707,7 +772,7 @@ class AppModel(private val app: Application) {
         return remoteUrl(photo, MediaRole.Video)
     }
 
-    private suspend fun fetch(type: LibraryRequests.Load): String? {
+    private suspend fun fetch(type: LibraryRequests.Load, silent: Boolean = false): String? {
         val reset = type != LibraryRequests.Load.More
         try {
             val base = sessionUrl() ?: throw ApiException.BadUrl()
@@ -730,7 +795,7 @@ class AppModel(private val app: Application) {
             throw error
         } catch (error: Exception) {
             val message = error.message ?: "同步失败，请重试"
-            if (type != LibraryRequests.Load.Refresh || photos.isEmpty()) libraryError = message
+            if (!silent && (type != LibraryRequests.Load.Refresh || photos.isEmpty())) libraryError = message
             return message
         }
     }

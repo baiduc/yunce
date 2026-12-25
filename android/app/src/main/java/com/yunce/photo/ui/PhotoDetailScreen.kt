@@ -59,6 +59,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -173,7 +174,6 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
     val item = selected
     val currentId = item.id
     var loadKey by remember { mutableStateOf(0) }
-    var stillFor by remember { mutableStateOf<String?>(null) }
     var remoteVideo by remember { mutableStateOf<String?>(null) }
     var videoFor by remember { mutableStateOf<String?>(null) }
     var liveVideo by remember { mutableStateOf<String?>(null) }
@@ -198,8 +198,15 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
     var pan by remember { mutableStateOf(Offset.Zero) }
     var slide by remember { mutableFloatStateOf(0f) }
     var pull by remember { mutableFloatStateOf(0f) }
-    val stills = remember { androidx.compose.runtime.mutableStateMapOf<String, ImageBitmap>() }
-    val stillOrder = remember { ArrayDeque<String>() }
+    val previews = remember {
+        PreviewLoader(scope) { photo ->
+            val file = model.file(photo, MediaRole.Image) { value ->
+                if (selected.id == photo.id && imageProgressFor == photo.id) imageProgress = value.toFloat()
+            }
+            withContext(Dispatchers.IO) { decodePreview(file, 2048)?.asImageBitmap() }
+        }
+    }
+    val stills = previews.images
     val turn = remember { PagerTurn() }
     val flickPx = with(density) { 900.dp.toPx() }
     var holding by remember { mutableStateOf(false) }
@@ -240,29 +247,32 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
     }
     BackHandler(onBack = onDismiss)
 
-    fun rememberStill(id: String, image: ImageBitmap) {
-        stills[id] = image
-        stillFor = id
-        stillOrder.remove(id)
-        stillOrder.addLast(id)
-        while (stillOrder.size > 3) {
-            val dropped = stillOrder.removeFirst()
-            if (dropped != id) stills.remove(dropped)
-        }
-    }
-
     suspend fun showStill(subject: CloudPhoto) {
         imageProgressFor = subject.id
-        val decoded = stills[subject.id] ?: run {
-            imageProgress = 0f
-            val file = model.file(subject, MediaRole.Image) { value ->
-                if (imageProgressFor == subject.id) imageProgress = value.toFloat()
+        if (subject.id !in stills) imageProgress = 0f
+        previews.loadStill(subject)
+        if (selected.id == subject.id) imageProgress = null
+    }
+
+    val index = model.photoIndex(currentId)
+    val (previous, next) = model.photos.neighborsOf(index)
+    LaunchedEffect(currentId, previous?.id, next?.id) {
+        previews.retain(currentId, previous?.id, next?.id)
+    }
+    if (index >= 0 && next == null && model.nextBefore != null) {
+        LaunchedEffect(currentId, model.nextBefore) { model.prefetchMore() }
+    }
+    for (photo in listOfNotNull(previous, item, next)) key(photo.id) {
+        LaunchedEffect(Unit) { model.loadThumb(photo.id) }
+        if (photo.id != currentId) {
+            LaunchedEffect(Unit) {
+                // 先让当前页开始加载。连续翻页时跳过只短暂停留的邻页。
+                delay(180)
+                previews.prefetch(photo) {
+                    model.videoPlaybackUrl(photo)?.let { model.videos.prefetch(it, photo.id) }
+                }
             }
-            withContext(Dispatchers.IO) { decodePreview(file, 2048)?.asImageBitmap() }
         }
-        if (selected.id != subject.id) return
-        if (decoded != null) rememberStill(subject.id, decoded)
-        imageProgress = null
     }
 
     val liveUrl = if (item.kind == PhotoKind.Live && liveFor == item.id) liveVideo else null
@@ -285,12 +295,6 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
         player.clearMediaItems()
         frameTarget.orientKey = Int.MIN_VALUE
         val subject = item
-        val index = model.photoIndex(subject.id)
-        launch { model.loadThumb(subject.id) }
-        if (index >= 0) {
-            model.photos.getOrNull(index - 1)?.let { launch { model.loadThumb(it.id) } }
-            model.photos.getOrNull(index + 1)?.let { launch { model.loadThumb(it.id) } }
-        }
         try {
             when (subject.kind) {
                 PhotoKind.Image -> {
@@ -354,8 +358,8 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
         }
     }
 
-    LaunchedEffect(currentId, zoom > 1.5f, stillFor) {
-        if (zoom <= 1.5f || stillFor != currentId || !item.hasImage) return@LaunchedEffect
+    LaunchedEffect(currentId, zoom > 1.5f, currentId in stills) {
+        if (zoom <= 1.5f || !item.hasImage) return@LaunchedEffect
         val image = stills[currentId] ?: return@LaunchedEffect
         val limit = if (Runtime.getRuntime().maxMemory() >= 384L * 1024 * 1024) 4096 else 2560
         if (max(image.width, image.height) >= min(limit, max(item.width, item.height))) return@LaunchedEffect
@@ -364,7 +368,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
             val file = model.file(item, MediaRole.Image) {}
             val larger = withContext(Dispatchers.IO) { decodePreview(file, limit)?.asImageBitmap() }
             if (larger != null && larger.width > image.width && selected.id == currentId) {
-                rememberStill(currentId, larger)
+                stills[currentId] = larger
             }
         } catch (error: CancellationException) {
             throw error
@@ -921,10 +925,9 @@ private class PagerTurn {
 
     // 一次滑动以手势开始时的相邻资源为准，期间有上传插入也不改变翻页目标。
     fun captureNeighbors(model: AppModel, id: String) {
-        val index = model.photoIndex(id)
-        if (index < 0) return
-        previous = model.photos.getOrNull(index - 1)
-        next = model.photos.getOrNull(index + 1)
+        val (left, right) = model.photos.neighborsOf(model.photoIndex(id))
+        previous = left
+        next = right
     }
 
     fun neighbor(direction: Int): CloudPhoto? = if (direction < 0) previous else next

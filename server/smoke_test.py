@@ -330,6 +330,13 @@ def check_pagination(client, yunce) -> None:
             break
         params["before"] = page["next_before"]
     assert seen == [f"page-{i:04d}" for i in reversed(range(211))]
+    # 总览批量删除整个已加载页后，即使游标对应的记录也被删掉，下一页仍应连续。
+    first = client.get("/v1/photos", params={"kind": "video", "limit": 40}).json()
+    for item in first["items"]:
+        assert client.delete(f"/v1/photos/{item['id']}").status_code == 204
+    more = client.get("/v1/photos", params={"kind": "video", "limit": 40, "before": first["next_before"]}).json()
+    assert [item["id"] for item in more["items"]] == seen[40:80]
+    assert more["total"] == first["total"] - 40 and more["live_count"] == first["live_count"]
     with yunce.db_lock, yunce.db():
         yunce.db().execute("DELETE FROM photos WHERE id LIKE 'page-%'")
     assert client.get("/v1/photos").json() == before

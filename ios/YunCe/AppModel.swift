@@ -5,6 +5,32 @@ import Network
 import Photos
 import SwiftUI
 
+struct DeviceMedia: Identifiable, Hashable, Sendable {
+    let id: String
+    let video: Bool
+
+    static func read() -> [DeviceMedia] {
+        let options = PHFetchOptions()
+        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+        options.predicate = NSPredicate(
+            format: "mediaType == %d OR mediaType == %d",
+            PHAssetMediaType.image.rawValue,
+            PHAssetMediaType.video.rawValue
+        )
+        let result = PHAsset.fetchAssets(with: options)
+        var found: [DeviceMedia] = []
+        found.reserveCapacity(result.count)
+        result.enumerateObjects { asset, _, stop in
+            if Task.isCancelled {
+                stop.pointee = true
+                return
+            }
+            found.append(DeviceMedia(id: asset.localIdentifier, video: asset.mediaType == .video))
+        }
+        return found
+    }
+}
+
 @MainActor
 @Observable
 final class ThumbnailStore {
@@ -87,6 +113,22 @@ final class ThumbnailStore {
 
 @MainActor
 @Observable
+final class LibraryBatch {
+    enum Action: String { case download = "下载", delete = "删除" }
+    let action: Action
+    let count: Int
+    var current = 0
+    var progress = 0.0
+    var stopping = false
+
+    init(_ action: Action, count: Int) {
+        self.action = action
+        self.count = count
+    }
+}
+
+@MainActor
+@Observable
 final class AppModel {
     enum Phase {
         case booting
@@ -147,6 +189,7 @@ final class AppModel {
     var isLoadingMore = false
     var nextBefore: String?
     var banner: String?
+    private(set) var libraryBatch: LibraryBatch?
     private(set) var uploads: ArraySlice<UploadJob> = []
     private(set) var failedCount = 0
     @ObservationIgnored private var jobs: [UUID: UploadJob] = [:]
@@ -154,7 +197,10 @@ final class AppModel {
     private var enqueueEpoch = 0
     var logs: [UploadLogLine] = []
     var submittingLogs = false
-    var libraryLimited = false
+    private(set) var libraryAccess = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+    private(set) var libraryRevision = 0
+    private(set) var preloadLibrary: Bool
+    @ObservationIgnored private var libraryRead: Task<[DeviceMedia], Never>?
     var uploadConcurrency: Int
     let thumbnails = ThumbnailStore()
 
@@ -195,12 +241,14 @@ final class AppModel {
     private enum Keys {
         static let server = "yunce.serverURL"
         static let concurrency = "yunce.uploadConcurrency"
+        static let preloadLibrary = "yunce.preloadLibrary"
         static let pausedServer = "yunce.pausedUploadServer"
     }
 
     init() {
         let stored = UserDefaults.standard
         let server = stored.string(forKey: Keys.server) ?? ""
+        preloadLibrary = stored.bool(forKey: Keys.preloadLibrary)
         serverURL = server
         let savedConcurrency = stored.integer(forKey: Keys.concurrency)
         uploadConcurrency = savedConcurrency == 0 ? 1 : min(max(savedConcurrency, 1), 4)
@@ -226,8 +274,6 @@ final class AppModel {
     }
 
     private func restoreUploads() async {
-        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-        libraryLimited = status == .limited
         guard ServerURL.normalize(serverURL) != nil else {
             phase = .connect
             return
@@ -292,6 +338,7 @@ final class AppModel {
     }
 
     func noteForeground() {
+        refreshLibraryAccess()
         if restoreAfterUnlock, UIApplication.shared.isProtectedDataAvailable { dataAvailable() }
         let paused = backgroundGate.takeYield()
         announcedBackground = false
@@ -374,6 +421,7 @@ final class AppModel {
         liveCount = 0
         nextBefore = nil
         phase = .connect
+        refreshLibraryAccess()
         queue = []
         enqueueEpoch += 1
         jobs.removeAll()
@@ -389,7 +437,9 @@ final class AppModel {
     }
 
     func reload() async {
+        guard libraryBatch == nil else { return }
         generation += 1
+        isLoadingMore = false
         let current = generation
         thumbnails.retryFailed()
         if photos.isEmpty { isLoading = true }
@@ -397,32 +447,61 @@ final class AppModel {
         await fetch(reset: true, generation: current)
     }
 
-    func loadMore() async {
-        guard !isLoading, !isLoadingMore, nextBefore != nil else { return }
+    func loadMore(silently: Bool = false) async {
+        guard libraryBatch == nil, !isLoading, !isLoadingMore, nextBefore != nil else { return }
         let current = generation
         isLoadingMore = true
-        defer { isLoadingMore = false }
-        await fetch(reset: false, generation: current)
+        defer { if current == generation { isLoadingMore = false } }
+        await fetch(reset: false, generation: current, silently: silently)
     }
 
     func setFilter(_ newFilter: LibraryFilter) async {
-        guard newFilter != filter else { return }
+        guard libraryBatch == nil, newFilter != filter else { return }
         filter = newFilter
         resetPhotos()
         nextBefore = nil
         await reload()
     }
 
+    var canReadLibrary: Bool { libraryAccess == .authorized || libraryAccess == .limited }
+
     func ensureLibraryAccess() async -> Bool {
-        let current = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-        let status: PHAuthorizationStatus
-        if current == .notDetermined {
-            status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
-        } else {
-            status = current
+        if PHPhotoLibrary.authorizationStatus(for: .readWrite) == .notDetermined {
+            _ = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
         }
-        libraryLimited = status == .limited
-        return status == .authorized || status == .limited
+        if libraryAccess != PHPhotoLibrary.authorizationStatus(for: .readWrite) { refreshLibraryAccess() }
+        return canReadLibrary
+    }
+
+    func setPreloadLibrary(_ enabled: Bool) {
+        preloadLibrary = enabled
+        defaults.set(enabled, forKey: Keys.preloadLibrary)
+        refreshLibraryAccess()
+    }
+
+    func refreshLibraryAccess() {
+        libraryAccess = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        libraryRead?.cancel()
+        libraryRead = nil
+        libraryRevision += 1
+        prepareDeviceLibrary()
+    }
+
+    // 预读只保留本机标识和类型，选择页可以直接复用尚未结束的查询。
+    func prepareDeviceLibrary() {
+        guard phase == .library, preloadLibrary, canReadLibrary, libraryRead == nil else { return }
+        libraryRead = Task.detached(priority: .utility) { DeviceMedia.read() }
+    }
+
+    func deviceMedia() async -> [DeviceMedia] {
+        guard canReadLibrary else { return [] }
+        if let libraryRead { return await libraryRead.value }
+        let read = Task.detached(priority: .userInitiated) { DeviceMedia.read() }
+        return await withTaskCancellationHandler {
+            await read.value
+        } onCancel: {
+            read.cancel()
+        }
     }
 
     func loadThumb(_ id: String) async {
@@ -648,7 +727,7 @@ final class AppModel {
         return try await task.value
     }
 
-    func saveToLibrary(_ photo: CloudPhoto, progress: @escaping (Double) -> Void) async throws -> PhotoArchive.Saved {
+    func saveToLibrary(_ photo: CloudPhoto, refresh: Bool = true, progress: @escaping (Double) -> Void) async throws -> PhotoArchive.Saved {
         var image: URL?
         var video: URL?
         if photo.kind != .video {
@@ -658,7 +737,69 @@ final class AppModel {
             video = try await file(photo, role: .video) { progress(photo.kind == .live ? 0.45 + $0 * 0.5 : $0 * 0.95) }
         }
         progress(0.95)
-        return try await PhotoArchive.save(photo, image: image, video: video)
+        let result = try await PhotoArchive.save(photo, image: image, video: video)
+        if refresh { refreshLibraryAccess() }
+        return result
+    }
+
+    func processSelection(
+        _ items: [CloudPhoto], action: LibraryBatch.Action, didFinish: (String) -> Void
+    ) async -> String? {
+        guard libraryBatch == nil, !items.isEmpty, phase == .library else { return nil }
+        guard items.allSatisfy({ byPhoto[$0.id] != nil }) else { return "相册已更新，请重新确认所选项目。" }
+        let batch = LibraryBatch(action, count: items.count)
+        libraryBatch = batch
+        defer { libraryBatch = nil }
+        // 让批处理开始前的刷新、分页结果失效，避免已删除的项目被旧响应重新插回列表。
+        generation += 1
+        let revision = generation
+        isLoading = false
+        isLoadingMore = false
+        if action == .download, !(await ensureLibraryAccess()) {
+            return "没有保存权限。请在系统设置中允许云册访问照片。"
+        }
+        var finished = 0
+        var failed = 0
+        var separate = 0
+        var firstError: String?
+        for (index, item) in items.enumerated() {
+            guard !Task.isCancelled, !batch.stopping, generation == revision else { break }
+            batch.current = index + 1
+            batch.progress = 0
+            do {
+                switch action {
+                case .download:
+                    let saved = try await saveToLibrary(item, refresh: false) { fraction in
+                        if batch.current == index + 1 { batch.progress = fraction }
+                    }
+                    if case .separate = saved { separate += 1 }
+                case .delete:
+                    try await delete(item)
+                }
+                finished += 1
+                didFinish(item.id)
+            } catch is CancellationError {
+                break
+            } catch {
+                failed += 1
+                if firstError == nil { firstError = error.localizedDescription }
+                if action == .download && !canReadLibrary { break }
+            }
+            batch.progress = 1
+        }
+        guard revision == generation else { return nil }
+        if action == .download && finished > 0 { refreshLibraryAccess() }
+        if action == .delete && photos.isEmpty && nextBefore != nil {
+            // 删光已加载的项目后，列表底部触发分页的视图已不存在。
+            await fetch(reset: true, generation: revision)
+        }
+        let remaining = items.count - finished - failed
+        var summary = action == .download ? "已保存到相册 \(finished) 项。" : "已从云册删除 \(finished) 项。"
+        if separate > 0 { summary += "\n其中 \(separate) 张实况图已分开保存为照片和视频。" }
+        if failed > 0 { summary += "\n\(failed) 项失败，仍保留选中。" }
+        if remaining > 0 { summary += "\n已停止，\(remaining) 项未处理。" }
+        if let firstError { summary += "\n\(firstError)" }
+        return summary
     }
 
     func cacheSizeText() async -> String {
@@ -671,9 +812,9 @@ final class AppModel {
         banner = "已清除本机缓存，云端照片还在"
     }
 
-    private func fetch(reset: Bool, generation: Int) async {
+    private func fetch(reset: Bool, generation: Int, silently: Bool = false) async {
         guard let context = sessionContext() else {
-            banner = APIError.badURL.errorDescription
+            if !silently { banner = APIError.badURL.errorDescription }
             return
         }
         do {
@@ -691,13 +832,10 @@ final class AppModel {
             nextBefore = page.nextBefore
             total = page.total
             liveCount = page.liveCount
-        } catch let error as APIError {
-            guard generation == self.generation else { return }
-            banner = error.localizedDescription
         } catch is CancellationError {
             return
         } catch {
-            guard generation == self.generation else { return }
+            guard !silently, generation == self.generation else { return }
             banner = error.localizedDescription
         }
     }
