@@ -23,11 +23,13 @@ import threading
 import time
 import uuid
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
 from copy import copy
 from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
+from weakref import WeakValueDictionary
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from starlette.requests import ClientDisconnect
@@ -38,7 +40,8 @@ from pydantic import BaseModel
 
 log = logging.getLogger("yunce")
 db_lock = threading.Lock()
-upload_lock = threading.Lock()
+_upload_locks = WeakValueDictionary()
+_upload_locks_guard = threading.Lock()
 upload_busy: set[tuple[str, str]] = set()
 conn: sqlite3.Connection | None = None
 finishing: set[str] = set()
@@ -432,11 +435,11 @@ def ensure_local_user() -> None:
         db().commit()
 
 
-async def spool(upload: UploadFile | None, dest: Path, hasher, label: str) -> int:
+def spool(upload: UploadFile | None, dest: Path, hasher, label: str) -> int:
     if upload is None:
         return 0
 
-    def transfer() -> int:
+    try:
         size = 0
         with dest.open("wb") as handle:
             while chunk := upload.file.read(1024 * 1024):
@@ -449,11 +452,8 @@ async def spool(upload: UploadFile | None, dest: Path, hasher, label: str) -> in
         if size == 0:
             dest.unlink(missing_ok=True)
         return size
-
-    try:
-        return await asyncio.to_thread(transfer)
     finally:
-        await upload.close()
+        upload.file.close()
 
 
 def usable_ipv4(ip: str) -> bool:
@@ -641,15 +641,18 @@ async def lifespan(_app: FastAPI):
         sys.stdout.reconfigure(encoding="utf-8")
     except (AttributeError, OSError):
         pass
-    with configure_logging():
+    # 每个 PUT 在接收期间占用一个写线程。独立线程池按需创建线程，低核电脑也能接收 10 路。
+    with configure_logging(), ThreadPoolExecutor(max_workers=32, thread_name_prefix="yunce-upload") as writers:
         init_db()
         print_banner()
+        _app.state.upload_writers = writers
         maintenance = asyncio.create_task(maintain_uploads())
         try:
             yield
         finally:
             maintenance.cancel()
             await asyncio.gather(maintenance, return_exceptions=True)
+            del _app.state.upload_writers
             close_db()
 
 
@@ -844,10 +847,26 @@ def upload_root() -> Path:
     return root
 
 
+def upload_lock(upload_id: str):
+    # 只在查找锁时串行，文件操作只互斥同一个会话。最后一个使用者退出后自动回收。
+    with _upload_locks_guard:
+        lock = _upload_locks.get(upload_id)
+        if lock is None:
+            lock = threading.Lock()
+            _upload_locks[upload_id] = lock
+        return lock
+
+
+def upload_active(upload_id: str) -> bool:
+    # 调用方持有本会话的锁。其他会话可能同时增删记录，不能遍历整个集合。
+    return upload_id in finishing or any((upload_id, role) in upload_busy for role in UPLOAD_ROLES)
+
+
 def check_upload_id(value: str) -> str:
     if not UPLOAD_ID.fullmatch(value or ""):
         raise HTTPException(400, "上传编号不正确")
-    return value
+    # Windows 下同名目录的大小写变体必须共用同一把锁和写入状态。
+    return os.path.normcase(value)
 
 
 def read_upload_meta(folder: Path) -> dict:
@@ -906,8 +925,8 @@ class UploadSealed(Exception):
 
 
 def sync_file(path: Path) -> None:
-    # 只读句柄在 Windows 上不能 fsync，会报 Bad file descriptor。
-    fd = os.open(path, os.O_RDWR)
+    # Windows 需要可写句柄执行 fsync，且必须用二进制模式保留原片末尾的 0x1A。
+    fd = os.open(path, os.O_RDWR | getattr(os, "O_BINARY", 0))
     try:
         os.fsync(fd)
     finally:
@@ -921,8 +940,9 @@ def sweep_uploads() -> None:
         if not UPLOAD_ID.fullmatch(folder.name) or folder.is_symlink() or not folder.is_dir():
             continue
         try:
-            with upload_lock:
-                if folder.name in finishing or any(key[0] == folder.name for key in upload_busy):
+            upload_id = check_upload_id(folder.name)
+            with upload_lock(upload_id):
+                if upload_active(upload_id):
                     continue
                 if (folder / "meta.json").stat().st_mtime >= cutoff:
                     continue
@@ -960,7 +980,7 @@ def truncate_part(folder: Path, role: str, size: int) -> None:
 
 
 def noted_length(folder: Path, meta: dict, upload_id: str, role: str) -> int:
-    if (upload_id, role) in upload_busy:
+    if upload_id in finishing or (upload_id, role) in upload_busy:
         return int(meta.get("received", {}).get(role, 0))
     return align_part(folder, meta, role)
 
@@ -976,7 +996,7 @@ def open_upload(body: UploadOpen):
     if digest is not None and not re.fullmatch("[0-9a-f]{64}", digest):
         raise HTTPException(400, "指纹不正确")
     folder = upload_root() / upload_id
-    with upload_lock:
+    with upload_lock(upload_id):
         if upload_id in finishing:
             raise HTTPException(503, "正在保存，请稍后再试")
         if (folder / "meta.json").exists():
@@ -994,7 +1014,7 @@ def open_upload(body: UploadOpen):
             meta = {"sha256": digest, "expected": sizes, "received": {role: 0 for role in UPLOAD_ROLES}}
             write_upload_meta(folder, meta)
             received = {role: 0 for role in UPLOAD_ROLES}
-    return {"id": upload_id, "image": received["image"], "video": received["video"], "thumbnail": received["thumbnail"]}
+    return {"id": body.id, "image": received["image"], "video": received["video"], "thumbnail": received["thumbnail"]}
 
 
 class UploadBuffer:
@@ -1091,53 +1111,56 @@ async def append_upload(upload_id: str, role: str, request: Request):
     if length > MAX_BYTES or total > MAX_BYTES:
         raise HTTPException(413, "文件太大")
 
-    folder = upload_root() / upload_id
     key = (upload_id, role)
     short = upload_id[:8]
     started = time.perf_counter()
     log.info("上传 %s %s 到达，要从 %s 收 %s 字节", short, role, start, length)
-    lock_started = time.perf_counter()
-    with upload_lock:
-        if not (folder / "meta.json").exists():
-            raise HTTPException(404, "上传会话不存在")
-        meta = read_upload_meta(folder)
-        expected = int(meta["expected"][role])
-        if total != expected:
-            raise HTTPException(409, "总长度和会话不一致")
-        have = noted_length(folder, meta, upload_id, role)
-        if start + length <= have:
-            return {"received": have}
-        if start != have or upload_id in finishing or key in upload_busy:
-            return offset_conflict(have)
-        upload_busy.add(key)
-        committed = have
-    lock_wait = time.perf_counter() - lock_started
-    if lock_wait >= 0.2:
-        log.info("上传 %s %s 等锁 %.1f 秒", short, role, lock_wait)
-
-    part = upload_part(folder, role)
-    got = 0
-    written = 0
+    got = written = committed = 0
     accepted = False
     buffer = UploadBuffer()
+    loop = asyncio.get_running_loop()
+    ready = loop.create_future()
 
-    def checkpoint(*, verify_size: bool = False) -> None:
-        nonlocal committed
-        size = have + written
-        with upload_lock:
-            fresh = read_upload_meta(folder)
-            if fresh.get("sealed"):
-                raise UploadSealed()
-            if verify_size and part.stat().st_size != size:
-                raise HTTPException(500, "写入这一段失败")
-            if committed != size:
-                commit_received(folder, fresh, role, size)
-                committed = size
+    def spool():
+        # 从核对断点到回滚、释放占用都由同一个写线程负责。事件循环不用等锁或读写磁盘。
+        nonlocal written, committed
+        folder = upload_root() / upload_id
+        part = upload_part(folder, role)
+        lock = upload_lock(upload_id)
+        with lock:
+            if not (folder / "meta.json").exists():
+                raise HTTPException(404, "上传会话不存在")
+            meta = read_upload_meta(folder)
+            if total != int(meta["expected"][role]):
+                raise HTTPException(409, "总长度和会话不一致")
+            have = noted_length(folder, meta, upload_id, role)
+            if start + length <= have:
+                return {"received": have}
+            if start != have or upload_id in finishing or key in upload_busy:
+                return offset_conflict(have)
+            committed = have
+            upload_busy.add(key)
 
-    def spool() -> None:
-        nonlocal written
+        def checkpoint(*, verify_size: bool = False) -> None:
+            nonlocal committed
+            size = have + written
+            with lock:
+                fresh = read_upload_meta(folder)
+                if fresh.get("sealed"):
+                    raise UploadSealed()
+                if verify_size and part.stat().st_size != size:
+                    raise HTTPException(500, "写入这一段失败")
+                if committed != size:
+                    commit_received(folder, fresh, role, size)
+                    committed = size
+
+        verified = False
         try:
+            lock_wait = time.perf_counter() - started
+            if lock_wait >= 0.2:
+                log.info("上传 %s %s 等待写线程和核对断点 %.1f 秒", short, role, lock_wait)
             with part.open("ab") as output:
+                loop.call_soon_threadsafe(ready.set_result, None)
                 while (block := buffer.take()) is not None:
                     output.write(block)
                     written += len(block)
@@ -1147,11 +1170,17 @@ async def append_upload(upload_id: str, role: str, request: Request):
             # 文件关闭后在写线程核对长度、更新断点，避免磁盘操作阻塞其他连接。
             if accepted and written == got:
                 checkpoint(verify_size=True)
+                verified = True
         finally:
-            # 写盘出错也要唤醒正在等缓冲空间的接收端。
-            buffer.close(discard=True)
+            try:
+                if not verified:
+                    truncate_part(folder, role, committed)
+            finally:
+                with lock:
+                    upload_busy.discard(key)
+                buffer.close(discard=True)
 
-    spool_task = asyncio.create_task(asyncio.to_thread(spool))
+    spool_task = loop.run_in_executor(getattr(app.state, "upload_writers", None), spool)
 
     last_byte_at = time.perf_counter()
 
@@ -1168,7 +1197,9 @@ async def append_upload(upload_id: str, role: str, request: Request):
                 waited += now - buffer.wait_started
             status = ""
             if read == previous:
-                if buffer.wait_started:
+                if not ready.done():
+                    why = "等待写线程和核对断点"
+                elif buffer.wait_started:
                     why = "等待写盘腾出缓冲空间"
                 elif read >= length and written < read:
                     why = "正文已收完，还在写盘"
@@ -1186,6 +1217,10 @@ async def append_upload(upload_id: str, role: str, request: Request):
 
     beat_task = asyncio.create_task(beat())
     try:
+        # 同一段重发、偏移冲突或会话异常会直接返回，不读取请求体。
+        await asyncio.wait((ready, spool_task), return_when=asyncio.FIRST_COMPLETED)
+        if spool_task.done():
+            return spool_task.result()
         # 只给等待下一批数据计时，持续有数据的大文件不受总时长限制。
         stream = request.stream()
         timed_out = False
@@ -1221,8 +1256,6 @@ async def append_upload(upload_id: str, role: str, request: Request):
             time.perf_counter() - network_at,
         )
         if not accepted or written != got:
-            with upload_lock:
-                truncate_part(folder, role, committed)
             log.info("上传 %s %s 没收全，停在 %s", short, role, committed)
             return partial_received(committed)
         final = committed
@@ -1246,8 +1279,6 @@ async def append_upload(upload_id: str, role: str, request: Request):
         except Exception:
             # 保留触发清理的原始异常。
             pass
-        with upload_lock:
-            truncate_part(folder, role, committed)
         if isinstance(exc, UploadSealed):
             log.info("上传 %s %s 会话已经封上，停在已写 %s / %s", short, role, written, length)
             return offset_conflict(committed)
@@ -1258,8 +1289,6 @@ async def append_upload(upload_id: str, role: str, request: Request):
         raise
     finally:
         beat_task.cancel()
-        with upload_lock:
-            upload_busy.discard(key)
         await asyncio.gather(beat_task, return_exceptions=True)
 
 
@@ -1387,8 +1416,8 @@ def finish_upload(upload_id: str, body: UploadFinish, response: Response):
         raise HTTPException(400, "时长不正确")
     parse_taken_at(body.taken_at)
     parse_coordinates(body.latitude, body.longitude)
-    with upload_lock:
-        if upload_id in finishing or any(key[0] == upload_id for key in upload_busy):
+    with upload_lock(upload_id):
+        if upload_active(upload_id):
             raise HTTPException(409, "仍在处理该上传")
         if not (folder / "meta.json").exists():
             raise HTTPException(404, "上传会话不存在")
@@ -1425,12 +1454,13 @@ def finish_upload(upload_id: str, body: UploadFinish, response: Response):
             if received[role]:
                 stage_part(upload_part(folder, role), dest)
         result, published = publish(body, paths, digest, response)
-        shutil.rmtree(folder, ignore_errors=True)
+        with upload_lock(upload_id):
+            shutil.rmtree(folder, ignore_errors=True)
         return result
     finally:
         if not published:
             shutil.rmtree(photo_dir, ignore_errors=True)
-        with upload_lock:
+        with upload_lock(upload_id):
             finishing.discard(upload_id)
 
 
@@ -1438,15 +1468,15 @@ def finish_upload(upload_id: str, body: UploadFinish, response: Response):
 def cancel_upload(upload_id: str):
     upload_id = check_upload_id(upload_id)
     folder = upload_root() / upload_id
-    with upload_lock:
-        if upload_id in finishing or any(key[0] == upload_id for key in upload_busy):
+    with upload_lock(upload_id):
+        if upload_active(upload_id):
             raise HTTPException(409, "文件仍在写入")
         shutil.rmtree(folder, ignore_errors=True)
     return Response(status_code=204)
 
 
 @app.post("/v1/photos", response_model=PhotoOut)
-async def create_photo(
+def create_photo(
     response: Response,
     kind: str = Form(...),
     width: int = Form(0),
@@ -1487,12 +1517,12 @@ async def create_photo(
         hasher.update(kind.encode())
         hasher.update(b"\0")
         image_path = photo_dir / f"image.{extension(image_name, 'jpg')}"
-        image_size = await spool(image, image_path, hasher, "静图")
+        image_size = spool(image, image_path, hasher, "静图")
         hasher.update(b"\0")
         video_path = photo_dir / f"video.{extension(video_name, 'mov')}"
-        video_size = await spool(video, video_path, hasher, "视频")
+        video_size = spool(video, video_path, hasher, "视频")
         thumb_path = photo_dir / "thumb.jpg"
-        await spool(thumbnail, thumb_path, None, "预览")
+        spool(thumbnail, thumb_path, None, "预览")
 
         if kind == "live" and (image_size == 0 or video_size == 0):
             raise HTTPException(400, "实况图需要同时上传静图和配套视频")

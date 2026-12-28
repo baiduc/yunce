@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Intent
 import android.net.Uri
 import android.util.Log
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -55,7 +56,6 @@ private val serverKey = stringPreferencesKey("serverURL")
 private val concurrencyKey = intPreferencesKey("uploadConcurrency")
 private val preloadLibraryKey = booleanPreferencesKey("preloadLibrary")
 private val pausedServerKey = stringPreferencesKey("pausedUploadServer")
-private const val MAX_CONFIRMATION_BACKLOG = 4
 
 enum class Phase { Booting, Connect, Library }
 
@@ -66,6 +66,22 @@ class ThumbnailStore {
     private val failed = mutableSetOf<String>()
     private var bytes = 0L
     private var epoch = 0
+
+    /** 在删除导出目录前复用手机上的小图，沿用现有的内存上限和解码逻辑。 */
+    suspend fun retainUploadedPreview(photo: CloudPhoto, bundle: ExportBundle) {
+        if (photo.deduped || photo.id in images) return
+        val source = bundle.thumbnail?.takeUnless { photo.hasThumbnail == false }
+            ?: bundle.image?.takeIf { photo.hasImage } ?: return
+        val version = epoch
+        val image = withContext(Dispatchers.IO) {
+            try {
+                if (source.length() in 1L..300L * 1024) decodePreview(source, 320)?.asImageBitmap() else null
+            } catch (_: Exception) {
+                null // 保留总览从服务器获取预览的正常路径。
+            }
+        } ?: return
+        if (version == epoch && photo.id !in images) remember(photo.id, image)
+    }
 
     suspend fun load(photo: CloudPhoto, fetch: suspend (MediaRole) -> File) {
         val id = photo.id
@@ -162,7 +178,9 @@ class AppModel(private val app: Application) {
         private set
     var preloadLibrary by mutableStateOf(false)
         private set
-    var uploadConcurrency by mutableIntStateOf(1)
+    var uploadConcurrency by mutableIntStateOf(UploadParallelism.DEFAULT)
+        private set
+    private val parallelism = UploadParallelism()
     var uploadsPaused by mutableStateOf(false)
         private set
     var waiting by mutableIntStateOf(0)
@@ -170,9 +188,10 @@ class AppModel(private val app: Application) {
     var failedUploads by mutableIntStateOf(0)
         private set
     private val sending = androidx.compose.runtime.mutableStateListOf<String>()
-    private val confirming = androidx.compose.runtime.mutableStateListOf<String>()
+    private val confirming = androidx.compose.runtime.mutableStateMapOf<String, Unit>()
     private val resumeWaiters = linkedMapOf<String, CompletableDeferred<Unit>>()
-    private val paces = androidx.compose.runtime.mutableStateMapOf<String, UploadPace>()
+    // 字节进度只更新对应任务的状态，避免每次回调都让整个队列重组。
+    private val paces = androidx.compose.runtime.mutableStateMapOf<String, MutableState<UploadPace>>()
     private val titles = androidx.compose.runtime.mutableStateMapOf<String, String>()
     private val emptyPace = UploadPace()
 
@@ -257,8 +276,7 @@ class AppModel(private val app: Application) {
         scope.launch {
             val prefs = app.yunceStore.data.first()
             serverURL = prefs[serverKey] ?: ""
-            val saved = prefs[concurrencyKey] ?: 0
-            uploadConcurrency = if (saved == 0) 1 else saved.coerceIn(1, 4)
+            uploadConcurrency = UploadParallelism.restored(prefs[concurrencyKey])
             preloadLibrary = prefs[preloadLibraryKey] ?: false
             val base = sessionUrl()
             if (base == null) {
@@ -421,7 +439,7 @@ class AppModel(private val app: Application) {
 
     fun failedCount(): Int = failedUploads
 
-    fun pace(id: String): UploadPace = paces[id] ?: emptyPace
+    fun pace(id: String): UploadPace = paces[id]?.value ?: emptyPace
 
     fun displayTitle(job: UploadJob): String = titles[job.id] ?: job.title
 
@@ -450,9 +468,10 @@ class AppModel(private val app: Application) {
     }
 
     fun changeUploadConcurrency(value: Int) {
-        val next = value.coerceIn(1, 4)
+        val next = value.coerceIn(1, UploadParallelism.MAXIMUM)
         if (next == uploadConcurrency) return
         uploadConcurrency = next
+        parallelism.reset()
         scope.launch { app.yunceStore.edit { it[concurrencyKey] = next } }
         log("同时上传改为 $next 路")
         ensureDrain()
@@ -525,7 +544,8 @@ class AppModel(private val app: Application) {
     }
 
     private fun putPace(id: String, next: UploadPace) {
-        if (paces[id] != next) paces[id] = next
+        val current = paces[id]
+        if (current == null) paces[id] = mutableStateOf(next) else current.value = next
     }
 
     private val runningIndex = HashMap<String, Int>()
@@ -804,7 +824,9 @@ class AppModel(private val app: Application) {
 
     private fun fillSlots() {
         if (phase != Phase.Library) return
-        while (!uploadsPaused && !serviceTimedOut && sending.size < uploadConcurrency) {
+        if (queue.isEmpty() && inflight.isEmpty()) parallelism.reset()
+        // 仅发送中的任务占名额。已交给服务器确认的任务仍在 inflight 中，不能计入传输上限。
+        while (!uploadsPaused && !serviceTimedOut && sending.size < parallelism.limit(uploadConcurrency)) {
             // 优先让需要补传的现有任务继续，沿用其会话和重试次数。
             val resumeId = resumeWaiters.keys.firstOrNull()
             if (resumeId != null) {
@@ -813,9 +835,7 @@ class AppModel(private val app: Application) {
                 resumeWaiters.remove(resumeId)?.complete(Unit)
                 continue
             }
-            // 确认不占发送名额，但服务器保存很慢时不能无限积压临时文件。
-            if (queue.isEmpty() || inflight.size >= uploadConcurrency + MAX_CONFIRMATION_BACKLOG) break
-            val id = queue.removeFirst()
+            val id = queue.removeFirstOrNull() ?: break
             val job = jobById(id) ?: continue
             if (job.error == null && id !in inflight) launch(id)
         }
@@ -826,7 +846,7 @@ class AppModel(private val app: Application) {
     private suspend fun acquireUploadSlot(id: String, sent: Long, expected: Long) {
         if (id in sending) return
         val index = locate(id)
-        if (index < 0 || !confirming.remove(id)) throw CancellationException()
+        if (index < 0 || confirming.remove(id) == null) throw CancellationException()
         uploads[index] = uploads[index].copy(phase = "等待续传")
         putPace(id, UploadPace(bytesSent = sent, bytesExpected = expected, progress = sent.toDouble() / expected))
         val ready = CompletableDeferred<Unit>()
@@ -904,6 +924,13 @@ class AppModel(private val app: Application) {
             val photo = transfer(jobId, token, base, exported, digest, session)
             coroutineContext.ensureActive()
             if (!current(jobId, token) || phase != Phase.Library) return
+            // 批量上传历史照片时，不占用解码资源和缓存去准备首屏以外的项目。
+            if ((filter.kindQuery == null || filter.kindQuery == photo.kind.wire) &&
+                (photos.size < 40 || photoOrder.compare(photo, photos[39]) < 0)
+            ) {
+                thumbnails.retainUploadedPreview(photo, exported)
+                if (!current(jobId, token) || phase != Phase.Library) return
+            }
             if (photo.deduped) {
                 updateUpload(jobId, token, "已在云册", 1.0)
                 kotlinx.coroutines.yield()
@@ -1017,7 +1044,7 @@ class AppModel(private val app: Application) {
         if (runTokens[id] != token || id !in sending || id in networkWaiters) return
         val index = locate(id)
         if (index < 0 || uploads[index].error != null) return
-        val current = paces[id] ?: emptyPace
+        val current = pace(id)
         if (speedMarks[id] == null || sent < current.bytesSent) {
             speedMarks[id] = System.currentTimeMillis() to sent
         }
@@ -1060,10 +1087,12 @@ class AppModel(private val app: Application) {
             return
         }
         val now = System.currentTimeMillis()
+        var moving = 0
+        var stalled = 0
         for (id in sending.toList()) {
             val index = locate(id)
             if (index < 0 || uploads[index].phase != "正在上传") continue
-            val pace = paces[id] ?: emptyPace
+            val pace = pace(id)
             val sent = pace.bytesSent
             val mark = speedMarks[id]
             if (mark == null) {
@@ -1072,9 +1101,18 @@ class AppModel(private val app: Application) {
             }
             val elapsed = (now - mark.first) / 1000.0
             if (elapsed < 0.9) continue
+            if (sent > mark.second) moving++
+            else if (sent > 0 && sent < pace.bytesExpected) stalled++
             val rate = (sent - mark.second).coerceAtLeast(0) / elapsed
             putPace(id, pace.copy(speedBytes = rate, speedText = YunCeFormat.speed(rate)))
             speedMarks[id] = now to sent
+        }
+        if (queue.isEmpty() && resumeWaiters.isEmpty()) return
+        val previous = parallelism.limit(uploadConcurrency)
+        val next = parallelism.sample(uploadConcurrency, sending.size, moving, stalled)
+        if (next != previous) {
+            log(if (next < previous) "部分传输反复停顿，后续暂按 $next 路上传" else "传输已趋稳，恢复到 $next 路上传")
+            if (next > previous) fillSlots()
         }
     }
 
@@ -1082,13 +1120,14 @@ class AppModel(private val app: Application) {
         if (id in confirming) return
         val index = locate(id)
         if (index < 0 || !sending.remove(id)) throw CancellationException()
-        confirming.add(id)
         val job = uploads[index]
+        if (job.phase == "正在上传") parallelism.noteCompletion()
+        confirming[id] = Unit
         uploads[index] = job.copy(phase = "正在确认")
         log("${displayTitle(job)}：正在确认")
         putPace(
             id,
-            (paces[id] ?: emptyPace).copy(
+            pace(id).copy(
                 bytesSent = total,
                 bytesExpected = total,
                 progress = 1.0,
@@ -1112,6 +1151,7 @@ class AppModel(private val app: Application) {
     }
 
     private fun cancelInflight() {
+        parallelism.reset()
         val jobs = inflight.values.toList()
         inflight.clear()
         sending.clear()
@@ -1160,7 +1200,7 @@ class AppModel(private val app: Application) {
             log("${displayTitle(job)}：$phase")
         }
         val fraction = progress.coerceIn(0.0, 1.0)
-        val current = paces[id] ?: emptyPace
+        val current = pace(id)
         if (current.progress != fraction) putPace(id, current.copy(progress = fraction))
     }
 
@@ -1264,7 +1304,7 @@ class AppModel(private val app: Application) {
         val failed = job.copy(phase = "上传失败", error = message)
         uploads[index] = failed
         scope.launch { uploadStore.update(failed) }
-        putPace(id, (paces[id] ?: emptyPace).copy(speedText = "", speedBytes = 0.0))
+        putPace(id, pace(id).copy(speedText = "", speedBytes = 0.0))
         log("${displayTitle(job)}：失败，$message")
     }
 

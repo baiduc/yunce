@@ -200,6 +200,90 @@ def check_upload_buffer(client, yunce) -> None:
     assert client.delete(f"/v1/uploads/{session}").status_code == 204
 
 
+def check_parallel_uploads(client, yunce) -> None:
+    from starlette.requests import Request
+
+    slow, other = "parallel-slow", "parallel-fast"
+    spec = {"id": slow, "video": 3, "image": 3}
+    assert client.post("/v1/uploads", json=spec).is_success
+    assert client.post("/v1/uploads", json={"id": other, "video": 3}).is_success
+
+    async def send(session, role, entered=None, release=None):
+        async def receive():
+            if entered:
+                entered.set()
+                await release.wait()
+            return {"type": "http.request", "body": b"abc", "more_body": False}
+
+        request = Request({"type": "http", "headers": [(b"content-range", b"bytes 0-2/3")]}, receive=receive)
+        return await yunce.append_upload(session, role, request)
+
+    async def exercise():
+        # 一个会话卡在读取元数据时，另一个会话要能独立完成，事件循环也要能处理取消。
+        entered, release = threading.Event(), threading.Event()
+        original = yunce.read_upload_meta
+
+        def stalled_read(folder):
+            if folder.name == slow:
+                entered.set()
+                assert release.wait(5)
+            return original(folder)
+
+        with patch.object(yunce, "read_upload_meta", stalled_read):
+            task = asyncio.create_task(send(slow, "video"))
+            try:
+                assert await asyncio.to_thread(entered.wait, 3)
+                assert await asyncio.wait_for(send(other, "video"), 3) == {"received": 3}
+                task.cancel()
+                await asyncio.sleep(0)
+                assert not task.done()
+            finally:
+                release.set()
+            result, = await asyncio.gather(task, return_exceptions=True)
+            assert isinstance(result, asyncio.CancelledError)
+        assert (slow, "video") not in yunce.upload_busy
+        assert client.post("/v1/uploads", json=spec).json()["video"] == 0
+
+        # 同一实况图的静图和视频可以并行，但相同角色不能同时写入，不能在写入时删除或归档。
+        gate = asyncio.Event()
+        writing = [asyncio.Event(), asyncio.Event()]
+        tasks = [asyncio.create_task(send(slow, role, event, gate))
+                 for role, event in zip(("image", "video"), writing)]
+        try:
+            await asyncio.gather(*(event.wait() for event in writing))
+            duplicate = await send(slow, "video")
+            assert duplicate.status_code == 409 and json.loads(duplicate.body)["received"] == 0
+            assert client.delete(f"/v1/uploads/{slow}").status_code == 409
+            assert client.post(f"/v1/uploads/{slow}/complete", json={"kind": "live"}).status_code == 409
+        finally:
+            gate.set()
+        assert await asyncio.gather(*tasks) == [{"received": 3}] * 2
+
+        # 小型电脑默认线程池可能只有 5 个工作线程。十路发送要能同时开始收取正文。
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=5))
+        sessions = [f"ten-streams-{i}" for i in range(10)]
+        for session in sessions:
+            assert client.post("/v1/uploads", json={"id": session, "video": 3}).is_success
+        gate = asyncio.Event()
+        writing = [asyncio.Event() for _ in sessions]
+        tasks = [asyncio.create_task(send(session, "video", event, gate))
+                 for session, event in zip(sessions, writing)]
+        try:
+            await asyncio.wait_for(asyncio.gather(*(event.wait() for event in writing)), 4)
+            assert all((session, "video") in yunce.upload_busy for session in sessions)
+        finally:
+            gate.set()
+        assert await asyncio.gather(*tasks) == [{"received": 3}] * 10
+        for session in sessions:
+            assert client.delete(f"/v1/uploads/{session}").status_code == 204
+
+    asyncio.run(asyncio.wait_for(exercise(), 12))
+    offsets = client.post("/v1/uploads", json=spec).json()
+    assert offsets["video"] == offsets["image"] == 3
+    for session in (slow, other):
+        assert client.delete(f"/v1/uploads/{session}").status_code == 204
+
+
 def check_storage(client, yunce, root: Path) -> None:
     def send(session, role, data, start=0, total=None):
         length = total or len(data)
@@ -222,7 +306,8 @@ def check_storage(client, yunce, root: Path) -> None:
         })
 
     image = b"original" * 4096
-    video = bytes(range(256)) * 4200
+    # Windows 在文本读写模式下打开文件可能截掉末尾的 0x1A，归档和修复都要保留它。
+    video = bytes(range(256)) * 4200 + b"\x1a"
     thumb = b"RIFF0000WEBP-preview"
     parts = {"image": image, "video": video, "thumbnail": thumb}
     digest = yunce.content_digest("live", image, video)
@@ -516,6 +601,7 @@ def main() -> None:
             check_upload_resume(client, yunce)
             check_upload_logging(client, yunce)
             check_upload_buffer(client, yunce)
+            check_parallel_uploads(client, yunce)
             check_storage(client, yunce, Path(temp))
             check_pagination(client, yunce)
             blobs = Path(temp) / "blobs"

@@ -56,12 +56,12 @@ struct SettingsView: View {
                                 get: { model.uploadConcurrency },
                                 set: { model.setUploadConcurrency($0) }
                             ),
-                            in: 1...4
+                            in: UploadLimits.transfers
                         ) {
-                            Text("同时上传 \(model.uploadConcurrency) 路")
+                            Text("最多同时上传 \(model.uploadConcurrency) 路")
                                 .foregroundStyle(Theme.ink)
                         }
-                        Text("1 路最省电。路数多会同时读原文件，手机和 Wi-Fi 都会更忙。建议 2 路。")
+                        Text("默认 \(UploadLimits.defaultTransfers) 路，最多 \(UploadLimits.transfers.upperBound) 路。等待电脑确认的文件不占上传名额。部分传输反复停顿时会暂时降低并发，平稳后逐步恢复。")
                             .font(.footnote)
                             .foregroundStyle(Theme.muted)
                             .fixedSize(horizontal: false, vertical: true)

@@ -17,6 +17,8 @@ import com.yunce.photo.model.CloudPhoto
 import com.yunce.photo.model.ExportBundle
 import com.yunce.photo.model.PhotoKind
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import java.io.File
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
@@ -28,6 +30,10 @@ import kotlin.coroutines.coroutineContext
 import kotlin.math.roundToInt
 
 object PhotoArchive {
+    // 只约束会分配大块内存的本机图片处理，避免十份原片同时扫描或解码。
+    // 文件复制、网络发送和服务器确认都不持有这个许可。
+    private val imageProcessing = Semaphore(3)
+
     fun previewTitle(context: Context, uri: Uri): String {
         val name = displayName(context, uri)
         if (!name.isNullOrEmpty()) return name
@@ -78,7 +84,7 @@ object PhotoArchive {
                 videoName = name
                 videoType = mime.ifEmpty { "video/mp4" }
             } else {
-                val span = MotionPhoto.spanOf(original)
+                val span = imageProcessing.withPermit { MotionPhoto.spanOf(original) }
                 if (span != null) {
                     kind = PhotoKind.Live
                     progress("正在导出静图", 0.84)
@@ -147,7 +153,7 @@ object PhotoArchive {
             if (kind == PhotoKind.Video || originalSize >= 300 * 1024) {
                 progress("正在生成预览", 0.94)
                 val thumb = File(directory, "thumbnail.webp")
-                if (writeThumbnail(image, video, kind, thumb)) thumbnail = thumb
+                if (imageProcessing.withPermit { writeThumbnail(image, video, kind, thumb) }) thumbnail = thumb
             }
             progress("正在准备上传", 1.0)
             return ExportBundle(

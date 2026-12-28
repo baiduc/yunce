@@ -11,8 +11,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.AlertDialog
@@ -25,6 +24,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -43,9 +43,7 @@ import com.yunce.photo.model.YunCeFormat
 @Composable
 fun UploadQueueScreen(model: AppModel, onDismiss: () -> Unit) {
     val colors = palette()
-    val logState = rememberScrollState()
     var confirmCancel by remember { mutableStateOf(false) }
-    LaunchedEffect(model.logs.size) { logState.scrollTo(logState.maxValue) }
     if (confirmCancel) {
         AlertDialog(
             onDismissRequest = { confirmCancel = false },
@@ -97,7 +95,7 @@ fun UploadQueueScreen(model: AppModel, onDismiss: () -> Unit) {
                 }
             }
             items(model.uploads, key = { it.id }) { job -> TaskRow(model, job) }
-            item {
+            item(key = "upload-logs") {
                 Spacer(Modifier.height(22.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("日志", color = colors.live, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
@@ -108,29 +106,36 @@ fun UploadQueueScreen(model: AppModel, onDismiss: () -> Unit) {
                         TextButton(onClick = { model.clearLogs() }) { Text("清空", color = colors.muted) }
                     }
                 }
-                Column(
-                    Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 240.dp)
-                        .verticalScroll(logState)
-                        .background(colors.bg),
-                ) {
-                    if (model.logs.isEmpty()) {
-                        Text("上传时的步骤会记在这里。", color = colors.muted, fontSize = 12.sp)
-                    } else {
-                        model.logs.forEach { line ->
-                            Text(
-                                "${YunCeFormat.clock(line.time)}  ${line.message}",
-                                color = colors.ink.copy(alpha = 0.9f),
-                                fontSize = 12.sp,
-                                fontFamily = FontFamily.Monospace,
-                                modifier = Modifier.padding(vertical = 2.dp),
-                            )
-                        }
-                    }
-                }
+                UploadLogs(model)
                 Spacer(Modifier.height(24.dp))
             }
+        }
+    }
+}
+
+@Composable
+private fun UploadLogs(model: AppModel) {
+    val colors = palette()
+    val lines = model.logs.toList()
+    if (lines.isEmpty()) {
+        Text("上传时的步骤会记在这里。", color = colors.muted, fontSize = 12.sp)
+        return
+    }
+    val state = rememberLazyListState(initialFirstVisibleItemIndex = lines.lastIndex)
+    // 达到日志上限后行数不变，仍需跟随最新一条。
+    LaunchedEffect(lines.last().id) { state.scrollToItem(lines.lastIndex) }
+    LazyColumn(
+        state = state,
+        modifier = Modifier.fillMaxWidth().heightIn(max = 240.dp).background(colors.bg),
+    ) {
+        items(lines, key = { it.id }) { line ->
+            Text(
+                remember(line) { "${YunCeFormat.clock(line.time)}  ${line.message}" },
+                color = colors.ink.copy(alpha = 0.9f),
+                fontSize = 12.sp,
+                fontFamily = FontFamily.Monospace,
+                modifier = Modifier.padding(vertical = 2.dp),
+            )
         }
     }
 }
@@ -139,7 +144,6 @@ fun UploadQueueScreen(model: AppModel, onDismiss: () -> Unit) {
 private fun Summary(model: AppModel) {
     val colors = palette()
     val active = model.activeJob()
-    val pace = active?.let { model.pace(it.id) }
     val failed = model.failedCount()
     val confirming = model.confirmingCount()
     when {
@@ -148,11 +152,14 @@ private fun Summary(model: AppModel) {
             Text("全部继续后将核对断点，只上传剩余部分。", color = colors.muted, fontSize = 13.sp)
         }
         model.runningCount() > 1 -> {
+            val running = model.runningJobs()
+            val fallback = if (running.any { it.phase == "正在上传" }) "正在上传" else "正在读取原文件"
             Text("同时上传 ${model.runningCount()} 项", color = colors.ink, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
-            Text(combinedSpeed(model), color = colors.live, fontSize = 28.sp, fontWeight = FontWeight.SemiBold)
+            Text(uploadSpeed(model, running) ?: fallback, color = colors.live, fontSize = 28.sp, fontWeight = FontWeight.SemiBold)
             Text("每项的速度和进度在下面。", color = colors.muted, fontSize = 13.sp)
         }
-        active != null && pace != null -> {
+        active != null -> {
+            val pace = model.pace(active.id)
             Text(model.displayTitle(active), color = colors.ink, fontSize = 20.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
             Text(
                 pace.speedText.ifEmpty { active.phase },
@@ -216,13 +223,19 @@ private fun TaskRow(model: AppModel, job: UploadJob) {
     }
 }
 
-private fun combinedSpeed(model: AppModel): String {
-    val running = model.runningJobs()
-    val rate = running.sumOf { model.pace(it.id).speedBytes }
-    if (rate > 1) return YunCeFormat.speed(rate)
-    if (running.any { it.phase == "正在上传" && model.pace(it.id).speedText.isNotEmpty() }) return YunCeFormat.speed(rate)
-    if (running.any { it.phase == "正在上传" }) return "正在上传"
-    return "正在读取原文件"
+// 速度每秒更新一次，总览和多任务摘要无需跟随每个字节进度回调重组。
+@Composable
+internal fun uploadSpeed(model: AppModel, running: List<UploadJob>): String? {
+    if (running.isEmpty()) return null
+    val rate by remember(model, running) {
+        derivedStateOf {
+            val total = running.sumOf { model.pace(it.id).speedBytes }
+            total.takeIf {
+                total > 1 || running.any { job -> job.phase == "正在上传" && model.pace(job.id).speedText.isNotEmpty() }
+            }
+        }
+    }
+    return remember(rate) { rate?.let(YunCeFormat::speed) }
 }
 
 private fun detail(job: UploadJob, pace: com.yunce.photo.model.UploadPace, paused: Boolean = false): String {

@@ -9,7 +9,7 @@ struct UploadQueueView: View {
         NavigationStack {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 14) {
-                    summary
+                    UploadSummary()
                         .padding(.bottom, 8)
                     Text("任务")
                         .font(.caption.weight(.semibold))
@@ -20,11 +20,11 @@ struct UploadQueueView: View {
                             .foregroundStyle(Theme.muted)
                     } else {
                         ForEach(model.uploads) { job in
-                            taskRow(job)
+                            UploadTaskRow(job: job)
                                 .task(id: job.id) { await model.resolveTitle(job) }
                         }
                     }
-                    logSection
+                    UploadLogs()
                         .padding(.top, 8)
                 }
                 .padding(22)
@@ -57,8 +57,12 @@ struct UploadQueueView: View {
             }
         }
     }
+}
 
-    private var summary: some View {
+private struct UploadSummary: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if model.uploadsPaused {
                 Text("\(model.waitingCount) 项已暂停")
@@ -87,13 +91,17 @@ struct UploadQueueView: View {
                     .font(.system(size: 28, weight: .semibold, design: .rounded))
                     .foregroundStyle(Theme.live)
                     .monospacedDigit()
-                Text(detail(active))
+                Text(active.detail(paused: model.uploadsPaused))
                     .font(.footnote)
                     .foregroundStyle(Theme.muted)
                 ProgressView(value: active.progress)
                     .tint(Theme.live)
             } else if model.confirmingCount > 0 {
                 Text("\(model.confirmingCount) 项正在确认")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(Theme.ink)
+            } else if model.checkingCount > 0 {
+                Text("\(model.checkingCount) 项正在核对断点")
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(Theme.ink)
             } else if model.waitingCount > 0 {
@@ -120,7 +128,8 @@ struct UploadQueueView: View {
                     .font(.caption)
                     .foregroundStyle(Theme.muted)
             } else if !model.uploadsPaused {
-                Text("\(model.uploads.count) 项 · 上传 \(model.runningCount) · 确认 \(model.confirmingCount) · 等待 \(model.waitingCount) · 失败 \(failedCount)")
+                let checks = model.checkingCount > 0 ? " · 核对 \(model.checkingCount)" : ""
+                Text("\(model.uploads.count) 项 · 上传 \(model.runningCount) · 确认 \(model.confirmingCount)\(checks) · 等待 \(model.waitingCount) · 失败 \(failedCount)")
                     .font(.caption)
                     .foregroundStyle(Theme.muted)
             }
@@ -128,7 +137,29 @@ struct UploadQueueView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func taskRow(_ job: UploadJob) -> some View {
+    private var failedCount: Int {
+        model.failedCount
+    }
+
+    private var combinedSpeed: String {
+        let running = model.runningJobs
+        let rate = running.reduce(0) { $0 + $1.speedBytes }
+        if rate > 1 { return YunCeFormat.speed(rate) }
+        if running.contains(where: { $0.phase == "正在上传" && !$0.speedText.isEmpty }) {
+            return YunCeFormat.speed(rate)
+        }
+        if running.contains(where: { $0.phase == "正在上传" }) {
+            return "正在上传"
+        }
+        return "正在读取原文件"
+    }
+}
+
+private struct UploadTaskRow: View {
+    @Environment(AppModel.self) private var model
+    let job: UploadJob
+
+    var body: some View {
         let running = model.isRunning(job.id)
         return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline) {
@@ -160,7 +191,7 @@ struct UploadQueueView: View {
                 }
                 .accessibilityLabel(running ? "跳过并上传下一项" : "取消")
             }
-            Text(job.error ?? detail(job))
+            Text(job.error ?? job.detail(paused: model.uploadsPaused))
                 .font(.caption)
                 .foregroundStyle(job.error == nil ? Theme.muted : Theme.danger)
                 .lineLimit(2)
@@ -168,8 +199,12 @@ struct UploadQueueView: View {
                 .tint(job.error == nil ? Theme.live : Theme.danger)
         }
     }
+}
 
-    private var logSection: some View {
+private struct UploadLogs: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("日志")
@@ -205,39 +240,24 @@ struct UploadQueueView: View {
                     }
                 }
                 .frame(maxHeight: 240)
-                .onChange(of: model.logs.count) { _, _ in
-                    if let last = model.logs.last?.id {
+                .onChange(of: model.logs.last?.id) { _, last in
+                    if let last {
                         proxy.scrollTo(last, anchor: .bottom)
                     }
                 }
             }
         }
     }
+}
 
-    private var failedCount: Int {
-        model.failedCount
-    }
-
-    private var combinedSpeed: String {
-        let running = model.runningJobs
-        let rate = running.reduce(0) { $0 + $1.speedBytes }
-        if rate > 1 { return YunCeFormat.speed(rate) }
-        if running.contains(where: { $0.phase == "正在上传" && !$0.speedText.isEmpty }) {
-            return YunCeFormat.speed(rate)
+private extension UploadJob {
+    func detail(paused: Bool) -> String {
+        let status = paused ? "已暂停" : phase
+        if bytesExpected > 0 {
+            let sent = ByteCountFormatter.string(fromByteCount: bytesSent, countStyle: .file)
+            let total = ByteCountFormatter.string(fromByteCount: bytesExpected, countStyle: .file)
+            return "\(status) · \(sent) / \(total)"
         }
-        if running.contains(where: { $0.phase == "正在上传" }) {
-            return "正在上传"
-        }
-        return "正在读取原文件"
-    }
-
-    private func detail(_ job: UploadJob) -> String {
-        let phase = model.uploadsPaused ? "已暂停" : job.phase
-        if job.bytesExpected > 0 {
-            let sent = ByteCountFormatter.string(fromByteCount: job.bytesSent, countStyle: .file)
-            let total = ByteCountFormatter.string(fromByteCount: job.bytesExpected, countStyle: .file)
-            return "\(phase) · \(sent) / \(total)"
-        }
-        return phase
+        return status
     }
 }

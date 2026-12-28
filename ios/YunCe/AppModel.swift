@@ -42,6 +42,27 @@ final class ThumbnailStore {
     private var failed: Set<String> = []
     private var active = 0
     private var waiters: ArraySlice<CheckedContinuation<Void, Never>> = []
+    // 导出目录会在上传后删除。只短暂保留最近的预览数据，等总览显示时再解码。
+    private let uploadedPreviews: NSCache<NSString, NSData> = {
+        let cache = NSCache<NSString, NSData>()
+        cache.countLimit = 96
+        cache.totalCostLimit = 8 * 1024 * 1024
+        return cache
+    }()
+
+    func retainUploadedPreview(_ photo: CloudPhoto, from bundle: ExportBundle) async {
+        guard !photo.deduped, !Task.isCancelled, images[photo.id] == nil else { return }
+        let thumbnail = photo.hasThumbnail == false ? nil : bundle.thumbnailURL
+        guard let file = thumbnail ?? (photo.hasImage ? bundle.imageURL : nil) else { return }
+        let version = epoch
+        let data = await Task.detached(priority: .utility) { () -> Data? in
+            guard let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                  size > 0, size <= 300 * 1024 else { return nil }
+            return try? Data(contentsOf: file)
+        }.value
+        guard version == epoch, !Task.isCancelled, let data, !data.isEmpty else { return }
+        uploadedPreviews.setObject(data as NSData, forKey: photo.id as NSString, cost: data.count)
+    }
 
     func load(photo: CloudPhoto, fetch: (MediaRole) async throws -> URL) async {
         let id = photo.id
@@ -57,6 +78,19 @@ final class ThumbnailStore {
         }
         guard version == epoch, !Task.isCancelled, images[id] == nil, inflight.insert(id).inserted else { return }
         defer { inflight.remove(id) }
+        if let preview = uploadedPreviews.object(forKey: id as NSString) {
+            uploadedPreviews.removeObject(forKey: id as NSString)
+            let data = preview as Data
+            let image = await Task.detached(priority: .utility) {
+                Self.preview(CGImageSourceCreateWithData(data as CFData, nil), limit: 320)
+            }.value
+            guard epoch == version else { return }
+            if let image {
+                remember(id, image)
+                return
+            }
+            // 本地预览不可解码时，仍按正常流程获取服务器文件。
+        }
         var roles: [MediaRole] = photo.hasThumbnail == false ? [] : [.thumbnail]
         if photo.hasImage { roles.append(.image) }
         for role in roles {
@@ -73,7 +107,11 @@ final class ThumbnailStore {
     }
 
     nonisolated static func preview(_ file: URL, limit: Int) -> UIImage? {
-        guard let source = CGImageSourceCreateWithURL(file as CFURL, nil) else { return nil }
+        preview(CGImageSourceCreateWithURL(file as CFURL, nil), limit: limit)
+    }
+
+    nonisolated private static func preview(_ source: CGImageSource?, limit: Int) -> UIImage? {
+        guard let source else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
@@ -97,6 +135,7 @@ final class ThumbnailStore {
     func retryFailed() { failed.removeAll() }
 
     func remove(_ id: String) {
+        uploadedPreviews.removeObject(forKey: id as NSString)
         if let image = images.removeValue(forKey: id)?.cgImage { bytes -= image.bytesPerRow * image.height }
         order.removeAll { $0 == id }
         failed.remove(id)
@@ -105,6 +144,7 @@ final class ThumbnailStore {
     func clear() {
         epoch += 1
         bytes = 0
+        uploadedPreviews.removeAllObjects()
         images.removeAll()
         order.removeAll()
         failed.removeAll()
@@ -124,6 +164,42 @@ final class LibraryBatch {
     init(_ action: Action, count: Int) {
         self.action = action
         self.count = count
+    }
+}
+
+// 每秒随速率更新一次。只控制何时补充新任务，不暂停已经在传的文件。
+private struct UploadParallelism {
+    private var ceiling = UploadLimits.transfers.upperBound
+    private var seconds = 0
+    private var uneven = 0
+    private var stableWindows = 0
+    private var finished = false
+
+    func limit(_ maximum: Int) -> Int { min(ceiling, maximum) }
+
+    // 小文件可能在两次采样之间就传完，下一秒仍应计作有进展。
+    mutating func noteCompletion() { finished = true }
+
+    mutating func sample(maximum: Int, active: Int, moving: Int, stalled: Int) -> Int {
+        let current = limit(maximum)
+        let progressed = moving > 0 || finished
+        finished = false
+        // 刚降档时先等多出的任务自然完成。全线停顿交给原有断点重连处理。
+        guard maximum > 2, active == current, progressed else { return current }
+        if stalled > 0 { uneven += 1 }
+        seconds += 1
+        guard seconds == 6 else { return current }
+
+        // 6 秒内有 3 次部分连接停顿，少补一路。连续两轮平稳再加回一路。
+        stableWindows = uneven <= 1 && current < maximum ? stableWindows + 1 : 0
+        if uneven >= 3 && current > 2 { ceiling = current - 1 }
+        if stableWindows == 2 {
+            ceiling = current + 1
+            stableWindows = 0
+        }
+        seconds = 0
+        uneven = 0
+        return limit(maximum)
     }
 }
 
@@ -202,6 +278,7 @@ final class AppModel {
     private(set) var preloadLibrary: Bool
     @ObservationIgnored private var libraryRead: Task<[DeviceMedia], Never>?
     var uploadConcurrency: Int
+    @ObservationIgnored private var parallelism = UploadParallelism()
     let thumbnails = ThumbnailStore()
 
     private let client = APIClient()
@@ -222,10 +299,13 @@ final class AppModel {
     private var reconnectDelay = 5
     private var generation = 0
     private var queue: ArraySlice<UUID> = []
+    private var pendingChecks: ArraySlice<UUID> = []
     private var inflight: [UUID: InflightWork] = [:]
     private var sending: Set<UUID> = []
     private var retryWaiters: [(id: UUID, slot: CheckedContinuation<Void, Never>)] = []
-    private let confirmationBuffer = 4
+    private var checking: Set<UUID> = []
+    private var confirming: Set<UUID> = []
+    private var confirmationWaiters: ArraySlice<(id: UUID, slot: CheckedContinuation<Void, Never>)> = []
     private var tokenSeed = 0
     private var speedMarks: [UUID: (time: Date, bytes: Int64)] = [:]
     private var speedTick: Task<Void, Never>?
@@ -251,7 +331,7 @@ final class AppModel {
         preloadLibrary = stored.bool(forKey: Keys.preloadLibrary)
         serverURL = server
         let savedConcurrency = stored.integer(forKey: Keys.concurrency)
-        uploadConcurrency = savedConcurrency == 0 ? 1 : min(max(savedConcurrency, 1), 4)
+        uploadConcurrency = savedConcurrency == 0 ? UploadLimits.defaultTransfers : UploadLimits.clamped(savedConcurrency)
         uploadsPaused = !server.isEmpty && stored.string(forKey: Keys.pausedServer) == server
     }
 
@@ -310,7 +390,7 @@ final class AppModel {
                     failedCount += 1
                 }
             }
-            queue.append(contentsOf: pending)
+            schedulePending(pending)
             uploads.append(contentsOf: batch)
             await Task.yield()
         }
@@ -423,6 +503,7 @@ final class AppModel {
         phase = .connect
         refreshLibraryAccess()
         queue = []
+        pendingChecks = []
         enqueueEpoch += 1
         jobs.removeAll()
         byLocal.removeAll()
@@ -511,8 +592,9 @@ final class AppModel {
         }
     }
 
-    var waitingCount: Int { queue.count + retryWaiters.count }
-    var confirmingCount: Int { inflight.keys.filter { jobs[$0]?.phase == "正在确认" }.count }
+    var waitingCount: Int { queue.count + pendingChecks.count + retryWaiters.count }
+    var checkingCount: Int { checking.count }
+    var confirmingCount: Int { confirming.count + confirmationWaiters.count }
     var runningJobs: [UploadJob] { sending.compactMap { jobs[$0] } }
     var activeJob: UploadJob? { sending.first.flatMap { jobs[$0] } }
 
@@ -523,9 +605,10 @@ final class AppModel {
     var runningCount: Int { sending.count }
 
     func setUploadConcurrency(_ value: Int) {
-        let next = min(max(value, 1), 4)
+        let next = UploadLimits.clamped(value)
         guard next != uploadConcurrency else { return }
         uploadConcurrency = next
+        parallelism = UploadParallelism()
         defaults.set(next, forKey: Keys.concurrency)
         log("同时上传改为 \(next) 路")
         ensureDrain()
@@ -586,7 +669,7 @@ final class AppModel {
         job.error = nil
         job.phase = "等待上传"
         uploadStore.save([job.stored], server: serverURL)
-        queue.append(job.id)
+        schedulePending([job.id])
         ensureDrain()
     }
 
@@ -600,6 +683,7 @@ final class AppModel {
         cancelWork(id)
         removeJob(id)
         queue.removeAll { $0 == id }
+        pendingChecks.removeAll { $0 == id }
         speedMarks[id] = nil
         if running {
             if !quiet { log("已跳过正在处理的\(title)，继续下一项") }
@@ -626,13 +710,14 @@ final class AppModel {
         pathMonitor?.cancel()
         pathMonitor = nil
 
-        // 只处理在途的少数任务。保留原片、指纹和服务器会话，继续时先核对断点。
+        // 保留原片、指纹和服务器会话，继续时先核对断点。
         let active = inflight.sorted { $0.value.token < $1.value.token }
+        let pending = Set(queue).union(pendingChecks)
         var interrupted: [UUID] = []
         for (id, _) in active {
             guard let job = jobs[id], job.error == nil else { continue }
             // 网络中断时 requeue 可能已把任务放回队首，完成回调尚未移出 inflight。
-            if !sending.contains(id) && queue.contains(id) { continue }
+            if pending.contains(id) { continue }
             job.phase = "等待上传"
             job.speedText = ""
             job.speedBytes = 0
@@ -640,8 +725,8 @@ final class AppModel {
         }
         cancelInflight()
         speedMarks.removeAll()
-        queue.insert(contentsOf: interrupted, at: queue.startIndex)
-        if queue.isEmpty {
+        schedulePending(interrupted, first: true)
+        if queue.isEmpty && pendingChecks.isEmpty {
             setUploadsPaused(false)
             return
         }
@@ -666,9 +751,10 @@ final class AppModel {
     func cancelQueued() {
         enqueueEpoch += 1
         let retries = retryWaiters.map { $0.id }
-        let waiting = Set(queue).union(retries)
+        let waiting = Set(queue).union(pendingChecks).union(retries)
         for id in retries { cancelWork(id) }
         queue.removeAll()
+        pendingChecks.removeAll()
         let cancelled = uploads.filter { waiting.contains($0.id) }
         uploadStore.remove(Array(waiting), server: serverURL)
         let base = sessionContext()
@@ -842,10 +928,29 @@ final class AppModel {
 
     private func ensureDrain() { fillSlots() }
 
+    // 暂停、重连或进程重启后，已有会话先走独立的核对队列。
+    // 只有服务器明确要求补传字节时，才通过 beginTransfer 取得发送名额。
+    private func schedulePending(_ ids: [UUID], first: Bool = false) {
+        var resume: [UUID] = []
+        var fresh: [UUID] = []
+        for id in ids {
+            if jobs[id]?.uploadSession != nil { resume.append(id) }
+            else { fresh.append(id) }
+        }
+        if first {
+            pendingChecks.insert(contentsOf: resume, at: pendingChecks.startIndex)
+            queue.insert(contentsOf: fresh, at: queue.startIndex)
+        } else {
+            pendingChecks.append(contentsOf: resume)
+            queue.append(contentsOf: fresh)
+        }
+    }
+
     private func fillSlots() {
         // 启动恢复会分批让出主线程，必须先把系统仍在传输的任务计入并发。
         guard phase != .booting else { return }
         if !hasPendingUpload {
+            parallelism = UploadParallelism()
             setUploadsPaused(false)
             stopReconnect()
             reconnectDelay = 5
@@ -853,11 +958,18 @@ final class AppModel {
             pathMonitor?.cancel()
             pathMonitor = nil
             queue = []
+            pendingChecks = []
             endBackgroundWindow()
             return
         }
         guard !uploadsPaused else { return }
         startPathMonitor()
+        // 已交完文件的任务只排确认请求，不占用下一批上传的名额或连接。
+        while confirming.count < UploadLimits.confirmations && !confirmationWaiters.isEmpty {
+            let waiter = confirmationWaiters.removeFirst()
+            confirming.insert(waiter.id)
+            waiter.slot.resume()
+        }
         if backgroundGate.yielded || waitingForNetwork {
             if inflight.isEmpty {
                 backgroundGate.end()
@@ -865,7 +977,17 @@ final class AppModel {
             }
             return
         }
-        while sending.count < uploadConcurrency {
+        // 独立核对断点，即使确认请求已满也能找出需要续传的文件。
+        while checking.count < uploadConcurrency && !pendingChecks.isEmpty && retryWaiters.isEmpty {
+            let id = pendingChecks.removeFirst()
+            guard let job = jobs[id], job.error == nil else { continue }
+            if inflight[id] != nil {
+                pendingChecks.append(id)
+                break
+            }
+            launch(id, checkingSession: true)
+        }
+        while sending.count < parallelism.limit(uploadConcurrency) {
             // 优先恢复需要补传的任务，保留原会话、导出文件和重试次数。
             if !retryWaiters.isEmpty {
                 let waiter = retryWaiters.removeFirst()
@@ -874,8 +996,7 @@ final class AppModel {
                 waiter.slot.resume()
                 continue
             }
-            // 确认不占上传槽，但慢磁盘不能让手机无限堆积导出的原片。
-            guard !queue.isEmpty, inflight.count < uploadConcurrency + confirmationBuffer else { break }
+            guard !queue.isEmpty else { break }
             let id = queue.removeFirst()
             guard let job = jobs[id], job.error == nil else { continue }
             if inflight[id] != nil {
@@ -887,18 +1008,21 @@ final class AppModel {
         if inflight.isEmpty {
             endBackgroundWindow()
             queue = []
+            pendingChecks = []
             return
         }
         beginBackgroundWindow()
     }
 
-    private func launch(_ jobID: UUID, restoring: URLSessionTask? = nil) {
+    private func launch(_ jobID: UUID, restoring: URLSessionTask? = nil, checkingSession: Bool = false) {
         guard !uploadsPaused else { return }
-        var confirming = false
+        var needsConfirmation = false
         if let restoring {
-            confirming = (restoring.originalRequest ?? restoring.currentRequest)?.url?.lastPathComponent == "complete"
-            jobs[jobID]?.phase = confirming ? "正在确认" : "正在上传"
-            if confirming { jobs[jobID]?.progress = 1 }
+            needsConfirmation = (restoring.originalRequest ?? restoring.currentRequest)?.url?.lastPathComponent == "complete"
+            jobs[jobID]?.phase = needsConfirmation ? "正在确认" : "正在上传"
+            if needsConfirmation { jobs[jobID]?.progress = 1 }
+        } else if checkingSession {
+            jobs[jobID]?.phase = "正在核对"
         }
         tokenSeed += 1
         let token = tokenSeed
@@ -907,10 +1031,16 @@ final class AppModel {
             guard self.inflight[jobID]?.token == token else { return }
             self.inflight[jobID] = nil
             self.sending.remove(jobID)
+            self.checking.remove(jobID)
+            self.confirming.remove(jobID)
             self.fillSlots()
         }
         inflight[jobID] = InflightWork(token: token, task: task, restoredTransfer: restoring)
-        if !confirming {
+        if checkingSession {
+            checking.insert(jobID)
+        } else if needsConfirmation {
+            confirming.insert(jobID)
+        } else {
             sending.insert(jobID)
             ensureSpeedTick()
         }
@@ -963,7 +1093,13 @@ final class AppModel {
             guard inflight[jobID]?.token == token else { return }
             clearSpeed(jobID)
             if shouldRetryLater(error) {
-                waitForConnection()
+                if !sending.contains(jobID) && !sending.isEmpty {
+                    // 单个断点核对或确认超时，不应让仍在发送的队列一起等重连。
+                    try? await Task.sleep(for: .seconds(5))
+                    guard !Task.isCancelled, inflight[jobID]?.token == token else { return }
+                } else {
+                    waitForConnection()
+                }
                 requeue(jobID, token: token)
                 return
             } else if backgroundGate.yielded {
@@ -1058,10 +1194,10 @@ final class AppModel {
             await uploadStore.flush()
             try Task.checkCancellation()
             do {
-                return try await client.uploadParts(session: session, digest: digest, bundle: bundle, base: base) { sent, total in
+                let photo = try await client.uploadParts(session: session, digest: digest, bundle: bundle, base: base) { sent, total in
                     try await self.beginTransfer(jobID, token: token, sent: sent, expected: total)
                 } beforeConfirmation: { total in
-                    try self.beginConfirming(jobID, token: token, total: total)
+                    try await self.beginConfirming(jobID, token: token, total: total)
                 } progress: { sent, expected in
                     // 进度和重连后的断点按产生顺序更新，避免旧进度盖过新断点。
                     DispatchQueue.main.async {
@@ -1073,6 +1209,8 @@ final class AppModel {
                         self.log("\(self.jobTitle(jobID))：\(message)")
                     }
                 }
+                await thumbnails.retainUploadedPreview(photo, from: bundle)
+                return photo
             } catch is UploadSessionMismatch {
                 try Task.checkCancellation()
                 guard inflight[jobID]?.token == token else { throw CancellationError() }
@@ -1173,6 +1311,8 @@ final class AppModel {
         try Task.checkCancellation()
         guard inflight[id]?.token == token, let job = jobs[id] else { throw CancellationError() }
         if !sending.contains(id) {
+            checking.remove(id)
+            confirming.remove(id)
             job.phase = "等待续传"
             job.bytesSent = sent
             job.progress = Double(sent) / Double(expected)
@@ -1196,10 +1336,11 @@ final class AppModel {
             job.speedText = ""
         }
         let fraction = expected > 0 ? min(max(Double(sent) / Double(expected), 0), 1) : job.progress
-        job.bytesSent = sent
-        job.bytesExpected = max(expected, 0)
-        job.phase = "正在上传"
-        job.progress = fraction
+        if job.bytesSent != sent { job.bytesSent = sent }
+        let total = max(expected, 0)
+        if job.bytesExpected != total { job.bytesExpected = total }
+        if job.phase != "正在上传" { job.phase = "正在上传" }
+        if job.progress != fraction { job.progress = fraction }
     }
 
     private func ensureSpeedTick() {
@@ -1224,6 +1365,8 @@ final class AppModel {
             return
         }
         let now = Date()
+        var moving = 0
+        var stalled = 0
         for id in sending {
             guard let job = jobs[id],
                   job.phase == "正在上传" else { continue }
@@ -1235,17 +1378,29 @@ final class AppModel {
             let elapsed = now.timeIntervalSince(mark.time)
             guard elapsed >= 0.9 else { continue }
             let delta = sent - mark.bytes
+            if delta > 0 {
+                moving += 1
+            } else if sent > 0 && sent < job.bytesExpected {
+                stalled += 1
+            }
             let rate = delta > 0 ? Double(delta) / elapsed : 0
             job.speedBytes = rate
             job.speedText = YunCeFormat.speed(rate)
             speedMarks[id] = (now, sent)
         }
+        guard !queue.isEmpty || !retryWaiters.isEmpty || !pendingChecks.isEmpty else { return }
+        let previous = parallelism.limit(uploadConcurrency)
+        let next = parallelism.sample(maximum: uploadConcurrency, active: sending.count, moving: moving, stalled: stalled)
+        guard next != previous else { return }
+        log(next < previous ? "部分传输反复停顿，后续暂按 \(next) 路上传" : "传输已趋稳，恢复到 \(next) 路上传")
+        if next > previous { fillSlots() }
     }
 
-    private func beginConfirming(_ id: UUID, token: Int, total: Int64) throws {
+    private func beginConfirming(_ id: UUID, token: Int, total: Int64) async throws {
         try Task.checkCancellation()
         guard inflight[id]?.token == token, let job = jobs[id] else { throw CancellationError() }
-        guard sending.remove(id) != nil else { return }
+        if sending.remove(id) != nil, job.phase == "正在上传" { parallelism.noteCompletion() }
+        checking.remove(id)
         job.bytesSent = total
         job.bytesExpected = total
         job.progress = 1
@@ -1254,7 +1409,13 @@ final class AppModel {
         speedMarks[id] = nil
         job.phase = "正在确认"
         log("\(job.title)：正在确认")
-        fillSlots()
+        if confirming.contains(id) { return }
+        await withCheckedContinuation { (slot: CheckedContinuation<Void, Never>) in
+            confirmationWaiters.append((id, slot))
+            fillSlots()
+        }
+        try Task.checkCancellation()
+        guard inflight[id]?.token == token, confirming.contains(id) else { throw CancellationError() }
     }
 
     private func clearSpeed(_ id: UUID) {
@@ -1268,15 +1429,23 @@ final class AppModel {
     private func cancelWork(_ id: UUID) {
         guard let work = inflight.removeValue(forKey: id) else { return }
         sending.remove(id)
+        checking.remove(id)
+        confirming.remove(id)
         work.task.cancel()
         // 冷启动接管的任务由旧进程创建，只取消这次接管的对象，避免误伤刚恢复的新请求。
         work.restoredTransfer?.cancel()
         if let index = retryWaiters.firstIndex(where: { $0.id == id }) {
             retryWaiters.remove(at: index).slot.resume()
         }
+        if let index = confirmationWaiters.firstIndex(where: { $0.id == id }) {
+            confirmationWaiters.remove(at: index).slot.resume()
+        }
     }
 
     private func cancelInflight() {
+        parallelism = UploadParallelism()
+        for waiter in confirmationWaiters { waiter.slot.resume() }
+        confirmationWaiters = []
         for id in Array(inflight.keys) { cancelWork(id) }
         stopSpeedTick()
         endBackgroundWindow()
@@ -1336,7 +1505,7 @@ final class AppModel {
     }
 
     var hasPendingUpload: Bool {
-        !inflight.isEmpty || !queue.isEmpty
+        !inflight.isEmpty || !queue.isEmpty || !pendingChecks.isEmpty
     }
 
     private func startPathMonitor() {
@@ -1481,8 +1650,8 @@ final class AppModel {
         job.error = nil
         job.speedText = ""
         job.speedBytes = 0
-        if !queue.contains(id) {
-            queue.insert(id, at: queue.startIndex)
+        if !queue.contains(id) && !pendingChecks.contains(id) {
+            schedulePending([id], first: true)
         }
         log("\(job.title)：已保留上传进度")
     }

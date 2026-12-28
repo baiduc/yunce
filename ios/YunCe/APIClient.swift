@@ -395,6 +395,17 @@ enum ContentDigest {
     }
 }
 
+enum UploadLimits {
+    static let transfers = 1...10
+    static let defaultTransfers = 5
+    static let confirmations = 10
+    static let connections = transfers.upperBound + confirmations
+
+    static func clamped(_ value: Int) -> Int {
+        min(max(value, transfers.lowerBound), transfers.upperBound)
+    }
+}
+
 final class APIClient {
     private let jsonSession: URLSession
     private let probeSession: URLSession
@@ -402,6 +413,7 @@ final class APIClient {
 
     init() {
         let configuration = URLSessionConfiguration.default
+        configuration.httpMaximumConnectionsPerHost = UploadLimits.connections
         configuration.timeoutIntervalForRequest = 30
         configuration.timeoutIntervalForResource = 60
         configuration.waitsForConnectivity = true
@@ -514,7 +526,7 @@ final class APIClient {
         bundle: ExportBundle,
         base: URL,
         beforeTransfer: @MainActor (Int64, Int64) async throws -> Void,
-        beforeConfirmation: @MainActor (Int64) throws -> Void,
+        beforeConfirmation: @MainActor (Int64) async throws -> Void,
         progress: @escaping (Int64, Int64) -> Void,
         trace: @escaping (String) -> Void = { _ in }
     ) async throws -> CloudPhoto {
@@ -1087,7 +1099,7 @@ final class UploadSession: NSObject, URLSessionDataDelegate, @unchecked Sendable
         configuration.timeoutIntervalForRequest = 180
         configuration.timeoutIntervalForResource = 24 * 60 * 60
         // AppModel 分开计算发送和确认名额，连接数需同时覆盖两者。
-        configuration.httpMaximumConnectionsPerHost = 16
+        configuration.httpMaximumConnectionsPerHost = UploadLimits.connections
         return URLSession(configuration: configuration, delegate: UploadSession.shared, delegateQueue: nil)
     }()
 

@@ -219,11 +219,16 @@ enum YunCeFormat {
         return String(format: "%d:%02d", whole / 60, whole % 60)
     }
 
-    static func clock(_ date: Date) -> String {
+    private static let logClock: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "HH:mm:ss"
-        return formatter.string(from: date)
+        formatter.timeZone = .autoupdatingCurrent
+        return formatter
+    }()
+
+    static func clock(_ date: Date) -> String {
+        logClock.string(from: date)
     }
 
     static func speed(_ bytesPerSecond: Double) -> String {

@@ -36,6 +36,7 @@ import androidx.compose.ui.unit.sp
 import com.yunce.photo.media.Access
 import com.yunce.photo.media.LibraryAccess
 import com.yunce.photo.model.AppModel
+import com.yunce.photo.model.UploadParallelism
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -105,16 +106,16 @@ fun SettingsScreen(model: AppModel, onDismiss: () -> Unit) {
 
             SectionTitle("上传")
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("同时上传 ${model.uploadConcurrency} 路", color = colors.ink, modifier = Modifier.weight(1f))
+                Text("最多同时上传 ${model.uploadConcurrency} 路", color = colors.ink, modifier = Modifier.weight(1f))
                 TextButton(onClick = { model.changeUploadConcurrency(model.uploadConcurrency - 1) }, enabled = model.uploadConcurrency > 1) {
                     Text("－", color = colors.ink)
                 }
-                TextButton(onClick = { model.changeUploadConcurrency(model.uploadConcurrency + 1) }, enabled = model.uploadConcurrency < 4) {
+                TextButton(onClick = { model.changeUploadConcurrency(model.uploadConcurrency + 1) }, enabled = model.uploadConcurrency < UploadParallelism.MAXIMUM) {
                     Text("＋", color = colors.ink)
                 }
             }
             Text(
-                "1 路最省电。路数多会同时读原文件，手机和 Wi-Fi 都会更忙。建议 2 路。",
+                "默认 ${UploadParallelism.DEFAULT} 路，最多 ${UploadParallelism.MAXIMUM} 路。正在确认的任务不占上传名额。传输反复停顿时会暂时减少路数，平稳后逐步恢复。",
                 color = colors.muted,
                 fontSize = 13.sp,
             )

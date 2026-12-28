@@ -84,7 +84,6 @@ import com.yunce.photo.model.CloudPhoto
 import com.yunce.photo.model.LibraryAction
 import com.yunce.photo.model.LibraryFilter
 import com.yunce.photo.model.PhotoKind
-import com.yunce.photo.model.YunCeFormat
 
 internal fun librarySettingsIntent(context: Context) =
     Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null))
@@ -468,23 +467,12 @@ private fun PhotoCell(
 private fun UploadBar(model: AppModel, onClick: () -> Unit) {
     val colors = palette()
     val running = model.runningJobs()
-    val speed = when {
-        running.size == 1 -> model.pace(running[0].id).speedText.ifEmpty { null }
-        running.isNotEmpty() -> {
-            val rate = running.sumOf { model.pace(it.id).speedBytes }
-            when {
-                rate > 1 -> YunCeFormat.speed(rate)
-                running.any { it.phase == "正在上传" && model.pace(it.id).speedText.isNotEmpty() } -> YunCeFormat.speed(rate)
-                else -> null
-            }
-        }
-        else -> null
-    }
+    val speed = uploadSpeed(model, running)
     val status = when {
         model.uploadsPaused -> "${model.waitingCount()} 项已暂停"
-        model.runningCount() > 1 -> "同时上传 ${model.runningCount()} 项"
-        model.activeJob() != null -> {
-            val active = model.activeJob()!!
+        running.size > 1 -> "同时上传 ${running.size} 项"
+        running.isNotEmpty() -> {
+            val active = running.first()
             "${model.displayTitle(active)} · ${active.phase}"
         }
         model.confirmingCount() > 0 -> "${model.confirmingCount()} 项正在确认"

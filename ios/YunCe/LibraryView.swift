@@ -39,11 +39,11 @@ struct LibraryView: View {
         .background(Theme.bg)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if let batch = model.libraryBatch {
-                progressBar(batch)
+                LibraryBatchProgress(batch: batch)
             } else if selecting {
                 selectionBar
-            } else if !model.uploads.isEmpty {
-                bottomBar
+            } else {
+                LibraryUploadBar { showUploads = true }
             }
         }
         .fullScreenCover(isPresented: $showPicker) {
@@ -151,23 +151,6 @@ struct LibraryView: View {
         .font(.body.weight(.medium))
         .background(Theme.bg)
         .overlay(alignment: .top) { Divider() }
-    }
-
-    private func progressBar(_ batch: LibraryBatch) -> some View {
-        HStack(spacing: 16) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("正在\(batch.action.rawValue) \(batch.current)/\(batch.count)")
-                    .font(.subheadline.monospacedDigit())
-                ProgressView(value: Double(max(0, batch.current - 1)) + batch.progress,
-                             total: Double(batch.count))
-                    .tint(Theme.live)
-            }
-            Button(batch.stopping ? "本项完成后停止" : "停止后续") { batch.stopping = true }
-                .disabled(batch.stopping || batch.current == batch.count)
-        }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 12)
-        .background(Theme.bg)
     }
 
     private var header: some View {
@@ -417,10 +400,61 @@ struct LibraryView: View {
         "\(photo.kind.title) \(YunCeFormat.fullDate(photo.displayDate))"
     }
 
-    private var bottomBar: some View {
-        Button {
-            showUploads = true
-        } label: {
+    private func uploadTapped() {
+        Task {
+            if await model.ensureLibraryAccess() {
+                showPicker = true
+            } else {
+                showDenied = true
+            }
+        }
+    }
+
+    private func process(_ items: [CloudPhoto], action: LibraryBatch.Action) {
+        guard !items.isEmpty, model.libraryBatch == nil else { return }
+        Task { @MainActor in
+            let message = await model.processSelection(items, action: action) { id in
+                selected.remove(id)
+            }
+            if let message {
+                report = (message, action == .download && !model.canReadLibrary)
+            }
+        }
+    }
+}
+
+// 让进度和速率的变化只更新底栏，避免连带刷新整个总览网格。
+private struct LibraryBatchProgress: View {
+    let batch: LibraryBatch
+
+    var body: some View {
+        HStack(spacing: 16) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("正在\(batch.action.rawValue) \(batch.current)/\(batch.count)")
+                    .font(.subheadline.monospacedDigit())
+                ProgressView(value: Double(max(0, batch.current - 1)) + batch.progress,
+                             total: Double(batch.count))
+                    .tint(Theme.live)
+            }
+            Button(batch.stopping ? "本项完成后停止" : "停止后续") { batch.stopping = true }
+                .disabled(batch.stopping || batch.current == batch.count)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
+        .background(Theme.bg)
+    }
+}
+
+private struct LibraryUploadBar: View {
+    @Environment(AppModel.self) private var model
+    let onOpen: () -> Void
+
+    var body: some View {
+        if !model.uploads.isEmpty { button }
+    }
+
+    private var button: some View {
+        Button(action: onOpen) {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("上传任务")
@@ -477,6 +511,9 @@ struct LibraryView: View {
         if model.confirmingCount > 0 {
             return "\(model.confirmingCount) 项正在确认"
         }
+        if model.checkingCount > 0 {
+            return "\(model.checkingCount) 项正在核对断点"
+        }
         let failed = model.failedCount
         if model.waitingCount > 0 {
             return model.waitingForNetwork ? "\(model.waitingCount) 项等待重连" : "\(model.waitingCount) 项等待上传"
@@ -485,28 +522,6 @@ struct LibraryView: View {
             return "\(failed) 项失败"
         }
         return "查看上传进度"
-    }
-
-    private func uploadTapped() {
-        Task {
-            if await model.ensureLibraryAccess() {
-                showPicker = true
-            } else {
-                showDenied = true
-            }
-        }
-    }
-
-    private func process(_ items: [CloudPhoto], action: LibraryBatch.Action) {
-        guard !items.isEmpty, model.libraryBatch == nil else { return }
-        Task { @MainActor in
-            let message = await model.processSelection(items, action: action) { id in
-                selected.remove(id)
-            }
-            if let message {
-                report = (message, action == .download && !model.canReadLibrary)
-            }
-        }
     }
 }
 

@@ -6,6 +6,7 @@ import com.yunce.photo.model.CloudPhoto
 import com.yunce.photo.model.ExportBundle
 import com.yunce.photo.model.PhotoPage
 import com.yunce.photo.model.UploadLogLine
+import com.yunce.photo.model.UploadParallelism
 import com.yunce.photo.model.YunCeFormat
 import com.yunce.photo.model.parseCloudPhoto
 import com.yunce.photo.model.parsePhotoPage
@@ -14,6 +15,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -115,6 +117,21 @@ private fun isLanHost(host: String): Boolean {
     return false
 }
 
+// 三类请求复用连接池，分别排队。即使电脑还在保存上一批，也能核对、发送下一批。
+internal class UploadHttpClients(base: OkHttpClient) {
+    private fun dispatcher() = Dispatcher().apply { maxRequestsPerHost = UploadParallelism.MAXIMUM }
+
+    val sessions = base.newBuilder().dispatcher(dispatcher()).build()
+    val transfers = base.newBuilder()
+        .dispatcher(dispatcher())
+        .readTimeout(5, TimeUnit.MINUTES)
+        .writeTimeout(5, TimeUnit.MINUTES)
+        .callTimeout(60, TimeUnit.MINUTES)
+        .retryOnConnectionFailure(false)
+        .build()
+    val confirmations = transfers.newBuilder().dispatcher(dispatcher()).build()
+}
+
 class ApiClient {
     private val jsonClient = OkHttpClient.Builder()
         .directOnLan()
@@ -142,16 +159,7 @@ class ApiClient {
         .retryOnConnectionFailure(true)
         .build()
 
-    private val transferClient = OkHttpClient.Builder()
-        .directOnLan()
-        // 为 4 路发送和 4 个额外确认留足连接名额，实际并发由上传队列控制。
-        .dispatcher(okhttp3.Dispatcher().apply { maxRequestsPerHost = 8 })
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(5, TimeUnit.MINUTES)
-        .writeTimeout(5, TimeUnit.MINUTES)
-        .callTimeout(60, TimeUnit.MINUTES)
-        .retryOnConnectionFailure(false)
-        .build()
+    private val uploads = UploadHttpClients(jsonClient)
 
     fun firstReachable(urls: List<String>): String? {
         if (urls.isEmpty()) return null
@@ -215,7 +223,7 @@ class ApiClient {
             .post(objectJson.toString().toRequestBody("application/json".toMediaType()))
             .header("Accept", "application/json")
             .build()
-        val (status, payload) = jsonClient.awaitResponse(request)
+        val (status, payload) = uploads.sessions.awaitResponse(request)
         if (status == 404) return@attempt null
         if (status !in 200..299) {
             throw ApiException.Server(status, ApiException.explain(payload, status))
@@ -234,7 +242,7 @@ class ApiClient {
             .post(body)
             .header("Accept", "application/json")
             .build()
-        val payload = data(request, transferClient)
+        val payload = data(request, uploads.transfers)
         parseCloudPhoto(JSONObject(payload))
     }
 
@@ -312,7 +320,7 @@ class ApiClient {
             .post(body.toString().toRequestBody("application/json".toMediaType()))
             .header("Accept", "application/json")
             .build()
-        val (status, payload) = jsonClient.awaitResponse(request)
+        val (status, payload) = uploads.sessions.awaitResponse(request)
         if (status == 409) throw UploadSessionMismatch()
         if (status !in 200..299) {
             throw ApiException.Server(status, ApiException.explain(payload, status))
@@ -355,7 +363,9 @@ class ApiClient {
                 override fun writeTo(sink: BufferedSink) {
                     RandomAccessFile(file, "r").use { input ->
                         input.seek(startAt)
-                        val buffer = ByteArray(128 * 1024)
+                        // 一路只有约 100 KiB/s 时，大块写出会跨过一秒的测速周期，
+                        // 让持续发送的任务也显示停顿。进度回调仍按 100 ms 节流。
+                        val buffer = ByteArray(16 * 1024)
                         var left = length
                         var handed = 0L
                         var reported = -1L
@@ -422,7 +432,7 @@ class ApiClient {
             watcher.isDaemon = true
             watcher.start()
             try {
-                val (status, payload) = transferClient.awaitResponse(request)
+                val (status, payload) = uploads.transfers.awaitResponse(request)
                 val json = runCatching { JSONObject(payload) }.getOrNull()
                 val received = json?.optLong("received", -1L) ?: -1L
                 if ((status == 409 || status in 200..299) && received >= 0L) {
@@ -480,7 +490,7 @@ class ApiClient {
             .post(body.toString().toRequestBody("application/json".toMediaType()))
             .header("Accept", "application/json")
             .build()
-        val (status, payload) = transferClient.awaitResponse(request)
+        val (status, payload) = uploads.confirmations.awaitResponse(request)
         if (status !in 200..299) {
             val message = ApiException.explain(payload, status)
             if (status == 409 && message.contains("校验失败")) throw UploadSessionMismatch()
