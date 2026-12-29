@@ -5,11 +5,13 @@ import com.yunce.photo.model.ApiException.UploadSessionMismatch
 import com.yunce.photo.model.CloudPhoto
 import com.yunce.photo.model.ExportBundle
 import com.yunce.photo.model.PhotoPage
+import com.yunce.photo.model.UploadDevice
 import com.yunce.photo.model.UploadLogLine
 import com.yunce.photo.model.UploadParallelism
 import com.yunce.photo.model.YunCeFormat
 import com.yunce.photo.model.parseCloudPhoto
 import com.yunce.photo.model.parsePhotoPage
+import com.yunce.photo.model.uploadDevices
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
@@ -132,7 +134,7 @@ internal class UploadHttpClients(base: OkHttpClient) {
     val confirmations = transfers.newBuilder().dispatcher(dispatcher()).build()
 }
 
-class ApiClient {
+class ApiClient(private val device: UploadDevice) {
     private val jsonClient = OkHttpClient.Builder()
         .directOnLan()
         .connectTimeout(30, TimeUnit.SECONDS)
@@ -173,16 +175,27 @@ class ApiClient {
         return probeRound(urls).winner
     }
 
-    suspend fun listPhotos(base: String, kind: String?, before: String?): PhotoPage = attempt {
+    suspend fun listPhotos(base: String, kind: String?, before: String?, deviceId: String? = null, limit: Int = 40): PhotoPage = attempt {
         val url = httpUrl(base, "v1/photos") {
-            addQueryParameter("limit", "40")
+            addQueryParameter("limit", limit.toString())
             if (kind != null) addQueryParameter("kind", kind)
+            if (deviceId != null) addQueryParameter("device_id", deviceId)
             if (before != null) addQueryParameter("before", before)
         }
         val request = Request.Builder().url(url).get().header("Accept", "application/json").build()
         val (status, body) = jsonClient.awaitResponse(request)
         if (status !in 200..299) throw ApiException.Server(status, ApiException.explain(body, status))
         parsePhotoPage(JSONObject(body))
+    }
+
+    suspend fun renameDevice(base: String, id: String, name: String): List<UploadDevice> = attempt {
+        val request = Request.Builder()
+            .url(httpUrl(base, "v1/devices/$id"))
+            .put(JSONObject().put("name", name).toString().toRequestBody("application/json".toMediaType()))
+            .build()
+        val (status, payload) = jsonClient.awaitResponse(request)
+        if (status !in 200..299) throw ApiException.Server(status, ApiException.explain(payload, status))
+        JSONObject(payload).uploadDevices() ?: throw ApiException.Decoding()
     }
 
     fun delete(photoId: String, base: String) = attempt {
@@ -213,7 +226,8 @@ class ApiClient {
         }
 
     suspend fun storedCopy(bundle: ExportBundle, base: String, digest: String): CloudPhoto? = attempt {
-        val objectJson = JSONObject().put("sha256", digest)
+        val objectJson = uploadFields().put("sha256", digest)
+        bundle.takenAt?.let { objectJson.put("taken_at", YunCeFormat.iso8601(it)) }
         if (bundle.latitude != null && bundle.longitude != null) {
             objectJson.put("latitude", bundle.latitude)
             objectJson.put("longitude", bundle.longitude)
@@ -467,8 +481,10 @@ class ApiClient {
         return if (whole >= 10) "$whole 秒" else "$whole.$tenth 秒"
     }
 
+    private fun uploadFields() = JSONObject().put("device_id", device.id).put("device_name", device.name)
+
     private suspend fun finishSession(sessionId: String, bundle: ExportBundle, base: String): CloudPhoto {
-        val body = JSONObject()
+        val body = uploadFields()
             .put("kind", bundle.kind.wire)
             .put("width", bundle.width)
             .put("height", bundle.height)
@@ -647,6 +663,8 @@ class ApiClient {
 
     private fun multipart(bundle: ExportBundle, progress: (Long, Long) -> Unit): RequestBody {
         val fields = linkedMapOf(
+            "device_id" to device.id,
+            "device_name" to device.name,
             "kind" to bundle.kind.wire,
             "width" to bundle.width.toString(),
             "height" to bundle.height.toString(),

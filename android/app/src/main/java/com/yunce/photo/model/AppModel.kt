@@ -3,6 +3,8 @@ package com.yunce.photo.model
 import android.app.Application
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import android.util.Log
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
@@ -53,9 +55,11 @@ import kotlin.coroutines.cancellation.CancellationException
 private val android.content.Context.yunceStore by preferencesDataStore(name = "yunce")
 
 private val serverKey = stringPreferencesKey("serverURL")
+private val uploadDeviceKey = stringPreferencesKey("uploadDeviceID")
 private val concurrencyKey = intPreferencesKey("uploadConcurrency")
 private val preloadLibraryKey = booleanPreferencesKey("preloadLibrary")
 private val pausedServerKey = stringPreferencesKey("pausedUploadServer")
+private const val MOTION_VERSION = 1
 
 enum class Phase { Booting, Connect, Library }
 
@@ -161,6 +165,13 @@ class AppModel(private val app: Application) {
     var total by mutableIntStateOf(0)
     var liveCount by mutableIntStateOf(0)
     var filter by mutableStateOf(LibraryFilter.All)
+    var uploadDevices by mutableStateOf<List<UploadDevice>?>(null)
+        private set
+    var deviceFilter by mutableStateOf<UploadDevice?>(null)
+        private set
+    private var deviceRefresh: Job? = null
+    private var deviceNameRevision = 0L
+    private var uploadsDuringFetch: MutableMap<String, CloudPhoto>? = null
     private val libraryRequests = LibraryRequests()
     internal val selection = LibrarySelection()
     val isLoading get() = libraryRequests.loading == LibraryRequests.Load.Initial
@@ -195,7 +206,7 @@ class AppModel(private val app: Application) {
     private val titles = androidx.compose.runtime.mutableStateMapOf<String, String>()
     private val emptyPace = UploadPace()
 
-    private val client = ApiClient()
+    private lateinit var client: ApiClient
     private val cache = MediaCache(File(app.cacheDir, "YunCe"))
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     val thumbnails = ThumbnailStore()
@@ -213,6 +224,11 @@ class AppModel(private val app: Application) {
     private fun appendPage(items: List<CloudPhoto>) {
         val fresh = items.filter { byPhoto.putIfAbsent(it.id, it) == null }
         if (fresh.isEmpty()) return
+        // 补齐日期后，已加载的项目可能移到下一页甚至更早。此时新页不能直接接在末尾。
+        if (photos.isNotEmpty() && photoOrder.compare(fresh.first(), photos.last()) < 0) {
+            for (photo in fresh) insertSorted(photo)
+            return
+        }
         photos.addAll(fresh)
         for (section in fresh.groupedByDay()) {
             val last = sections.lastOrNull()
@@ -275,6 +291,14 @@ class AppModel(private val app: Application) {
         bootstrapped = true
         scope.launch {
             val prefs = app.yunceStore.data.first()
+            // 随安装生成，断开服务器时保留。不同手机即使型号相同也各自归类。
+            val deviceId = prefs[uploadDeviceKey] ?: UUID.randomUUID().toString().also { id ->
+                app.yunceStore.edit { it[uploadDeviceKey] = id }
+            }
+            val systemName = withContext(Dispatchers.IO) {
+                runCatching { Settings.Global.getString(app.contentResolver, Settings.Global.DEVICE_NAME) }.getOrNull()
+            }
+            client = ApiClient(UploadDevice.android(deviceId, Build.BRAND, Build.MODEL, systemName))
             serverURL = prefs[serverKey] ?: ""
             uploadConcurrency = UploadParallelism.restored(prefs[concurrencyKey])
             preloadLibrary = prefs[preloadLibraryKey] ?: false
@@ -376,6 +400,11 @@ class AppModel(private val app: Application) {
             }
         }
         resetPhotos()
+        deviceRefresh?.cancel()
+        uploadDevices = null
+        deviceFilter = null
+        filter = LibraryFilter.All
+        uploadsDuringFetch = null
         total = 0
         liveCount = 0
         nextBefore = null
@@ -425,6 +454,37 @@ class AppModel(private val app: Application) {
     fun selectFilter(next: LibraryFilter) {
         if (next == filter || selection.active) return
         filter = next
+        reloadFilter()
+    }
+
+    fun selectDevice(next: UploadDevice?) {
+        if (next?.id == deviceFilter?.id || selection.active || uploadDevices == null) return
+        deviceFilter = next
+        reloadFilter()
+    }
+
+    suspend fun renameDevice(device: UploadDevice, name: String): String? {
+        val base = sessionUrl() ?: return "请先连接云册"
+        return try {
+            val devices = client.renameDevice(base, device.id, name.trim())
+            if (sessionUrl() == base) {
+                deviceRefresh?.cancel()
+                deviceNameRevision++
+                updateDeviceChoices(devices)
+            }
+            null
+        } catch (error: ApiException) {
+            error.message ?: "设备名称保存失败，请重试"
+        }
+    }
+
+    private fun updateDeviceChoices(devices: List<UploadDevice>?) {
+        uploadDevices = devices
+        val selected = deviceFilter ?: return
+        devices?.firstOrNull { it.id == selected.id }?.let { deviceFilter = it }
+    }
+
+    private fun reloadFilter() {
         resetPhotos()
         nextBefore = null
         scope.launch { reload() }
@@ -679,10 +739,7 @@ class AppModel(private val app: Application) {
             val result = selection.run(action) { photo, progress ->
                 when (action) {
                     LibraryAction.Download -> saveToLibrary(photo, refreshDevice = false, progress = progress)
-                    LibraryAction.Delete -> {
-                        delete(photo)
-                        null
-                    }
+                    LibraryAction.Delete -> delete(photo)
                 }
             } ?: return@launch
             if (action == LibraryAction.Download && result.succeeded > 0) libraryRevision++
@@ -690,18 +747,23 @@ class AppModel(private val app: Application) {
         }
     }
 
-    suspend fun delete(photo: CloudPhoto) {
-        val base = sessionUrl() ?: throw ApiException.BadUrl()
-        withContext(Dispatchers.IO) { client.delete(photo.id, base) }
-        photos.removeAll { it.id == photo.id }
-        byPhoto.remove(photo.id)
+    private fun removeFromTimeline(id: String) {
+        val photo = byPhoto.remove(id) ?: return
+        photos.removeAll { it.id == id }
         val section = sectionIndex(photo)
         if (section >= 0) {
             val day = sections[section]
             val rest = day.photos.filterNot { it.id == photo.id }
             if (rest.isEmpty()) sections.removeAt(section) else sections[section] = day.copy(photos = rest)
         }
+    }
+
+    suspend fun delete(photo: CloudPhoto) {
+        val base = sessionUrl() ?: throw ApiException.BadUrl()
+        withContext(Dispatchers.IO) { client.delete(photo.id, base) }
+        removeFromTimeline(photo.id)
         total = (total - 1).coerceAtLeast(0)
+        refreshDeviceChoices()
         if (photo.kind == PhotoKind.Live) liveCount = (liveCount - 1).coerceAtLeast(0)
         thumbnails.remove(photo.id)
         // 云端已删除，清理本地缓存失败时不能把这一项留在待重试列表中。
@@ -752,8 +814,8 @@ class AppModel(private val app: Application) {
         photo: CloudPhoto,
         refreshDevice: Boolean = true,
         progress: (Double) -> Unit,
-    ): PhotoArchive.Saved {
-        return when (photo.kind) {
+    ) {
+        when (photo.kind) {
             PhotoKind.Image -> {
                 val image = file(photo, MediaRole.Image, progress)
                 withContext(Dispatchers.IO) { PhotoArchive.save(app, photo, image, null) }
@@ -768,7 +830,8 @@ class AppModel(private val app: Application) {
                 val video = file(photo, MediaRole.Video, progress)
                 withContext(Dispatchers.IO) { PhotoArchive.save(app, photo, null, video) }
             }
-        }.also { if (refreshDevice) libraryRevision++ }
+        }
+        if (refreshDevice) libraryRevision++
     }
 
     suspend fun cacheSizeText(): String = withContext(Dispatchers.IO) {
@@ -794,13 +857,26 @@ class AppModel(private val app: Application) {
 
     private suspend fun fetch(type: LibraryRequests.Load, silent: Boolean = false): String? {
         val reset = type != LibraryRequests.Load.More
+        val changes = linkedMapOf<String, CloudPhoto>()
+        val namesAtStart = deviceNameRevision
         try {
             val base = sessionUrl() ?: throw ApiException.BadUrl()
             val kind = filter.kindQuery
+            val deviceId = deviceFilter?.id
             val cursor = if (reset) null else nextBefore
             val page = libraryRequests.load(type) {
-                withContext(Dispatchers.IO) { client.listPhotos(base, kind, cursor) }
+                uploadsDuringFetch = changes
+                withContext(Dispatchers.IO) { client.listPhotos(base, kind, cursor, deviceId) }
             } ?: return null
+            if (page.devices == null && deviceId != null) {
+                // 旧服务会忽略设备参数，不能把全库内容显示在某个设备下面。
+                deviceFilter = null
+                if (!reset) {
+                    reloadFilter()
+                    return null
+                }
+            }
+            if (namesAtStart == deviceNameRevision) updateDeviceChoices(page.devices)
             libraryError = null
             if (reset) {
                 resetPhotos()
@@ -808,8 +884,10 @@ class AppModel(private val app: Application) {
             }
             appendPage(page.items)
             nextBefore = page.nextBefore
-            total = page.total
-            liveCount = page.liveCount
+            // 请求发出后，另一条上传可能刚补齐旧照片的设备。较早的分页结果不能撤销这次归类。
+            total = if (changes.isEmpty()) page.total else maxOf(total, page.total)
+            liveCount = if (changes.isEmpty()) page.liveCount else maxOf(liveCount, page.liveCount)
+            changes.values.forEach { place(it, countNew = false) }
             return null
         } catch (error: CancellationException) {
             throw error
@@ -817,6 +895,8 @@ class AppModel(private val app: Application) {
             val message = error.message ?: "同步失败，请重试"
             if (!silent && (type != LibraryRequests.Load.Refresh || photos.isEmpty())) libraryError = message
             return message
+        } finally {
+            if (uploadsDuringFetch === changes) uploadsDuringFetch = null
         }
     }
 
@@ -891,15 +971,18 @@ class AppModel(private val app: Application) {
         val identifier = jobById(jobId)?.localIdentifier ?: return
         val savedDir = jobById(jobId)?.exportDirectory
         var untrackedExport: File? = null
+        var upgradedMotion = false
         try {
             jobById(jobId)?.let { resolveTitle(it) }
             coroutineContext.ensureActive()
             val exported = withContext(Dispatchers.IO) {
                 val reused = savedDir?.let { readExport(File(it)) }
                 if (reused != null) {
-                    reused
+                    val cached = PhotoArchive.recoverTime(app, Uri.parse(identifier), reused.bundle)
+                    if (reused.needsMotionCheck) {
+                        checkCachedMotion(cached).also { upgradedMotion = it.kind == PhotoKind.Live }
+                    } else cached
                 } else {
-                    if (savedDir != null) File(savedDir).deleteRecursively()
                     val exportContext = coroutineContext
                     PhotoArchive.export(app, Uri.parse(identifier)) { phaseName, value ->
                         exportContext.ensureActive()
@@ -912,9 +995,13 @@ class AppModel(private val app: Application) {
             }
             if (!current(jobId, token)) return
             val previousSession = jobById(jobId)?.uploadSession
-            val session = previousSession ?: jobId
+            // 旧会话里可能已有普通图的分块，不能续传为实况图。
+            val session = if (upgradedMotion) UUID.randomUUID().toString() else previousSession ?: jobId
             rememberUpload(jobId, token, session, exported.directory.absolutePath)
             untrackedExport = null
+            if (upgradedMotion && previousSession != null) {
+                scope.launch(Dispatchers.IO) { client.deleteUpload(previousSession, base) }
+            }
             coroutineContext.ensureActive()
             if (phase != Phase.Library) return
             updateUpload(jobId, token, "正在核对", 0.72)
@@ -924,27 +1011,34 @@ class AppModel(private val app: Application) {
             val photo = transfer(jobId, token, base, exported, digest, session)
             coroutineContext.ensureActive()
             if (!current(jobId, token) || phase != Phase.Library) return
+            if (exported.kind == PhotoKind.Live && (photo.kind != PhotoKind.Live || !photo.hasImage || !photo.hasVideo)) {
+                throw ArchiveException("云册未确认实况静图和视频均已保存，请重试。")
+            }
             // 批量上传历史照片时，不占用解码资源和缓存去准备首屏以外的项目。
-            if ((filter.kindQuery == null || filter.kindQuery == photo.kind.wire) &&
+            if (matchesFilters(photo) &&
                 (photos.size < 40 || photoOrder.compare(photo, photos[39]) < 0)
             ) {
                 thumbnails.retainUploadedPreview(photo, exported)
                 if (!current(jobId, token) || phase != Phase.Library) return
             }
             if (photo.deduped) {
-                updateUpload(jobId, token, "已在云册", 1.0)
+                val status = if (photo.kind == PhotoKind.Live) "实况图已在云册" else "已在云册"
+                updateUpload(jobId, token, status, 1.0)
                 kotlinx.coroutines.yield()
             } else {
-                log("${jobTitle(jobId)}：上传完成")
+                val status = if (photo.kind == PhotoKind.Live) "实况图上传完成" else "上传完成"
+                log("${jobTitle(jobId)}：$status")
             }
             clearSpeed(jobId)
             // 成功后一次性从界面移除，落盘不随此时到达的「全部暂停」一起取消。
             scope.launch { uploadStore.remove(listOf(jobId)) }
             removeJob(jobId)
+            uploadsDuringFetch?.put(photo.id, photo)
             place(photo)
             scope.launch(Dispatchers.IO) {
                 exported.directory.deleteRecursively()
-                if (previousSession != null && photo.deduped) client.deleteUpload(previousSession, base)
+                if (savedDir != null && savedDir != exported.directory.absolutePath) File(savedDir).deleteRecursively()
+                if (previousSession == session && photo.deduped) client.deleteUpload(session, base)
             }
         } catch (error: CancellationException) {
             if (current(jobId, token)) clearSpeed(jobId)
@@ -1163,15 +1257,54 @@ class AppModel(private val app: Application) {
         syncService()
     }
 
-    private fun place(photo: CloudPhoto) {
-        if (photo.id in byPhoto) return
-        if (!photo.deduped) {
+    private fun matchesFilters(photo: CloudPhoto): Boolean =
+        (filter.kindQuery == null || filter.kindQuery == photo.kind.wire) && photo.devices.includesDevice(deviceFilter)
+
+    // 删除最后一张或给旧照片补录设备后，合并刷新菜单，避免批量操作时每项都重新拉取列表。
+    private fun refreshDeviceChoices() {
+        if (uploadDevices == null) return
+        val base = sessionUrl() ?: return
+        deviceRefresh?.cancel()
+        deviceRefresh = scope.launch {
+            delay(500)
+            try {
+                val page = client.listPhotos(base, kind = null, before = null, limit = 1)
+                if (sessionUrl() == base && page.devices != null) updateDeviceChoices(page.devices)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: ApiException) {
+                // 下次翻页或手动刷新时再同步设备，不影响已完成的上传和删除。
+            }
+        }
+    }
+
+    private fun place(photo: CloudPhoto, countNew: Boolean = true) {
+        uploadDevices?.let { current ->
+            val updated = current.withDevices(photo.devices)
+            updateDeviceChoices(updated)
+            if (updated.size != current.size || photo.deduped && current.any { it.id == UploadDevice.UNKNOWN }) {
+                refreshDeviceChoices()
+            }
+        }
+        val previous = byPhoto[photo.id]
+        if (previous != null) {
+            if (previous.devices == photo.devices && (previous.takenAt != null || photo.takenAt == null)) return
+            removeFromTimeline(photo.id)
+        } else if (countNew && !photo.deduped) {
             total += 1
             if (photo.kind == PhotoKind.Live) liveCount += 1
         }
-        if (filter.kindQuery != null && filter.kindQuery != photo.kind.wire) return
+        if (!matchesFilters(photo)) {
+            if (photo.id in selection) selection.toggle(photo.id)
+            if (previous != null && photos.isEmpty() && nextBefore != null) loadMore()
+            return
+        }
+        insertSorted(photo, skipBeyondPage = previous == null && nextBefore != null)
+    }
+
+    private fun insertSorted(photo: CloudPhoto, skipBeyondPage: Boolean = false) {
         val index = photos.binarySearch(photo, photoOrder).let { if (it >= 0) it else -it - 1 }
-        if (index == photos.size && nextBefore != null) return
+        if (skipBeyondPage && index == photos.size) return
         byPhoto[photo.id] = photo
         photos.add(index, photo)
         val section = sectionIndex(photo)
@@ -1229,8 +1362,23 @@ class AppModel(private val app: Application) {
         }
     }
 
+    private suspend fun checkCachedMotion(cached: ExportBundle): ExportBundle {
+        val checked = PhotoArchive.upgradeCachedMotion(cached)
+        try {
+            coroutineContext.ensureActive()
+            storeExport(checked)
+        } catch (error: Exception) {
+            // 原目录仍由队列持有，清单未更新时只清理本次拆出的新文件。
+            if (checked.image != cached.image) checked.image?.delete()
+            if (checked.video != cached.video) checked.video?.delete()
+            throw error
+        }
+        return checked
+    }
+
     private fun storeExport(bundle: ExportBundle) {
         val json = JSONObject()
+            .put("motionVersion", MOTION_VERSION)
             .put("kind", bundle.kind.wire)
             .put("width", bundle.width)
             .put("height", bundle.height)
@@ -1252,10 +1400,19 @@ class AppModel(private val app: Application) {
         bundle.contentId?.let { json.put("contentId", it) }
         bundle.latitude?.let { json.put("latitude", it) }
         bundle.longitude?.let { json.put("longitude", it) }
-        File(bundle.directory, "export.json").writeText(json.toString())
+        // 在原目录写完后再原子替换，避免空间不足或中断时破坏仍可重试的旧清单。
+        val staged = File.createTempFile("export-", ".tmp", bundle.directory)
+        try {
+            staged.writeText(json.toString())
+            check(staged.renameTo(File(bundle.directory, "export.json"))) { "无法保存上传清单，请重试" }
+        } finally {
+            staged.delete()
+        }
     }
 
-    private fun readExport(directory: File): ExportBundle? {
+    private data class CachedExport(val bundle: ExportBundle, val needsMotionCheck: Boolean)
+
+    private fun readExport(directory: File): CachedExport? {
         val manifest = File(directory, "export.json")
         if (!manifest.isFile) return null
         val json = runCatching { JSONObject(manifest.readText()) }.getOrNull() ?: return null
@@ -1272,10 +1429,11 @@ class AppModel(private val app: Application) {
         val thumbnail = file("thumbnail")
         if (json.has("image") && image == null) return null
         if (json.has("video") && video == null) return null
-        if (json.has("thumbnail") && thumbnail == null) return null
         val kind = PhotoKind.from(json.optString("kind"))
         if (kind != PhotoKind.Video && image == null || kind != PhotoKind.Image && video == null) return null
-        return ExportBundle(
+        val needsMotionCheck = kind == PhotoKind.Image && json.optInt("motionVersion") < MOTION_VERSION
+        if (json.has("thumbnail") && thumbnail == null && !needsMotionCheck) return null
+        val bundle = ExportBundle(
             directory = directory,
             kind = kind,
             image = image,
@@ -1293,6 +1451,7 @@ class AppModel(private val app: Application) {
             latitude = if (json.has("latitude")) json.getDouble("latitude") else null,
             longitude = if (json.has("longitude")) json.getDouble("longitude") else null,
         )
+        return CachedExport(bundle, needsMotionCheck)
     }
 
     private fun failUpload(id: String, token: Int, message: String) {

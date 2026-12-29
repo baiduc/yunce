@@ -6,7 +6,6 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import com.yunce.photo.media.PhotoArchive
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 import kotlin.coroutines.coroutineContext
@@ -20,7 +19,6 @@ internal data class BatchResult(
     val succeeded: Int,
     val failed: Int,
     val skipped: Int,
-    val separate: Int,
     val error: String?,
 )
 
@@ -73,7 +71,7 @@ internal class LibrarySelection {
 
     suspend fun run(
         action: LibraryAction,
-        process: suspend (CloudPhoto, (Double) -> Unit) -> PhotoArchive.Saved?,
+        process: suspend (CloudPhoto, (Double) -> Unit) -> Unit,
     ): BatchResult? {
         val batch = pending?.takeIf { it.action == action } ?: return null
         running = batch
@@ -82,17 +80,15 @@ internal class LibrarySelection {
         fraction = 0f
         stopping = false
         var failed = 0
-        var separate = 0
         var error: String? = null
         try {
             for ((index, photo) in batch.photos.withIndex()) {
                 coroutineContext.ensureActive()
                 if (stopping) break
                 try {
-                    val saved = process(photo) { value ->
+                    process(photo) { value ->
                         if (running === batch && index == completed) fraction = value.toFloat().coerceIn(0f, 1f)
                     }
-                    if (saved == PhotoArchive.Saved.Separate) separate++
                     ids.remove(photo.id)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -103,7 +99,7 @@ internal class LibrarySelection {
                 completed++
                 fraction = 0f
             }
-            return BatchResult(action, completed - failed, failed, batch.photos.size - completed, separate, error)
+            return BatchResult(action, completed - failed, failed, batch.photos.size - completed, error)
                 .also { result = it }
         } finally {
             running = null

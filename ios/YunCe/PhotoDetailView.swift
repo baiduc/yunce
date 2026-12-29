@@ -688,6 +688,7 @@ struct PhotoDetailView: View {
 
 private struct PhotoInfoSheet: View {
     var photo: CloudPhoto
+    @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var coordinate: CLLocationCoordinate2D?
     @State private var place: String?
@@ -739,6 +740,12 @@ private struct PhotoInfoSheet: View {
                     info("时长", YunCeFormat.duration(duration))
                 }
                 info("时间", YunCeFormat.fullDate(photo.displayDate, weekday: true))
+                if let devices = photo.devices {
+                    let labels = devices.map { device in
+                        model.uploadDevices?.first { $0.id == device.id }?.name ?? device.name
+                    }
+                    info("上传设备", labels.isEmpty ? UploadDevice.unknown.name : labels.joined(separator: "、"))
+                }
                 if let name = photo.imageFilename {
                     info("静图", name)
                 }

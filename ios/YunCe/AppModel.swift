@@ -7,7 +7,7 @@ import SwiftUI
 
 struct DeviceMedia: Identifiable, Hashable, Sendable {
     let id: String
-    let video: Bool
+    let kind: PhotoKind
 
     static func read() -> [DeviceMedia] {
         let options = PHFetchOptions()
@@ -25,7 +25,15 @@ struct DeviceMedia: Identifiable, Hashable, Sendable {
                 stop.pointee = true
                 return
             }
-            found.append(DeviceMedia(id: asset.localIdentifier, video: asset.mediaType == .video))
+            let kind: PhotoKind
+            if asset.mediaType == .video {
+                kind = .video
+            } else if asset.mediaSubtypes.contains(.photoLive) {
+                kind = .live
+            } else {
+                kind = .image
+            }
+            found.append(DeviceMedia(id: asset.localIdentifier, kind: kind))
         }
         return found
     }
@@ -218,6 +226,7 @@ final class AppModel {
     private(set) var photos: [CloudPhoto] = []
     private(set) var sections: [PhotoSection] = []
     @ObservationIgnored private var byPhoto: [String: CloudPhoto] = [:]
+    @ObservationIgnored private var uploadsDuringFetch: [String: CloudPhoto]?
 
     private func resetPhotos() {
         photos.removeAll()
@@ -230,6 +239,11 @@ final class AppModel {
             guard byPhoto[photo.id] == nil else { return false }
             byPhoto[photo.id] = photo
             return true
+        }
+        // 重复上传补齐时间后，之前已显示的项目可能排到这一页中间。
+        if let first = fresh.first, let last = photos.last, first.isNewer(than: last) {
+            for photo in fresh { insertSorted(photo) }
+            return
         }
         photos.append(contentsOf: fresh)
         for section in fresh.groupedByDay() {
@@ -261,6 +275,10 @@ final class AppModel {
     var total = 0
     var liveCount = 0
     var filter: LibraryFilter = .all
+    private(set) var uploadDevices: [UploadDevice]?
+    private(set) var deviceFilter: UploadDevice?
+    @ObservationIgnored private var deviceRefresh: Task<Void, Never>?
+    @ObservationIgnored private var deviceNameRevision = 0
     var isLoading = false
     var isLoadingMore = false
     var nextBefore: String?
@@ -281,7 +299,7 @@ final class AppModel {
     @ObservationIgnored private var parallelism = UploadParallelism()
     let thumbnails = ThumbnailStore()
 
-    private let client = APIClient()
+    private let client: APIClient
     private let defaults = UserDefaults.standard
     private var bootstrapped = false
     @ObservationIgnored private var restoration: Task<Void, Never>?
@@ -320,6 +338,7 @@ final class AppModel {
 
     private enum Keys {
         static let server = "yunce.serverURL"
+        static let uploadDevice = "yunce.uploadDeviceID"
         static let concurrency = "yunce.uploadConcurrency"
         static let preloadLibrary = "yunce.preloadLibrary"
         static let pausedServer = "yunce.pausedUploadServer"
@@ -327,6 +346,11 @@ final class AppModel {
 
     init() {
         let stored = UserDefaults.standard
+        let savedID = stored.string(forKey: Keys.uploadDevice).flatMap { UUID(uuidString: $0) }
+        let id = (savedID ?? UUID()).uuidString.lowercased()
+        if savedID == nil { stored.set(id, forKey: Keys.uploadDevice) }
+        let name = UploadDevice.modelName(fallback: UIDevice.current.model)
+        client = APIClient(device: UploadDevice(id: id, name: name))
         let server = stored.string(forKey: Keys.server) ?? ""
         preloadLibrary = stored.bool(forKey: Keys.preloadLibrary)
         serverURL = server
@@ -499,7 +523,14 @@ final class AppModel {
         resetPhotos()
         total = 0
         liveCount = 0
+        filter = .all
+        deviceFilter = nil
+        uploadDevices = nil
+        deviceRefresh?.cancel()
+        uploadsDuringFetch = nil
         nextBefore = nil
+        isLoading = false
+        isLoadingMore = false
         phase = .connect
         refreshLibraryAccess()
         queue = []
@@ -523,7 +554,7 @@ final class AppModel {
         isLoadingMore = false
         let current = generation
         thumbnails.retryFailed()
-        if photos.isEmpty { isLoading = true }
+        isLoading = true
         defer { if current == self.generation { isLoading = false } }
         await fetch(reset: true, generation: current)
     }
@@ -536,12 +567,46 @@ final class AppModel {
         await fetch(reset: false, generation: current, silently: silently)
     }
 
-    func setFilter(_ newFilter: LibraryFilter) async {
-        guard libraryBatch == nil, newFilter != filter else { return }
+    func setFilter(_ newFilter: LibraryFilter, device: UploadDevice?) async {
+        guard libraryBatch == nil, newFilter != filter || device?.id != deviceFilter?.id else { return }
+        if let device, device.id != deviceFilter?.id, uploadDevices?.contains(where: { $0.id == device.id }) != true { return }
         filter = newFilter
+        deviceFilter = device
         resetPhotos()
         nextBefore = nil
         await reload()
+    }
+
+    func renameDevice(_ device: UploadDevice, name: String) async throws {
+        guard let base = sessionContext() else { throw APIError.badURL }
+        let choices = try await client.renameDevice(base: base, id: device.id, name: name)
+        guard base == sessionContext() else { return }
+        deviceRefresh?.cancel()
+        deviceNameRevision += 1
+        updateDevices(choices)
+    }
+
+    private func updateDevices(_ choices: [UploadDevice]?) {
+        uploadDevices = choices
+        if let selected = deviceFilter {
+            deviceFilter = choices?.first { $0.id == selected.id } ?? selected
+        }
+    }
+
+    private func refreshDeviceChoices() {
+        guard uploadDevices != nil, let base = sessionContext() else { return }
+        deviceRefresh?.cancel()
+        deviceRefresh = Task {
+            do {
+                try await Task.sleep(for: .milliseconds(500))
+                let page = try await client.listPhotos(base: base, kind: nil, deviceID: nil, before: nil, limit: 1)
+                if !Task.isCancelled, base == sessionContext(), let devices = page.devices {
+                    updateDevices(devices)
+                }
+            } catch {
+                // 下次刷新相册时会重新同步菜单。
+            }
+        }
     }
 
     var canReadLibrary: Bool { libraryAccess == .authorized || libraryAccess == .limited }
@@ -770,9 +835,7 @@ final class AppModel {
         ensureDrain()
     }
 
-    func delete(_ photo: CloudPhoto) async throws {
-        guard let context = sessionContext() else { throw APIError.badURL }
-        try await client.delete(photoID: photo.id, base: context)
+    private func removeFromTimeline(_ photo: CloudPhoto) {
         photos.removeAll { $0.id == photo.id }
         byPhoto[photo.id] = nil
         let day = Calendar.current.startOfDay(for: photo.displayDate)
@@ -780,6 +843,14 @@ final class AppModel {
             sections[i].photos.removeAll { $0.id == photo.id }
             if sections[i].photos.isEmpty { sections.remove(at: i) }
         }
+    }
+
+    func delete(_ photo: CloudPhoto) async throws {
+        guard let context = sessionContext() else { throw APIError.badURL }
+        try await client.delete(photoID: photo.id, base: context)
+        guard context == sessionContext() else { return }
+        removeFromTimeline(byPhoto[photo.id] ?? photo)
+        refreshDeviceChoices()
         total = max(0, total - 1)
         if photo.kind == .live { liveCount = max(0, liveCount - 1) }
         thumbnails.remove(photo.id)
@@ -839,6 +910,7 @@ final class AppModel {
         // 让批处理开始前的刷新、分页结果失效，避免已删除的项目被旧响应重新插回列表。
         generation += 1
         let revision = generation
+        uploadsDuringFetch = nil
         isLoading = false
         isLoadingMore = false
         if action == .download, !(await ensureLibraryAccess()) {
@@ -903,21 +975,41 @@ final class AppModel {
             if !silently { banner = APIError.badURL.errorDescription }
             return
         }
+        uploadsDuringFetch = [:]
+        let namesAtStart = deviceNameRevision
+        defer { if generation == self.generation { uploadsDuringFetch = nil } }
         do {
             let page = try await client.listPhotos(
                 base: context,
                 kind: filter.kindQuery,
+                deviceID: deviceFilter?.id,
                 before: reset ? nil : nextBefore
             )
             guard generation == self.generation else { return }
+            if namesAtStart == deviceNameRevision { updateDevices(page.devices) }
+            if deviceFilter != nil && page.devices == nil {
+                // 旧服务器会忽略设备参数，重新从全部设备的第一页开始。
+                deviceFilter = nil
+                resetPhotos()
+                nextBefore = nil
+                await fetch(reset: true, generation: generation, silently: silently)
+                return
+            }
             if reset {
                 resetPhotos()
                 banner = nil
             }
             appendPage(page.items)
             nextBefore = page.nextBefore
-            total = page.total
-            liveCount = page.liveCount
+            // 列表快照可能早于同时完成的上传，不能将更新过设备的照片覆盖回旧状态。
+            if let changes = uploadsDuringFetch, !changes.isEmpty {
+                total = max(total, page.total)
+                liveCount = max(liveCount, page.liveCount)
+                for photo in changes.values { place(photo, countNew: false) }
+            } else {
+                total = page.total
+                liveCount = page.liveCount
+            }
         } catch is CancellationError {
             return
         } catch {
@@ -1083,6 +1175,7 @@ final class AppModel {
             if let session = job.uploadSession, photo.deduped {
                 Task { await self.client.deleteUpload(id: session, base: context) }
             }
+            uploadsDuringFetch?[photo.id] = photo
             place(photo)
         } catch is CancellationError {
             guard inflight[jobID]?.token == token else { return }
@@ -1451,24 +1544,49 @@ final class AppModel {
         endBackgroundWindow()
     }
 
-    private func place(_ photo: CloudPhoto) {
-        guard byPhoto[photo.id] == nil else { return }
-        if !photo.deduped {
+    private func place(_ photo: CloudPhoto, countNew: Bool = true) {
+        if let devices = photo.devices, var choices = uploadDevices {
+            for device in devices {
+                if let index = choices.firstIndex(where: { $0.id == device.id }) {
+                    choices[index] = device
+                } else {
+                    choices.append(device)
+                }
+                if deviceFilter?.id == device.id { deviceFilter = device }
+            }
+            let added = choices.count != uploadDevices?.count
+            if choices != uploadDevices { uploadDevices = choices }
+            if added || (photo.deduped && choices.contains(UploadDevice.unknown)) {
+                refreshDeviceChoices()
+            }
+        }
+        let previous = byPhoto[photo.id]
+        if let previous {
+            if previous.devices == photo.devices && previous.takenAt == photo.takenAt { return }
+            removeFromTimeline(previous)
+        } else if countNew && !photo.deduped {
             total += 1
             if photo.kind == .live { liveCount += 1 }
         }
-        guard filter == .all || filter.rawValue == photo.kind.rawValue else { return }
-        func before(_ other: CloudPhoto) -> Bool {
-            photo.displayDate == other.displayDate ? photo.id > other.id : photo.displayDate > other.displayDate
+        guard (filter == .all || filter.rawValue == photo.kind.rawValue), photo.matches(deviceFilter) else {
+            // 旧照片补上上传设备后会从“未知设备”移出。
+            if previous != nil && photos.isEmpty && nextBefore != nil {
+                Task { await self.loadMore() }
+            }
+            return
         }
-        let index = insertionIndex(photos, before: before)
-        if index == photos.count && nextBefore != nil { return }
+        insertSorted(photo, skipBeyondPage: previous == nil && nextBefore != nil)
+    }
+
+    private func insertSorted(_ photo: CloudPhoto, skipBeyondPage: Bool = false) {
+        let index = insertionIndex(photos, before: photo.isNewer(than:))
+        if index == photos.count && skipBeyondPage { return }
         byPhoto[photo.id] = photo
         photos.insert(photo, at: index)
         let day = Calendar.current.startOfDay(for: photo.displayDate)
         let section = insertionIndex(sections) { $0.day <= day }
         if section < sections.count && sections[section].day == day {
-            let offset = insertionIndex(sections[section].photos, before: before)
+            let offset = insertionIndex(sections[section].photos, before: photo.isNewer(than:))
             sections[section].photos.insert(photo, at: offset)
         } else {
             sections.insert(PhotoSection(day: day, photos: [photo]), at: section)

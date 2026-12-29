@@ -1,6 +1,5 @@
 package com.yunce.photo.model
 
-import com.yunce.photo.media.PhotoArchive.Saved
 import com.yunce.photo.model.LibraryAction.Delete
 import com.yunce.photo.model.LibraryAction.Download
 import kotlinx.coroutines.CancellationException
@@ -64,7 +63,6 @@ class LibrarySelectionTest {
             assertFalse(selection.prepare(Delete, grid))
             selection.clear()
             grid.remove(photo)
-            null
         }
         assertEquals(2, result!!.succeeded)
         assertEquals(listOf("new", "video"), grid.map { it.id })
@@ -73,7 +71,7 @@ class LibrarySelectionTest {
     }
 
     @Test
-    fun failedDownloadsStaySelectedAndSeparateLiveSavesCountOnce() = runBlocking {
+    fun failedDownloadsStaySelectedAndLivePhotoCountsOnce() = runBlocking {
         selection.toggleAll(photos)
         selection.prepare(Download, photos)
         var delayed: ((Double) -> Unit)? = null
@@ -83,20 +81,28 @@ class LibrarySelectionTest {
             progress(0.5)
             assertEquals(0.5f, selection.fraction)
             delayed = progress
-            when (photo.kind) {
-                PhotoKind.Image -> error("连接失败")
-                PhotoKind.Live -> Saved.Separate
-                PhotoKind.Video -> Saved.Original
-            }
+            if (photo.kind == PhotoKind.Image) error("连接失败")
         }
-        assertEquals(BatchResult(Download, 2, 1, 0, 1, "连接失败"), result)
+        assertEquals(BatchResult(Download, 2, 1, 0, "连接失败"), result)
         assertEquals(1, selection.count)
         assertTrue("image" in selection)
         selection.dismissResult()
         selection.prepare(Download, photos)
         assertEquals(listOf("image"), selection.pending!!.photos.map { it.id })
-        selection.run(Download) { _, _ -> Saved.Original }
+        selection.run(Download) { _, _ -> }
         assertFalse(selection.active)
+    }
+
+    @Test
+    fun failedMotionPhotoIsNotCountedAsSavedAndCanBeRetried() = runBlocking {
+        selection.toggleAll(photos)
+        selection.prepare(Download, photos)
+        val result = selection.run(Download) { photo, _ ->
+            if (photo.kind == PhotoKind.Live) error("实况视频转换失败")
+        }
+        assertEquals(BatchResult(Download, 2, 1, 0, "实况视频转换失败"), result)
+        assertTrue(selection.prepare(Download, photos))
+        assertEquals(listOf("live"), selection.pending!!.photos.map { it.id })
     }
 
     @Test
@@ -105,9 +111,8 @@ class LibrarySelectionTest {
         selection.prepare(Delete, photos)
         val result = selection.run(Delete) { _, _ ->
             selection.stopAfterCurrent()
-            null
         }
-        assertEquals(BatchResult(Delete, 1, 0, 2, 0, null), result)
+        assertEquals(BatchResult(Delete, 1, 0, 2, null), result)
         assertFalse("image" in selection)
         assertTrue("live" in selection && "video" in selection)
     }

@@ -23,6 +23,7 @@ struct LibraryView: View {
             if selecting { selectionHeader } else { header }
             filters.disabled(selecting)
             content
+                .id(model.deviceFilter?.id)
         }
         .onAppear { model.prepareDeviceLibrary() }
         .onChange(of: !selected.isEmpty && model.libraryBatch == nil ? model.photos : []) {
@@ -196,11 +197,21 @@ struct LibraryView: View {
     }
 
     private var filters: some View {
+        VStack(spacing: 0) {
+            mediaFilters
+            if let devices = model.uploadDevices {
+                deviceMenu(devices)
+            }
+        }
+        .padding(.bottom, 10)
+    }
+
+    private var mediaFilters: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(LibraryFilter.allCases) { filter in
                     Button {
-                        Task { await model.setFilter(filter) }
+                        Task { await model.setFilter(filter, device: model.deviceFilter) }
                     } label: {
                         HStack(spacing: 5) {
                             if filter == .live {
@@ -223,7 +234,51 @@ struct LibraryView: View {
                 }
             }
             .padding(.horizontal, 18)
-            .padding(.bottom, 12)
+            .padding(.vertical, 1)
+        }
+    }
+
+    private func deviceMenu(_ devices: [UploadDevice]) -> some View {
+        let selected = model.deviceFilter
+        let title = selected?.name ?? "全部设备"
+        return Menu {
+            deviceOption(nil)
+            ForEach(devices) { device in
+                deviceOption(device)
+            }
+        } label: {
+            HStack(spacing: 8) {
+                Text("上传设备")
+                    .foregroundStyle(Theme.muted)
+                    .fixedSize()
+                Spacer(minLength: 0)
+                Text(title)
+                    .fontWeight(.medium)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Image(systemName: "chevron.down")
+                    .font(.caption.weight(.semibold))
+            }
+            .font(.subheadline)
+            .foregroundStyle(selected == nil ? Theme.ink : Theme.live)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .padding(.horizontal, 18)
+        .accessibilityLabel("上传设备")
+        .accessibilityValue(title)
+    }
+
+    private func deviceOption(_ device: UploadDevice?) -> some View {
+        let title = device?.name ?? "全部设备"
+        return Button {
+            Task { await model.setFilter(model.filter, device: device) }
+        } label: {
+            if device?.id == model.deviceFilter?.id {
+                Label(title, systemImage: "checkmark")
+            } else {
+                Text(title)
+            }
         }
     }
 
@@ -290,6 +345,13 @@ struct LibraryView: View {
                     .foregroundStyle(Theme.muted)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 36)
+                if model.deviceFilter != nil {
+                    Button("查看全部设备") {
+                        Task { await model.setFilter(model.filter, device: nil) }
+                    }
+                    .foregroundStyle(Theme.live)
+                    .disabled(selecting)
+                }
                 if let banner = model.banner {
                     Text(banner)
                         .font(.footnote)
@@ -308,7 +370,8 @@ struct LibraryView: View {
     }
 
     private var emptyTitle: String {
-        switch model.filter {
+        if model.deviceFilter != nil { return "没有符合条件的内容" }
+        return switch model.filter {
         case .all: "相册还是空的"
         case .live: "还没有实况图"
         case .image: "还没有照片"
@@ -317,7 +380,8 @@ struct LibraryView: View {
     }
 
     private var emptyMessage: String {
-        switch model.filter {
+        if model.deviceFilter != nil { return "试试其他分类，或将上传设备切换到「全部设备」。" }
+        return switch model.filter {
         case .all: "从 iPhone 相册上传。实况图会保持可以按住播放。"
         case .live: "上传时选一张带实况标记的照片。"
         case .image, .video: "这个分类里还没有内容。"
@@ -864,13 +928,18 @@ private struct DeviceCell: View {
                 }
             }
             .overlay(alignment: .bottomLeading) {
-                if item.video {
-                    Image(systemName: "play.fill")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(Theme.ink)
-                        .padding(5)
-                        .background(Theme.bg.opacity(0.82), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        .padding(6)
+                if item.kind != .image {
+                    HStack(spacing: 3) {
+                        Image(systemName: item.kind == .live ? "livephoto" : "play.fill")
+                        Text(item.kind == .live ? "实况" : "视频")
+                    }
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Theme.ink)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
+                    .background(Theme.bg.opacity(0.82), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .padding(6)
+                    .allowsHitTesting(false)
                 }
             }
             .overlay(alignment: .topTrailing) {
@@ -890,7 +959,7 @@ private struct DeviceCell: View {
             }
             .contentShape(Rectangle())
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(item.video ? "视频" : "照片")
+            .accessibilityLabel(item.kind.title)
             .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
             .accessibilityAction { onTap() }
             .onTapGesture(perform: onTap)

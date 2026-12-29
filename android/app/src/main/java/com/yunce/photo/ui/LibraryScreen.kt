@@ -12,6 +12,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -22,20 +23,26 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.SnackbarDuration
@@ -62,11 +69,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.Image
@@ -84,6 +93,7 @@ import com.yunce.photo.model.CloudPhoto
 import com.yunce.photo.model.LibraryAction
 import com.yunce.photo.model.LibraryFilter
 import com.yunce.photo.model.PhotoKind
+import com.yunce.photo.model.UploadDevice
 
 internal fun librarySettingsIntent(context: Context) =
     Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null))
@@ -198,8 +208,11 @@ fun LibraryScreen(model: AppModel) {
                 }
             }
         }
+        model.uploadDevices?.let { devices ->
+            UploadDeviceMenu(devices, model.deviceFilter, enabled = !selection.active, onSelect = model::selectDevice)
+        }
         Box(Modifier.fillMaxWidth().weight(1f)) {
-            key(model.filter) {
+            key(model.filter, model.deviceFilter?.id) {
                 if ((model.isLoading || model.isLoadingMore) && model.photos.isEmpty()) {
                     Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
                         CircularProgressIndicator(color = colors.live)
@@ -253,6 +266,65 @@ fun LibraryScreen(model: AppModel) {
         )
     }
 
+}
+
+@Composable
+private fun UploadDeviceMenu(
+    devices: List<UploadDevice>,
+    current: UploadDevice?,
+    enabled: Boolean,
+    onSelect: (UploadDevice?) -> Unit,
+) {
+    val colors = palette()
+    var expanded by remember(enabled) { mutableStateOf(false) }
+    Box(Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, bottom = 6.dp)) {
+        Row(
+            Modifier.fillMaxWidth()
+                .alpha(if (enabled) 1f else 0.55f)
+                .clip(RoundedCornerShape(12.dp))
+                .background(colors.elevated)
+                .clickable(enabled = enabled, role = Role.Button) { expanded = true }
+                .heightIn(min = 48.dp)
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text("上传设备", color = colors.muted, fontSize = 14.sp)
+            Text(
+                current?.name ?: "全部设备",
+                modifier = Modifier.weight(1f),
+                color = colors.ink,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+                textAlign = TextAlign.End,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Icon(Icons.Filled.KeyboardArrowDown, contentDescription = null, tint = colors.ink, modifier = Modifier.size(20.dp))
+        }
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            modifier = Modifier.widthIn(min = 200.dp),
+            containerColor = colors.bg,
+        ) {
+            (listOf<UploadDevice?>(null) + devices).forEach { device ->
+                val checked = current?.id == device?.id
+                DropdownMenuItem(
+                    text = { Text(device?.name ?: "全部设备", color = colors.ink) },
+                    modifier = Modifier.semantics { selected = checked },
+                    trailingIcon = {
+                        if (checked) Icon(Icons.Filled.Check, contentDescription = null, tint = colors.ink)
+                    },
+                    enabled = enabled,
+                    onClick = {
+                        expanded = false
+                        if (!checked) onSelect(device)
+                    },
+                )
+            }
+        }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -309,16 +381,18 @@ private fun RefreshableLibrary(model: AppModel, onOpen: (CloudPhoto) -> Unit) {
 private fun EmptyLibrary(model: AppModel, refreshing: Boolean, onRetry: () -> Unit) {
     val colors = palette()
     val error = model.libraryError
+    val device = model.deviceFilter
     val title = when (model.filter) {
-        LibraryFilter.All -> "相册还是空的"
+        LibraryFilter.All -> if (device == null) "相册还是空的" else "还没有照片或视频"
         LibraryFilter.Live -> "还没有实况图"
         LibraryFilter.Image -> "还没有照片"
         LibraryFilter.Video -> "还没有视频"
     }
-    val message = when (model.filter) {
-        LibraryFilter.All -> "从手机相册上传。实况图会保持可以按住播放。"
-        LibraryFilter.Live -> "上传时选一张动态照片，或一张带实况标记的照片。"
-        LibraryFilter.Image, LibraryFilter.Video -> "这个分类里还没有内容。"
+    val message = when {
+        device != null -> "当前只显示「${device.name}」上传的内容。"
+        model.filter == LibraryFilter.All -> "从手机相册上传。实况图会保持可以按住播放。"
+        model.filter == LibraryFilter.Live -> "上传时选一张动态照片，或一张带实况标记的照片。"
+        else -> "这个分类里还没有内容。"
     }
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(top = 72.dp),
@@ -330,6 +404,8 @@ private fun EmptyLibrary(model: AppModel, refreshing: Boolean, onRetry: () -> Un
         Text(error ?: message, color = colors.muted, fontSize = 14.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(horizontal = 36.dp, vertical = 8.dp))
         if (error != null) {
             TextButton(onClick = onRetry, enabled = !refreshing) { Text("重试") }
+        } else if (device != null) {
+            TextButton(onClick = { model.selectDevice(null) }, enabled = !model.selection.active) { Text("查看全部设备") }
         }
         model.banner?.let { banner ->
             Text(banner, color = colors.danger, fontSize = 13.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(horizontal = 28.dp))
@@ -495,6 +571,6 @@ private fun UploadBar(model: AppModel, onClick: () -> Unit) {
         if (speed != null) {
             Text(speed, color = colors.live, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
         }
-        Icon(Icons.Filled.KeyboardArrowRight, contentDescription = null, tint = colors.muted)
+        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = colors.muted)
     }
 }

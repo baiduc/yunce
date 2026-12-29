@@ -5,6 +5,7 @@ struct SettingsView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var cacheText = ""
+    @State private var editingDevice: UploadDevice?
 
     var body: some View {
         NavigationStack {
@@ -67,6 +68,8 @@ struct SettingsView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
+                    uploadDeviceSettings
+
                     section("本机缓存") {
                         Text(cacheText.isEmpty ? "正在计算" : cacheText)
                             .font(.subheadline)
@@ -109,6 +112,46 @@ struct SettingsView: View {
         .task {
             cacheText = await model.cacheSizeText()
         }
+        .sheet(item: $editingDevice) { device in
+            UploadDeviceEditor(device: device)
+                .environment(model)
+        }
+    }
+
+    @ViewBuilder
+    private var uploadDeviceSettings: some View {
+        if let choices = model.uploadDevices {
+            let devices = choices.filter { $0.id != UploadDevice.unknown.id }
+            section("上传设备") {
+                Text(devices.isEmpty ? "用新版云册上传后，这里会显示手机型号。" : "点按设备可修改机型名称。连接这台电脑的手机都会看到新名称。")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.muted)
+                if choices.count > devices.count {
+                    Text("未记录上传设备的照片归在「未知设备」。重新选择原件上传即可补录。")
+                        .font(.footnote)
+                        .foregroundStyle(Theme.muted)
+                }
+                ForEach(devices) { device in
+                    Button {
+                        editingDevice = device
+                    } label: {
+                        HStack {
+                            Text(device.name)
+                                .foregroundStyle(Theme.ink)
+                                .multilineTextAlignment(.leading)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.footnote)
+                                .foregroundStyle(Theme.muted)
+                        }
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("修改机型名称")
+                }
+            }
+        }
     }
 
     private var version: String {
@@ -123,5 +166,83 @@ struct SettingsView: View {
             content()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct UploadDeviceEditor: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let device: UploadDevice
+    @State private var name: String
+    @State private var saving = false
+    @State private var failure: String?
+    private let limit = 48
+
+    init(device: UploadDevice) {
+        self.device = device
+        _name = State(initialValue: device.name)
+    }
+
+    private var trimmed: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var length: Int { trimmed.unicodeScalars.count }
+    private var canSave: Bool { !saving && trimmed != device.name && length <= limit }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    TextField("机型名称", text: $name, prompt: Text("当前为 \(device.name)"))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .modifier(YunCeField())
+                        .disabled(saving)
+                        .onSubmit { save() }
+                    HStack {
+                        Text(length > limit ? "机型名称最多 \(limit) 个字。" : "清空后可恢复默认名称。")
+                        Spacer()
+                        Text("\(length) / \(limit)").monospacedDigit()
+                    }
+                    .font(.footnote)
+                    .foregroundStyle(length > limit ? Theme.danger : Theme.muted)
+                }
+                .padding(22)
+            }
+            .navigationTitle("修改机型名称")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }.disabled(saving)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(saving ? "保存中" : (trimmed.isEmpty ? "恢复默认" : "保存")) { save() }
+                        .disabled(!canSave)
+                }
+            }
+            .alert("修改失败", isPresented: Binding(
+                get: { failure != nil },
+                set: { if !$0 { failure = nil } }
+            )) {
+                Button("好", role: .cancel) {}
+            } message: {
+                Text(failure ?? "")
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .interactiveDismissDisabled(saving)
+    }
+
+    private func save() {
+        guard canSave else { return }
+        let value = trimmed
+        saving = true
+        Task { @MainActor in
+            do {
+                try await model.renameDevice(device, name: value)
+                dismiss()
+            } catch {
+                saving = false
+                failure = error.localizedDescription
+            }
+        }
     }
 }

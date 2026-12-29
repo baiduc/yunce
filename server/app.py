@@ -22,7 +22,7 @@ import sys
 import threading
 import time
 import uuid
-from collections import deque
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
 from copy import copy
@@ -98,7 +98,28 @@ CREATE TABLE IF NOT EXISTS photos (
 CREATE UNIQUE INDEX IF NOT EXISTS photos_user_sha ON photos(user_id, sha256);
 CREATE INDEX IF NOT EXISTS photos_user_kind_sort ON photos(user_id, kind, sort_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS photos_user_sort ON photos(user_id, sort_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS upload_devices (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    alias TEXT
+);
+
+CREATE TABLE IF NOT EXISTS photo_devices (
+    photo_id TEXT NOT NULL REFERENCES photos(id) ON DELETE CASCADE,
+    device_id TEXT NOT NULL REFERENCES upload_devices(id),
+    PRIMARY KEY (photo_id, device_id)
+);
+CREATE INDEX IF NOT EXISTS photo_devices_source ON photo_devices(device_id, photo_id);
+CREATE TRIGGER IF NOT EXISTS prune_upload_device AFTER DELETE ON photo_devices
+WHEN NOT EXISTS (SELECT 1 FROM photo_devices WHERE device_id=old.device_id)
+BEGIN DELETE FROM upload_devices WHERE id=old.device_id AND alias IS NULL; END;
 """
+
+
+class UploadDevice(BaseModel):
+    id: str
+    name: str
 
 
 class PhotoOut(BaseModel):
@@ -117,6 +138,7 @@ class PhotoOut(BaseModel):
     has_image: bool
     has_video: bool
     has_thumbnail: bool
+    devices: list[UploadDevice]
     content_id: str | None
     deduped: bool = False
     latitude: float | None = None
@@ -125,6 +147,7 @@ class PhotoOut(BaseModel):
 
 class PhotoPage(BaseModel):
     items: list[PhotoOut]
+    devices: list[UploadDevice]
     total: int
     live_count: int
     next_before: str | None
@@ -256,12 +279,20 @@ def init_db() -> None:
     # 单连接的临时汇总表随写事务提交或回滚，重启时从实际记录重建。
     connection.executescript("""
         CREATE TEMP TABLE counts AS
-            SELECT count(*) AS total, count(*) FILTER (WHERE kind='live') AS live
+            SELECT count(*) AS total, count(*) FILTER (WHERE kind='live') AS live,
+                   count(*) FILTER (WHERE NOT EXISTS (
+                       SELECT 1 FROM photo_devices WHERE photo_id=photos.id
+                   )) AS unassigned
             FROM photos WHERE user_id='local';
         CREATE TEMP TRIGGER count_insert AFTER INSERT ON photos WHEN new.user_id='local'
-        BEGIN UPDATE counts SET total=total+1, live=live+(new.kind='live'); END;
-        CREATE TEMP TRIGGER count_delete AFTER DELETE ON photos WHEN old.user_id='local'
-        BEGIN UPDATE counts SET total=total-1, live=live-(old.kind='live'); END;
+        BEGIN UPDATE counts SET total=total+1, live=live+(new.kind='live'), unassigned=unassigned+1; END;
+        CREATE TEMP TRIGGER count_assigned AFTER INSERT ON photo_devices
+        WHEN NOT EXISTS (SELECT 1 FROM photo_devices WHERE photo_id=new.photo_id AND device_id<>new.device_id)
+        BEGIN UPDATE counts SET unassigned=unassigned-1; END;
+        -- 在关联随照片级联删除之前，区分未知来源和已有设备的照片。
+        CREATE TEMP TRIGGER count_delete BEFORE DELETE ON photos WHEN old.user_id='local'
+        BEGIN UPDATE counts SET total=total-1, live=live-(old.kind='live'),
+            unassigned=unassigned-(NOT EXISTS (SELECT 1 FROM photo_devices WHERE photo_id=old.id)); END;
     """)
 
 
@@ -327,9 +358,9 @@ def parse_taken_at(value: str | None) -> str | None:
             parsed = datetime.fromisoformat(text)
             if parsed.tzinfo is None:
                 parsed = parsed.replace(tzinfo=timezone.utc)
-    except ValueError as error:
+        return iso(parsed)
+    except (ValueError, OverflowError) as error:
         raise HTTPException(400, "拍摄时间格式不正确") from error
-    return iso(parsed)
 
 
 def content_digest(kind: str, image: bytes = b"", video: bytes = b"") -> str:
@@ -342,14 +373,24 @@ def content_digest(kind: str, image: bytes = b"", video: bytes = b"") -> str:
     return hasher.hexdigest()
 
 
-def remember_coordinates(row: sqlite3.Row | None, latitude: float | None, longitude: float | None):
-    if row is None or row["latitude"] is not None or latitude is None:
+def fill_missing_metadata(
+    row: sqlite3.Row, taken: str | None, latitude: float | None, longitude: float | None,
+) -> sqlite3.Row:
+    """在调用方的事务中补齐原片信息，保留首次上传时间和已有的拍摄信息。"""
+    add_time = row["taken_at"] is None and taken is not None
+    add_location = row["latitude"] is None and latitude is not None
+    if not add_time and not add_location:
         return row
-    db().execute(
-        "UPDATE photos SET latitude = ?, longitude = ? WHERE id = ?",
-        (latitude, longitude, row["id"]),
-    )
-    db().commit()
+    if add_time:
+        db().execute(
+            "UPDATE photos SET taken_at = ?, sort_at = ? WHERE id = ? AND taken_at IS NULL",
+            (taken, taken, row["id"]),
+        )
+    if add_location:
+        db().execute(
+            "UPDATE photos SET latitude = ?, longitude = ? WHERE id = ? AND latitude IS NULL",
+            (latitude, longitude, row["id"]),
+        )
     return db().execute("SELECT * FROM photos WHERE id = ?", (row["id"],)).fetchone()
 
 
@@ -370,9 +411,66 @@ def parse_coordinates(
     return latitude, longitude
 
 
-def photo_out(row: sqlite3.Row, deduped: bool = False) -> PhotoOut:
+def register_device(photo_id: str, device_id: str | None, device_name: str | None) -> None:
+    """只在确认原件存在的事务中关联上传设备，不影响文件去重。"""
+    if device_id is None and device_name is None:
+        return
+    identifier = (device_id or "").strip().lower()
+    name = " ".join((device_name or "").split())
+    if not re.fullmatch(r"[a-z0-9_-]{8,80}", identifier) or not name or len(name) > 128 or "\x00" in name:
+        raise HTTPException(400, "上传设备信息不正确")
+    db().execute("""
+        INSERT INTO upload_devices(id, name) VALUES (?, ?)
+        ON CONFLICT(id) DO UPDATE SET name=excluded.name WHERE name<>excluded.name
+    """, (identifier, name))
+    db().execute("INSERT OR IGNORE INTO photo_devices(photo_id, device_id) VALUES (?, ?)", (photo_id, identifier))
+
+
+def devices_for_photos(rows: list[sqlite3.Row], choices: list[UploadDevice]) -> dict[str, list[UploadDevice]]:
+    """在读取这一页的锁内批量查询，避免每张照片分别查一次。"""
+    groups: dict[str, list[UploadDevice]] = {row["id"]: [] for row in rows}
+    if groups:
+        slots = ",".join("?" for _ in groups)
+        by_id = {item.id: item for item in choices}
+        for photo_id, identifier in db().execute(f"""
+            SELECT photo_id, device_id FROM photo_devices
+            WHERE photo_id IN ({slots}) ORDER BY photo_id, device_id
+        """, tuple(groups)):
+            groups[photo_id].append(by_id[identifier])
+    return groups
+
+
+def library_devices(unassigned: int = 0) -> list[UploadDevice]:
+    rows = db().execute("""
+        SELECT d.id, coalesce(d.alias, d.name) AS label FROM upload_devices d WHERE EXISTS (
+            SELECT 1 FROM photo_devices pd JOIN photos p ON p.id=pd.photo_id
+            WHERE pd.device_id=d.id AND p.user_id=?
+        ) ORDER BY label, d.id
+    """, (LOCAL_USER_ID,)).fetchall()
+    names = Counter(name.casefold() for _, name in rows)
+    devices = []
+    for identifier, name in rows:
+        # 只有同名设备需要短码。名称可变，关联和筛选始终使用完整的安装标识。
+        if names[name.casefold()] > 1 or name == "未知设备":
+            length = 4
+            while length < len(identifier) and any(
+                other != identifier and label.casefold() == name.casefold() and other.startswith(identifier[:length])
+                for other, label in rows
+            ):
+                length += 1
+            name = f"{name} · {identifier[:length].upper()}"
+        devices.append(UploadDevice(id=identifier, name=name))
+    if unassigned > 0:
+        devices.append(UploadDevice(id="unknown", name="未知设备"))
+    return devices
+
+
+def photo_out(row: sqlite3.Row, deduped: bool = False, *, devices: list[UploadDevice] | None = None) -> PhotoOut:
+    if devices is None:
+        devices = devices_for_photos([row], library_devices())[row["id"]]
     return PhotoOut(
         id=row["id"],
+        devices=devices,
         kind=row["kind"],
         width=row["width"],
         height=row["height"],
@@ -749,6 +847,7 @@ def list_photos(
     kind: str | None = None,
     before: str | None = None,
     limit: int = 40,
+    device_id: str | None = None,
 ):
     if kind not in {None, "", "image", "live", "video"}:
         raise HTTPException(400, "分类不正确")
@@ -768,6 +867,11 @@ def list_photos(
     if kind:
         clauses.append("kind = ?")
         args.append(kind)
+    if device_id == "unknown":
+        clauses.append("NOT EXISTS (SELECT 1 FROM photo_devices pd WHERE pd.photo_id=photos.id)")
+    elif device_id:
+        clauses.append("EXISTS (SELECT 1 FROM photo_devices pd WHERE pd.photo_id=photos.id AND pd.device_id=?)")
+        args.append(device_id.lower())
     if cursor:
         clauses.append("(sort_at, id) < (?, ?)")
         args.extend(cursor)
@@ -780,7 +884,9 @@ def list_photos(
     args.append(limit + 1)
     with db_lock:
         rows = db().execute(query, args).fetchall()
-        total, live_count = db().execute("SELECT total, live FROM counts").fetchone()
+        total, live_count, unassigned = db().execute("SELECT total, live, unassigned FROM counts").fetchone()
+        devices = library_devices(unassigned)
+        associations = devices_for_photos(rows[:limit], devices)
     extra = len(rows) > limit
     visible = rows[:limit]
     next_before = None
@@ -788,15 +894,44 @@ def list_photos(
         last = visible[-1]
         next_before = f"{last['sort_at']}|{last['id']}"
     return PhotoPage(
-        items=[photo_out(row) for row in visible],
+        items=[photo_out(row, devices=associations[row["id"]]) for row in visible],
+        devices=devices,
         total=total,
         live_count=live_count,
         next_before=next_before,
     )
 
 
-class DigestQuery(BaseModel):
+class DeviceRename(BaseModel):
+    name: str
+
+
+@app.put("/v1/devices/{device_id}")
+def rename_device(device_id: str, body: DeviceRename):
+    name = " ".join(body.name.split())
+    if len(name) > 48 or "\x00" in name or name == "未知设备":
+        raise HTTPException(400, "请填写有效的设备名称，最长 48 个字")
+    with db_lock, db():
+        updated = db().execute("""
+            UPDATE upload_devices SET alias=? WHERE id=? AND EXISTS (
+                SELECT 1 FROM photo_devices pd JOIN photos p ON p.id=pd.photo_id
+                WHERE pd.device_id=upload_devices.id AND p.user_id=?
+            )
+        """, (name or None, device_id.lower(), LOCAL_USER_ID))
+        if not updated.rowcount:
+            raise HTTPException(404, "找不到这台上传设备")
+        unassigned = db().execute("SELECT unassigned FROM counts").fetchone()[0]
+        return {"devices": library_devices(unassigned)}
+
+
+class UploadSource(BaseModel):
+    device_id: str | None = None
+    device_name: str | None = None
+
+
+class DigestQuery(UploadSource):
     sha256: str
+    taken_at: str | None = None
     latitude: float | None = None
     longitude: float | None = None
 
@@ -806,16 +941,18 @@ def find_digest(body: DigestQuery):
     digest = body.sha256.strip().lower()
     if not re.fullmatch(r"[0-9a-f]{64}", digest):
         raise HTTPException(400, "指纹不正确")
+    taken = parse_taken_at(body.taken_at)
     latitude, longitude = parse_coordinates(body.latitude, body.longitude)
-    with db_lock:
+    with db_lock, db():
         existing = db().execute(
             "SELECT * FROM photos WHERE user_id = ? AND sha256 = ?",
             (LOCAL_USER_ID, digest),
         ).fetchone()
         if existing is None or not intact(existing):
             raise HTTPException(404, "云册里还没有完整的原片")
-        existing = remember_coordinates(existing, latitude, longitude)
-    return photo_out(existing, deduped=True)
+        existing = fill_missing_metadata(existing, taken, latitude, longitude)
+        register_device(existing["id"], body.device_id, body.device_name)
+        return photo_out(existing, deduped=True)
 
 
 class UploadOpen(BaseModel):
@@ -826,7 +963,7 @@ class UploadOpen(BaseModel):
     thumbnail: int = 0
 
 
-class UploadFinish(BaseModel):
+class UploadFinish(UploadSource):
     kind: str
     width: int = 0
     height: int = 0
@@ -1372,21 +1509,24 @@ def publish(body: UploadFinish, paths: dict[str, Path], digest: str, response: R
     with db_lock:
         existing = db().execute("SELECT * FROM photos WHERE user_id=? AND sha256=?",
                                 (LOCAL_USER_ID, digest)).fetchone()
-        if existing is not None and intact(existing):
-            response.status_code = 200
-            return photo_out(remember_coordinates(existing, latitude, longitude), deduped=True), False
         with db():
             if existing is None:
                 columns = ", ".join(record)
                 params = ", ".join(":" + key for key in record)
                 db().execute(f"INSERT INTO photos ({columns}) VALUES ({params})", record)
             else:
-                # 保留原 id、排序和元数据，成功提交后再清理旧路径。
+                existing = fill_missing_metadata(existing, taken, latitude, longitude)
+                if intact(existing):
+                    register_device(existing["id"], body.device_id, body.device_name)
+                    response.status_code = 200
+                    return photo_out(existing, deduped=True), False
+                # 修复缺失文件时沿用原 ID，成功提交后再清理旧路径。
                 record["id"] = existing["id"]
                 db().execute("""
                     UPDATE photos SET image_path=:image_path, video_path=:video_path,
                     thumb_path=:thumb_path, byte_size=:byte_size WHERE id=:id
                 """, record)
+            register_device(record["id"], body.device_id, body.device_name)
             row = db().execute("SELECT * FROM photos WHERE id=?", (record["id"],)).fetchone()
             result = photo_out(row, deduped=existing is not None)
     if existing is not None:
@@ -1479,6 +1619,8 @@ def cancel_upload(upload_id: str):
 def create_photo(
     response: Response,
     kind: str = Form(...),
+    device_id: str | None = Form(None),
+    device_name: str | None = Form(None),
     width: int = Form(0),
     height: int = Form(0),
     duration: float | None = Form(None),
@@ -1534,6 +1676,7 @@ def create_photo(
         digest = hasher.hexdigest()
         body = UploadFinish(
             kind=kind, width=width, height=height, duration=duration, taken_at=taken,
+            device_id=device_id, device_name=device_name,
             latitude=latitude, longitude=longitude, content_id=content,
             image_filename=image_name, video_filename=video_name,
             image_type=image_type, video_type=video_type,
@@ -1564,7 +1707,9 @@ def owned_photo(photo_id: str) -> sqlite3.Row:
 
 @app.get("/v1/photos/{photo_id}", response_model=PhotoOut)
 def get_photo(photo_id: str):
-    return photo_out(owned_photo(photo_id))
+    row = owned_photo(photo_id)
+    with db_lock:
+        return photo_out(row)
 
 
 def send_role(row: sqlite3.Row, role: str) -> FileResponse:

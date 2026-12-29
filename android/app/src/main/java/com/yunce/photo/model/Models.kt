@@ -53,6 +53,46 @@ fun fileExt(filename: String?, fallback: String): String {
 
 private val extPattern = Regex("^[a-z0-9]{1,8}$")
 
+data class UploadDevice(val id: String, val name: String) {
+    companion object {
+        const val UNKNOWN = "unknown"
+
+        fun android(id: String, brand: String, model: String, systemName: String? = null): UploadDevice {
+            val manufacturer = brand.trim().takeUnless { it.equals("unknown", true) }.orEmpty()
+            val product = model.trim().takeUnless { it.equals("unknown", true) }.orEmpty()
+            // 系统设备名可能包含机主姓名。只采用与本机品牌吻合的机型格式。
+            val displayModel = systemName?.trim()?.takeIf {
+                manufacturer.isNotBlank() && it.startsWith("$manufacturer ", ignoreCase = true) &&
+                    marketingName.matches(it)
+            }
+            val label = when {
+                displayModel != null -> displayModel
+                product.startsWith(manufacturer, ignoreCase = true) -> product
+                else -> "$manufacturer $product".trim()
+            }
+            return UploadDevice(id, label.ifBlank { "Android" }.take(48))
+        }
+
+        private val marketingName = Regex(
+            """(?:HUAWEI|vivo|HONOR|iQOO|OPPO|Xiaomi|Redmi|OnePlus|Samsung) (?:Mate|nova|Pura|Galaxy|Magic|Find|Note|Reno)? *[A-Z]{0,3}\d{1,4}[A-Z]?(?: *(?:Pro|Plus|Ultra|Max|SE|Lite|Mini|5G|\+)){0,3}""",
+            RegexOption.IGNORE_CASE,
+        )
+    }
+}
+
+internal fun List<UploadDevice>.includesDevice(selected: UploadDevice?): Boolean = when (selected?.id) {
+    null -> true
+    UploadDevice.UNKNOWN -> isEmpty()
+    else -> any { it.id == selected.id }
+}
+
+internal fun List<UploadDevice>.withDevices(added: List<UploadDevice>): List<UploadDevice> {
+    if (added.all { it in this }) return this
+    return (this + added).associateBy { it.id }.values.sortedWith(
+        compareBy<UploadDevice> { it.id == UploadDevice.UNKNOWN }.thenBy { it.name }.thenBy { it.id }
+    )
+}
+
 data class CloudPhoto(
     val id: String,
     val kind: PhotoKind,
@@ -73,6 +113,7 @@ data class CloudPhoto(
     val deduped: Boolean,
     val latitude: Double?,
     val longitude: Double?,
+    val devices: List<UploadDevice> = emptyList(),
 ) {
     val displayDate: Long get() = takenAt ?: createdAt
 }
@@ -82,6 +123,7 @@ data class PhotoPage(
     val total: Int,
     val liveCount: Int,
     val nextBefore: String?,
+    val devices: List<UploadDevice>? = null,
 )
 
 data class PhotoSection(
@@ -309,6 +351,18 @@ fun List<CloudPhoto>.groupedByDay(): List<PhotoSection> {
     return sections
 }
 
+internal fun JSONObject.uploadDevices(): List<UploadDevice>? {
+    val devices = optJSONArray("devices") ?: return null
+    return buildList {
+        for (index in 0 until devices.length()) {
+            val entry = devices.optJSONObject(index) ?: continue
+            val id = entry.optionalString("id") ?: continue
+            val name = entry.optionalString("name") ?: continue
+            add(UploadDevice(id, name))
+        }
+    }
+}
+
 fun parseCloudPhoto(objectJson: JSONObject): CloudPhoto {
     return CloudPhoto(
         id = objectJson.getString("id"),
@@ -330,6 +384,7 @@ fun parseCloudPhoto(objectJson: JSONObject): CloudPhoto {
         deduped = objectJson.optBoolean("deduped", false),
         latitude = objectJson.optionalDouble("latitude"),
         longitude = objectJson.optionalDouble("longitude"),
+        devices = objectJson.uploadDevices().orEmpty(),
     )
 }
 
@@ -348,6 +403,7 @@ fun parsePhotoPage(objectJson: JSONObject): PhotoPage {
         total = objectJson.optInt("total"),
         liveCount = objectJson.optInt("live_count"),
         nextBefore = objectJson.optionalString("next_before"),
+        devices = objectJson.uploadDevices(),
     )
 }
 

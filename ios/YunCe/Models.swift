@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Observation
 
@@ -37,6 +38,50 @@ enum LibraryFilter: String, CaseIterable, Identifiable {
     }
 }
 
+struct UploadDevice: Identifiable, Hashable, Decodable, Sendable {
+    let id: String
+    let name: String
+
+    static let unknown = UploadDevice(id: "unknown", name: "未知设备")
+
+    // 使用产品型号，避免将用户给手机起的私人名称传到云册。
+    static func modelName(fallback: String) -> String {
+        var info = utsname()
+        guard uname(&info) == 0 else { return fallback }
+        var machine = withUnsafeBytes(of: &info.machine) { bytes in
+            String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
+        }
+        #if targetEnvironment(simulator)
+        machine = ProcessInfo.processInfo.environment["SIMULATOR_MODEL_IDENTIFIER"] ?? machine
+        #endif
+        return modelNames[machine] ?? fallback
+    }
+
+    private static let modelNames: [String: String] = [
+        "iPhone11,2": "iPhone XS", "iPhone11,4": "iPhone XS Max", "iPhone11,6": "iPhone XS Max",
+        "iPhone11,8": "iPhone XR", "iPhone12,1": "iPhone 11", "iPhone12,3": "iPhone 11 Pro",
+        "iPhone12,5": "iPhone 11 Pro Max", "iPhone12,8": "iPhone SE 2",
+        "iPhone13,1": "iPhone 12 mini", "iPhone13,2": "iPhone 12", "iPhone13,3": "iPhone 12 Pro",
+        "iPhone13,4": "iPhone 12 Pro Max", "iPhone14,2": "iPhone 13 Pro", "iPhone14,3": "iPhone 13 Pro Max",
+        "iPhone14,4": "iPhone 13 mini", "iPhone14,5": "iPhone 13", "iPhone14,6": "iPhone SE 3",
+        "iPhone14,7": "iPhone 14", "iPhone14,8": "iPhone 14 Plus", "iPhone15,2": "iPhone 14 Pro",
+        "iPhone15,3": "iPhone 14 Pro Max", "iPhone15,4": "iPhone 15", "iPhone15,5": "iPhone 15 Plus",
+        "iPhone16,1": "iPhone 15 Pro", "iPhone16,2": "iPhone 15 Pro Max", "iPhone17,1": "iPhone 16 Pro",
+        "iPhone17,2": "iPhone 16 Pro Max", "iPhone17,3": "iPhone 16", "iPhone17,4": "iPhone 16 Plus",
+        "iPhone17,5": "iPhone 16e", "iPhone18,1": "iPhone 17 Pro", "iPhone18,2": "iPhone 17 Pro Max",
+        "iPhone18,3": "iPhone 17", "iPhone18,4": "iPhone Air", "iPhone18,5": "iPhone 17e",
+        "iPhone19,2": "iPhone 18 Pro", "iPhone19,3": "iPhone 18 Pro Max", "iPhone19,7": "iPhone 18 Pro Max",
+        "iPad7,5": "iPad 6", "iPad7,6": "iPad 6", "iPad7,11": "iPad 7", "iPad7,12": "iPad 7",
+        "iPad11,6": "iPad 8", "iPad11,7": "iPad 8", "iPad12,1": "iPad 9", "iPad12,2": "iPad 9",
+        "iPad13,18": "iPad 10", "iPad13,19": "iPad 10", "iPad15,7": "iPad A16", "iPad15,8": "iPad A16",
+        "iPad13,16": "iPad Air 5", "iPad13,17": "iPad Air 5", "iPad14,1": "iPad mini 6", "iPad14,2": "iPad mini 6",
+        "iPad16,3": "iPad Pro 11 (M4)", "iPad16,4": "iPad Pro 11 (M4)",
+        "iPad16,5": "iPad Pro 13 (M4)", "iPad16,6": "iPad Pro 13 (M4)",
+        "iPad17,1": "iPad Pro 11 (M5)", "iPad17,2": "iPad Pro 11 (M5)",
+        "iPad17,3": "iPad Pro 13 (M5)", "iPad17,4": "iPad Pro 13 (M5)",
+    ]
+}
+
 struct CloudPhoto: Identifiable, Hashable, Decodable {
     var id: String
     var kind: PhotoKind
@@ -57,8 +102,19 @@ struct CloudPhoto: Identifiable, Hashable, Decodable {
     var deduped: Bool
     var latitude: Double?
     var longitude: Double?
+    var devices: [UploadDevice]?
 
     var displayDate: Date { takenAt ?? createdAt }
+
+    func isNewer(than other: CloudPhoto) -> Bool {
+        displayDate == other.displayDate ? id > other.id : displayDate > other.displayDate
+    }
+
+    func matches(_ device: UploadDevice?) -> Bool {
+        guard let device else { return true }
+        guard let devices else { return false }
+        return device.id == UploadDevice.unknown.id ? devices.isEmpty : devices.contains { $0.id == device.id }
+    }
 }
 
 struct PhotoPage: Decodable {
@@ -66,6 +122,8 @@ struct PhotoPage: Decodable {
     var total: Int
     var liveCount: Int
     var nextBefore: String?
+    // 旧服务器不返回此字段，新服务器的空相册返回空数组。
+    var devices: [UploadDevice]?
 }
 
 struct PhotoSection: Identifiable {

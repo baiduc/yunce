@@ -12,6 +12,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -37,8 +38,10 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
@@ -93,13 +96,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.C
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
-import com.yunce.photo.media.PhotoArchive
 import com.yunce.photo.media.Access
 import com.yunce.photo.media.decodePreview
 import com.yunce.photo.model.AppModel
@@ -171,22 +174,21 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
     val density = LocalDensity.current
     // 列表可能在上传、分页或刷新时变化。只在翻页完成后切换当前资源。
     var selected by remember { mutableStateOf(initial) }
-    val item = selected
-    val currentId = item.id
+    val currentId = selected.id
+    val index = model.photoIndex(currentId)
+    // 原件再次上传时可能补齐日期，详情页仍停留在同一张照片。
+    val item = model.photos.getOrNull(index) ?: selected
     var loadKey by remember { mutableStateOf(0) }
     var remoteVideo by remember { mutableStateOf<String?>(null) }
     var videoFor by remember { mutableStateOf<String?>(null) }
     var liveVideo by remember { mutableStateOf<String?>(null) }
     var liveFor by remember { mutableStateOf<String?>(null) }
-    var liveSurface by remember { mutableStateOf(false) }
-    var introDone by remember { mutableStateOf(false) }
-    var holdSerial by remember { mutableIntStateOf(0) }
     var progress by remember { mutableFloatStateOf(0f) }
     var imageProgress by remember { mutableStateOf<Float?>(null) }
     var imageProgressFor by remember { mutableStateOf<String?>(null) }
     var liveBuffer by remember { mutableStateOf<Float?>(null) }
     var liveRotation by remember { mutableIntStateOf(0) }
-    val frameTarget = remember { LiveFrameTarget() }
+    val frameTarget = remember(currentId, loadKey) { LiveFrameTarget() }
     var status by remember { mutableStateOf("") }
     var failure by remember { mutableStateOf<String?>(null) }
     var notice by remember { mutableStateOf<String?>(null) }
@@ -209,7 +211,6 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
     val stills = previews.images
     val turn = remember { PagerTurn() }
     val flickPx = with(density) { 900.dp.toPx() }
-    var holding by remember { mutableStateOf(false) }
     var playing by remember { mutableStateOf(false) }
     var buffering by remember { mutableStateOf(false) }
     var started by remember { mutableStateOf(false) }
@@ -227,23 +228,17 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
             .setMediaSourceFactory(androidx.media3.exoplayer.source.DefaultMediaSourceFactory(model.videos.factory))
             .setLoadControl(control).build()
     }
-    var videoTick by remember { mutableIntStateOf(0) }
-    var livePlayback by remember { mutableStateOf(false) }
     DisposableEffect(player) {
-        val listener = object : Player.Listener {
-            override fun onVideoSizeChanged(videoSize: VideoSize) {
-                videoTick += 1
-            }
-
-            override fun onRenderedFirstFrame() {
-                videoTick += 1
-            }
-        }
-        player.addListener(listener)
-        onDispose {
-            player.removeListener(listener)
-            player.release()
-        }
+        onDispose { player.release() }
+    }
+    val livePlayback = remember(currentId, loadKey) {
+        LivePhotoPlayback(
+            play = { restart ->
+                if (restart) player.seekTo(0)
+                player.play()
+            },
+            pause = player::pause,
+        )
     }
     BackHandler(onBack = onDismiss)
 
@@ -254,7 +249,6 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
         if (selected.id == subject.id) imageProgress = null
     }
 
-    val index = model.photoIndex(currentId)
     val (previous, next) = model.photos.neighborsOf(index)
     LaunchedEffect(currentId, previous?.id, next?.id) {
         previews.retain(currentId, previous?.id, next?.id)
@@ -277,6 +271,26 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
 
     val liveUrl = if (item.kind == PhotoKind.Live && liveFor == item.id) liveVideo else null
     val videoUrl = if (item.kind == PhotoKind.Video && videoFor == item.id) remoteVideo else null
+    var liveSize by remember(livePlayback) { mutableStateOf(VideoSize.UNKNOWN) }
+    if (liveUrl != null) {
+        DisposableEffect(livePlayback, liveUrl) {
+            val listener = object : Player.Listener {
+                override fun onVideoSizeChanged(videoSize: VideoSize) {
+                    liveSize = videoSize
+                }
+
+                override fun onRenderedFirstFrame() = livePlayback.onFirstFrame()
+
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    if (playbackState == Player.STATE_ENDED) livePlayback.onEnded()
+                }
+
+                override fun onPlayerError(error: PlaybackException) = livePlayback.stop()
+            }
+            player.addListener(listener)
+            onDispose { player.removeListener(listener) }
+        }
+    }
 
     LaunchedEffect(currentId, loadKey) {
         failure = null
@@ -285,15 +299,10 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
         imageProgress = null
         liveBuffer = null
         liveRotation = 0
-        holding = false
-        liveSurface = false
-        livePlayback = false
-        introDone = false
         playing = false
         started = false
         player.stop()
         player.clearMediaItems()
-        frameTarget.orientKey = Int.MIN_VALUE
         val subject = item
         try {
             when (subject.kind) {
@@ -380,38 +389,15 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
     LaunchedEffect(currentId, loadKey, videoUrl, liveUrl) {
         if (selected.id != currentId) return@LaunchedEffect
         if (videoUrl != null) {
-            livePlayback = false
             player.setMediaItem(model.videos.item(videoUrl, currentId))
             player.prepare()
             player.playWhenReady = true
             return@LaunchedEffect
         }
         val url = liveUrl ?: return@LaunchedEffect
-        introDone = false
-        liveSurface = false
-        livePlayback = true
         player.setMediaItem(model.videos.item(url, currentId))
         player.prepare()
-        player.playWhenReady = false
-        while (player.mediaItemCount > 0 && livePlayback) {
-            val state = player.playbackState
-            if (state == Player.STATE_ENDED && !holding) {
-                introDone = true
-                if (liveSurface) {
-                    liveSurface = false
-                    player.pause()
-                    player.seekTo(0)
-                }
-            } else if (holding && !player.isPlaying && state != Player.STATE_ENDED && state != Player.STATE_IDLE) {
-                liveSurface = true
-                player.play()
-            } else if (!holding && !introDone && state == Player.STATE_READY && !player.isPlaying) {
-                introDone = true
-                liveSurface = true
-                player.play()
-            }
-            delay(80)
-        }
+        livePlayback.start()
     }
 
     LaunchedEffect(player, remoteVideo, videoFor, currentId, chrome) {
@@ -436,22 +422,6 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                 if (player.isPlaying && !started) started = true
             }
             delay(if (chrome) 200 else 500)
-        }
-    }
-
-    fun hold(active: Boolean) {
-        holding = active
-        if (!livePlayback) return
-        if (active) {
-            holdSerial += 1
-            introDone = true
-            liveSurface = true
-            player.seekTo(0)
-            player.play()
-        } else {
-            player.pause()
-            player.seekTo(0)
-            liveSurface = false
         }
     }
 
@@ -504,30 +474,40 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
     }
 
     var pendingWriteSave by remember { mutableStateOf(false) }
+    var saveError by remember(currentId) { mutableStateOf<String?>(null) }
     val writeLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) pendingWriteSave = true else failure = "保存到相册失败：没有写入相册的权限"
+        if (granted) pendingWriteSave = true else saveError = "保存到相册失败：没有写入相册的权限"
+    }
+    fun requestSave() {
+        if (Access.needsWritePermission(context)) {
+            writeLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        } else {
+            pendingWriteSave = true
+        }
     }
     LaunchedEffect(pendingWriteSave) {
         if (!pendingWriteSave) return@LaunchedEffect
         val subject = item
         saving = true
+        saveError = null
         failure = null
+        notice = null
         try {
-            val result = model.saveToLibrary(subject) {
+            model.saveToLibrary(subject) {
                 progress = it.toFloat()
-                status = "正在保存到相册"
+                if (selected.id == subject.id) status = "正在保存到相册"
             }
-            status = ""
-            notice = when {
-                result == PhotoArchive.Saved.Separate -> "设备未能合成动态照片，已分别保存原图和视频"
-                subject.kind == PhotoKind.Live -> "已保存到相册，按住即可播放实况"
-                else -> "已保存到相册"
+            if (selected.id == subject.id) {
+                status = ""
+                notice = if (subject.kind == PhotoKind.Live) "已保存为一张动态照片" else "已保存到相册"
             }
             haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
         } catch (_: CancellationException) {
         } catch (error: Exception) {
-            status = ""
-            failure = error.message
+            if (selected.id == subject.id) {
+                status = ""
+                saveError = error.message ?: "保存到相册失败，请重试。"
+            }
         } finally {
             saving = false
             pendingWriteSave = false
@@ -540,7 +520,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
             .fillMaxSize()
             .clipToBounds()
             .background(colors.bg.copy(alpha = cover))
-            .pointerInput(currentId) {
+            .pointerInput(currentId, loadKey) {
                 val lockPx = 12.dp.toPx()
                 val dismissPx = 120.dp.toPx()
                 var lastTap = 0L
@@ -567,7 +547,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                             delay(200)
                             if (fingerDown && mode == 0) {
                                 mode = 2
-                                hold(true)
+                                livePlayback.press(atStart = player.currentPosition == 0L)
                             }
                         }
                     } else {
@@ -580,8 +560,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                         if (pressed.isEmpty()) {
                             fingerDown = false
                             holdJob?.cancel()
-                            if (mode == 2) hold(false)
-                            else if (mode == 1) {
+                            if (mode == 1) {
                                 if (zoom > 1.04f) {
                                     pan = clampedPan(panOrigin + total, zoom, viewWidth)
                                 } else if (axis == 2 && total.y > dismissPx && total.y > abs(total.x)) {
@@ -616,7 +595,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                         }
                         if (pressed.size >= 2) {
                             holdJob?.cancel()
-                            if (mode == 2) hold(false)
+                            if (mode == 2) livePlayback.release()
                             val distance = (pressed[0].position - pressed[1].position).getDistance().coerceAtLeast(1f)
                             if (mode != 3) {
                                 slide = 0f
@@ -660,12 +639,11 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                         }
                         fingerDown = false
                         holdJob?.cancel()
-                        if (mode == 2) hold(false)
+                        if (mode == 2) livePlayback.release()
                     }
                 }
             },
     ) {
-        val showVideo = videoUrl != null || (liveUrl != null && liveSurface)
         // 三页各占一屏，当前页的原点一直是 0。避免超宽布局自动居中后又手动偏移一屏。
         turn.neighbor(-1)?.let { photo ->
             NeighborStill(
@@ -691,7 +669,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
             val bitmap = stills[item.id] ?: model.thumbnails.images[item.id]
             val frameRatio = when {
                 bitmap != null && bitmap.height > 0 -> bitmap.width.toFloat() / bitmap.height
-                player.videoSize.height > 0 -> player.videoSize.width.toFloat() / player.videoSize.height
+                liveSize.height > 0 -> liveSize.width.toFloat() / liveSize.height
                 else -> 0f
             }
             val frameModifier = if (item.kind == PhotoKind.Live && frameRatio > 0f) {
@@ -700,17 +678,8 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                 Modifier.fillMaxSize()
             }
             Box(frameModifier, contentAlignment = Alignment.Center) {
-                if (bitmap != null) {
-                    androidx.compose.foundation.Image(
-                        bitmap,
-                        contentDescription = null,
-                        modifier = Modifier.fillMaxSize(),
-                        contentScale = ContentScale.Fit,
-                    )
-                }
-                if (item.kind == PhotoKind.Live && liveUrl != null) {
-                    val tick = videoTick
-                    val showLiveFrame = liveSurface
+                if (liveUrl != null) key(livePlayback) {
+                    // 让 TextureView 在静图下正常绘制，等首帧真正更新到纹理再移开静图。
                     frameTarget.stillWidth = bitmap?.width ?: 0
                     frameTarget.stillHeight = bitmap?.height ?: 0
                     frameTarget.rotation = liveRotation
@@ -720,11 +689,11 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                                 isOpaque = false
                                 isClickable = false
                                 isFocusable = false
-                                alpha = 0f
                                 setOnTouchListener { _, _ -> false }
                                 frameTarget.orientKey = Int.MIN_VALUE
                                 player.setVideoTextureView(this)
                                 val upstream = surfaceTextureListener
+                                frameTarget.playerListener = upstream
                                 surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                                     override fun onSurfaceTextureAvailable(surface: android.graphics.SurfaceTexture, width: Int, height: Int) {
                                         upstream?.onSurfaceTextureAvailable(surface, width, height)
@@ -737,11 +706,13 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                                     }
 
                                     override fun onSurfaceTextureDestroyed(surface: android.graphics.SurfaceTexture): Boolean {
+                                        livePlayback.onTextureDestroyed()
                                         return upstream?.onSurfaceTextureDestroyed(surface) ?: true
                                     }
 
                                     override fun onSurfaceTextureUpdated(surface: android.graphics.SurfaceTexture) {
                                         upstream?.onSurfaceTextureUpdated(surface)
+                                        livePlayback.onTextureUpdated()
                                     }
                                 }
                                 addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
@@ -750,13 +721,37 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                             }
                         },
                         update = { view ->
-                            view.alpha = if (showLiveFrame) 1f else 0f
-                            if (tick >= 0) orientLiveVideo(view, player, frameTarget)
+                            if (livePlayback.showVideo || liveSize.height > 0) orientLiveVideo(view, player, frameTarget)
                         },
-                        onRelease = { player.clearVideoTextureView(it) },
+                        onRelease = { view ->
+                            view.surfaceTextureListener = frameTarget.playerListener
+                            player.clearVideoTextureView(view)
+                            frameTarget.playerListener = null
+                        },
                         modifier = Modifier.fillMaxSize().pointerInteropFilter { false },
                     )
-                } else if (showVideo) {
+                }
+                if (bitmap != null) {
+                    val stillModifier = if (liveUrl != null) key(livePlayback) {
+                        val opacity by animateFloatAsState(
+                            targetValue = if (livePlayback.showVideo) 0f else 1f,
+                            animationSpec = tween(120),
+                            label = "liveStill",
+                        )
+                        Modifier.fillMaxSize().graphicsLayer {
+                            alpha = if (livePlayback.hasFrame) opacity else 1f
+                        }
+                    } else {
+                        Modifier.fillMaxSize()
+                    }
+                    androidx.compose.foundation.Image(
+                        bitmap,
+                        contentDescription = null,
+                        modifier = stillModifier,
+                        contentScale = ContentScale.Fit,
+                    )
+                }
+                if (videoUrl != null) {
                     AndroidView(
                         factory = { viewContext ->
                             PlayerView(viewContext).apply {
@@ -770,7 +765,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                         onRelease = { it.player = null },
                         modifier = Modifier.fillMaxSize(),
                     )
-                } else if (bitmap == null && failure == null) {
+                } else if (liveUrl == null && bitmap == null && failure == null) {
                     CircularProgressIndicator(color = colors.ink)
                 }
             }
@@ -821,6 +816,10 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                         .padding(start = 18.dp, end = 18.dp, top = 18.dp, bottom = 12.dp),
                 ) {
                     when {
+                        saveError != null -> {
+                            Text(saveError!!, color = colors.danger, fontSize = 13.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
+                            TextButton(onClick = { requestSave() }, enabled = !saving) { Text("重新保存", color = colors.ink) }
+                        }
                         notice != null -> Text(notice!!, color = colors.ink, fontSize = 14.sp, fontWeight = FontWeight.Medium, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
                         failure != null -> {
                             Text(failure!!, color = colors.danger, fontSize = 13.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
@@ -875,13 +874,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
                             icon = DownloadIcon,
                             label = "保存到相册",
                             enabled = !saving,
-                            onClick = {
-                                if (Access.needsWritePermission(context)) {
-                                    writeLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                                } else {
-                                    pendingWriteSave = true
-                                }
-                            },
+                            onClick = { requestSave() },
                         )
                         RoundAction(Icons.Filled.Delete, "删除") { confirmDelete = true }
                         RoundAction(Icons.Filled.Info, "详情") { showInfo = true }
@@ -913,7 +906,7 @@ fun PhotoDetailScreen(model: AppModel, initial: CloudPhoto, onDismiss: () -> Uni
         )
     }
     if (showInfo) {
-        PhotoInfoSheet(item) { showInfo = false }
+        PhotoInfoSheet(item, model.uploadDevices.orEmpty().associate { it.id to it.name }) { showInfo = false }
     }
 }
 
@@ -957,6 +950,7 @@ private class LiveFrameTarget {
     var stillHeight: Int = 0
     var rotation: Int = 0
     var orientKey: Int = Int.MIN_VALUE
+    var playerListener: TextureView.SurfaceTextureListener? = null
 }
 
 private fun readVideoRotation(file: File): Int {
@@ -1181,7 +1175,7 @@ private fun RoundAction(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun PhotoInfoSheet(photo: CloudPhoto, onDismiss: () -> Unit) {
+private fun PhotoInfoSheet(photo: CloudPhoto, deviceNames: Map<String, String>, onDismiss: () -> Unit) {
     val colors = palette()
     val context = LocalContext.current
     var place by remember { mutableStateOf<String?>(null) }
@@ -1210,7 +1204,7 @@ private fun PhotoInfoSheet(photo: CloudPhoto, onDismiss: () -> Unit) {
         }
     }
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = colors.bg) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 8.dp)) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 22.dp, vertical = 8.dp)) {
             Row {
                 Text("信息", color = colors.ink, fontSize = 20.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
                 TextButton(onClick = onDismiss) { Text("完成", color = colors.ink) }
@@ -1238,6 +1232,7 @@ private fun PhotoInfoSheet(photo: CloudPhoto, onDismiss: () -> Unit) {
             }
             if (photo.duration != null && photo.duration > 0) InfoLine("时长", YunCeFormat.duration(photo.duration))
             InfoLine("时间", YunCeFormat.fullDate(photo.displayDate, weekday = true))
+            InfoLine("上传设备", photo.devices.joinToString("\n") { deviceNames[it.id] ?: it.name }.ifBlank { "未知设备" })
             if (photo.imageFilename != null) InfoLine("静图", photo.imageFilename)
             if (photo.videoFilename != null) InfoLine(if (photo.kind == PhotoKind.Live) "实况视频" else "视频", photo.videoFilename)
             Spacer(Modifier.height(28.dp))

@@ -271,8 +271,10 @@ enum MultipartBody {
         var url: URL
     }
 
-    static func make(bundle: ExportBundle) throws -> PreparedBody {
+    static func make(bundle: ExportBundle, device: UploadDevice) throws -> PreparedBody {
         var fields: [String: String] = [
+            "device_id": device.id,
+            "device_name": device.name,
             "kind": bundle.kind.rawValue,
             "width": String(bundle.width),
             "height": String(bundle.height)
@@ -407,11 +409,13 @@ enum UploadLimits {
 }
 
 final class APIClient {
+    private let device: UploadDevice
     private let jsonSession: URLSession
     private let probeSession: URLSession
     private let transfers = TransferCenter()
 
-    init() {
+    init(device: UploadDevice) {
+        self.device = device
         let configuration = URLSessionConfiguration.default
         configuration.httpMaximumConnectionsPerHost = UploadLimits.connections
         configuration.timeoutIntervalForRequest = 30
@@ -469,11 +473,20 @@ final class APIClient {
         }
     }
 
-    func listPhotos(base: URL, kind: String?, before: String?) async throws -> PhotoPage {
-        var items = [URLQueryItem(name: "limit", value: "40")]
+    func listPhotos(base: URL, kind: String?, deviceID: String?, before: String?, limit: Int = 40) async throws -> PhotoPage {
+        var items = [URLQueryItem(name: "limit", value: String(limit))]
         if let kind { items.append(URLQueryItem(name: "kind", value: kind)) }
+        if let deviceID { items.append(URLQueryItem(name: "device_id", value: deviceID)) }
         if let before { items.append(URLQueryItem(name: "before", value: before)) }
         return try await sendJSON(base: base, path: "v1/photos", method: "GET", query: items)
+    }
+
+    func renameDevice(base: URL, id: String, name: String) async throws -> [UploadDevice] {
+        struct DeviceList: Decodable { let devices: [UploadDevice] }
+        let list: DeviceList = try await sendJSON(
+            base: base, path: "v1/devices/\(id)", method: "PUT", body: ["name": name]
+        )
+        return list.devices
     }
 
     func delete(photoID: String, base: URL) async throws {
@@ -484,7 +497,7 @@ final class APIClient {
     func storedCopy(of bundle: ExportBundle?, base: URL, digest: String) async throws -> CloudPhoto? {
         var request = makeRequest(base: base, path: "v1/photos/digest", method: "POST", query: [])
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        var object: [String: Any] = ["sha256": digest]
+        var object: [String: Any] = ["sha256": digest, "device_id": device.id, "device_name": device.name]
         if let latitude = bundle?.latitude, let longitude = bundle?.longitude {
             object["latitude"] = latitude
             object["longitude"] = longitude
@@ -596,8 +609,8 @@ final class APIClient {
     }
 
     func upload(bundle: ExportBundle, base: URL, progress: @escaping (Int64, Int64) -> Void) async throws -> CloudPhoto {
-        let prepared = try await Task.detached(priority: .userInitiated) {
-            try MultipartBody.make(bundle: bundle)
+        let prepared = try await Task.detached(priority: .userInitiated) { [device] in
+            try MultipartBody.make(bundle: bundle, device: device)
         }.value
         var request = makeRequest(base: base, path: "v1/photos", method: "POST", query: [])
         request.setValue("multipart/form-data; boundary=\(prepared.boundary)", forHTTPHeaderField: "Content-Type")
@@ -842,6 +855,8 @@ final class APIClient {
 
     private func finishUpload(session: String, bundle: ExportBundle, base: URL) async throws -> CloudPhoto {
         var object: [String: Any] = [
+            "device_id": device.id,
+            "device_name": device.name,
             "kind": bundle.kind.rawValue,
             "width": bundle.width,
             "height": bundle.height

@@ -284,6 +284,176 @@ def check_parallel_uploads(client, yunce) -> None:
         assert client.delete(f"/v1/uploads/{session}").status_code == 204
 
 
+def check_taken_at(client, yunce) -> None:
+    def upload(data, **fields):
+        return client.post("/v1/photos", data={"kind": "image", **fields},
+                           files={"image": ("screen.png", data, "image/png")})
+
+    screenshot = b"screen-no-exif"
+    original = upload(screenshot).json()
+    known = upload(b"dated", taken_at="2015-02-03T10:00:00+08:00").json()
+    assert original["taken_at"] is None
+    assert known["taken_at"] == "2015-02-03T02:00:00Z"
+    before = client.get("/v1/photos").json()
+    assert [p["id"] for p in before["items"]] == [original["id"], known["id"]]
+
+    def lookup(**fields):
+        return client.post("/v1/photos/digest", json={
+            "sha256": yunce.content_digest("image", screenshot), **fields,
+        })
+
+    local = "2014-01-02T03:04:05+08:00"
+    canonical = "2014-01-01T19:04:05Z"
+    assert lookup(taken_at="bad", latitude=31, longitude=120).status_code == 400
+    assert lookup(taken_at="0001-01-01T00:00:00+08:00").status_code == 400
+    assert lookup(taken_at=local, longitude=120).status_code == 400
+    assert upload(screenshot, taken_at="bad", latitude=31, longitude=120).status_code == 400
+    assert client.get("/v1/photos").json() == before
+
+    # 仅核对指纹就能修正旧截图的排序，不重复保存，也不改动首次上传时间。
+    fixed = lookup(taken_at=local, latitude=31, longitude=120)
+    assert fixed.status_code == 200
+    expected = dict(original, taken_at=canonical, latitude=31, longitude=120, deduped=True)
+    assert fixed.json() == expected
+    assert lookup(taken_at="2016-01-01T00:00:00Z", latitude=10, longitude=20).json() == expected
+    assert upload(screenshot, taken_at="2017-01-01T00:00:00Z").json() == expected
+    after = client.get("/v1/photos").json()
+    assert after["total"] == 2
+    assert [p["id"] for p in after["items"]] == [known["id"], original["id"]]
+    assert after["items"][1]["taken_at"] == canonical
+    assert yunce.owned_photo(original["id"])["sort_at"] == canonical
+
+    # 旧版 multipart 重传也能在已有定位的情况下补齐时间。
+    other = upload(b"multipart", latitude=1, longitude=2).json()
+    again = upload(b"multipart", taken_at=local, latitude=3, longitude=4)
+    assert again.status_code == 200 and again.json() == dict(other, taken_at=canonical, deduped=True)
+    for photo in (original, known, other):
+        assert client.delete("/v1/photos/" + photo["id"]).status_code == 204
+    assert client.get("/v1/photos").json()["total"] == 0
+
+
+def check_upload_devices(client, yunce) -> None:
+    huawei = {"id": "aaaa1111-1111-4111-8111-111111111111", "name": "HUAWEI 15 Pro"}
+    iphone = {"id": "bbbb2222-2222-4222-8222-222222222222", "name": "iPhone 11"}
+    unknown = {"id": "unknown", "name": "未知设备"}
+
+    def source(device):
+        return {"device_id": device["id"], "device_name": device["name"]} if device else {}
+
+    def image(data, day, device=None, status=201):
+        response = client.post("/v1/photos", data={
+            "kind": "image", "taken_at": f"2022-01-0{day}T12:00:00Z", **source(device),
+        }, files={"image": ("photo.jpg", data, "image/jpeg")})
+        assert response.status_code == status, response.text
+        return response.json()
+
+    def page(device=None, **params):
+        if device:
+            params["device_id"] = device["id"]
+        response = client.get("/v1/photos", params=params)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    before = page()
+    assert before["total"] == 0 and before["devices"] == []
+    legacy = image(b"old-client", 1)
+    shared = image(b"same-photo", 4, huawei)
+    other = image(b"iphone-only", 3, iphone)
+    assert legacy["devices"] == [] and shared["devices"] == [huawei]
+    assert page(unknown)["items"] == [legacy]
+    assert sorted(page(huawei)["devices"], key=lambda d: d["id"]) == [huawei, iphone, unknown]
+
+    # 未知设备只是筛选项。非法设备信息不应留下新照片或部分更新已有照片。
+    snapshot = page()
+    assert client.put("/v1/devices/unknown", json={"name": "我的手机"}).status_code in (400, 404, 422)
+    assert client.put("/v1/devices/" + iphone["id"], json={"name": "长" * 49}).status_code in (400, 422)
+    assert client.post("/v1/photos", data={"kind": "image", **source(unknown)},
+                       files={"image": ("invalid.jpg", b"invalid", "image/jpeg")}).status_code == 400
+    assert client.post("/v1/photos/digest", json={
+        "sha256": yunce.content_digest("image", b"old-client"), "device_id": huawei["id"],
+        "latitude": 31.2, "longitude": 120.3,
+    }).status_code == 400
+    assert page() == snapshot
+
+    # 分片上传的实况图在确认时绑定设备，静图和视频属于同一项。
+    parts = {"image": b"still", "video": b"movie"}
+    session = "device-live"
+    assert client.post("/v1/uploads", json={"id": session, "image": 5, "video": 5}).is_success
+    for role, data in parts.items():
+        assert client.put(f"/v1/uploads/{session}/{role}", content=data,
+                          headers={"Content-Range": "bytes 0-4/5"}).is_success
+    response = client.post(f"/v1/uploads/{session}/complete", json={
+        "kind": "live", "taken_at": "2022-01-02T12:00:00Z", **source(huawei),
+    })
+    assert response.status_code == 201, response.text
+    live = response.json()
+    assert live["devices"] == [huawei] and page(huawei, kind="live")["items"] == [live]
+    assert page(iphone, kind="live")["items"] == []
+
+    # 另一台设备命中指纹时只增加关联，重试及旧客户端再次上传均不应移除原关联。
+    query = {"sha256": yunce.content_digest("image", b"same-photo"), **source(iphone)}
+    for _ in range(2):
+        match = client.post("/v1/photos/digest", json=query).json()
+        assert match["deduped"] and match["id"] == shared["id"]
+        assert sorted(match["devices"], key=lambda d: d["id"]) == [huawei, iphone]
+    assert image(b"same-photo", 4, status=200) == match
+    assert client.get("/v1/photos/" + shared["id"]).json()["devices"] == match["devices"]
+    assert [item["id"] for item in page(iphone)["items"]] == [shared["id"], other["id"]]
+
+    # 旧图补录来源后离开未知分类。设备、媒体类型和游标一起筛选时，仍报告全库总数。
+    recovered = image(b"old-client", 1, huawei, status=200)
+    assert recovered["id"] == legacy["id"] and recovered["devices"] == [huawei]
+    assert page(unknown)["items"] == []
+    first = page(huawei, kind="image", limit=1)
+    assert first["total"] == 4 and first["live_count"] == 1
+    assert sorted(first["devices"], key=lambda d: d["id"]) == [huawei, iphone]
+    assert first["items"] == [dict(match, deduped=False)] and first["next_before"]
+    second = page(huawei, kind="image", limit=1, before=first["next_before"])
+    assert second["items"] == [dict(recovered, deduped=False)] and second["next_before"] is None
+
+    # 只有重名设备需要短编号，单张详情和筛选页也应按全库设备区分。
+    vivo = {"id": "cccc3333-3333-4333-8333-333333333333", "name": "vivo 19"}
+    twin = {"id": "dddd4444-4444-4444-8444-444444444444", "name": "vivo 19"}
+    original = image(b"vivo-first", 5, vivo)
+    assert original["devices"] == [vivo]
+    another = image(b"vivo-second", 6, twin)
+    numbered = [dict(vivo, name="vivo 19 · CCCC"), dict(twin, name="vivo 19 · DDDD")]
+
+    def check_names(expected):
+        for device, photo in zip(expected, (original, another)):
+            filtered = page(device)
+            assert sorted(filtered["devices"], key=lambda d: d["id"]) == [huawei, iphone, *expected]
+            assert [item["id"] for item in filtered["items"]] == [photo["id"]]
+            assert filtered["items"][0]["devices"] == [device]
+            assert client.get("/v1/photos/" + photo["id"]).json()["devices"] == [device]
+
+    def rename(name, expected):
+        result = client.put("/v1/devices/" + vivo["id"], json={"name": name})
+        assert result.status_code == 200, result.text
+        assert sorted(result.json()["devices"], key=lambda d: d["id"]) == [huawei, iphone, *expected]
+        check_names(expected)
+
+    check_names(numbered)
+    named = dict(vivo, name="我的手机")
+    rename(named["name"], [named, twin])
+    # 上传沿用原机型名，服务器保留别名。清空后恢复默认名和重名编号。
+    assert image(b"vivo-first", 5, vivo, status=200)["devices"] == [named]
+    retry = {"sha256": yunce.content_digest("image", b"vivo-first"), **source(vivo)}
+    assert client.post("/v1/photos/digest", json=retry).json()["devices"] == [named]
+    check_names([named, twin])
+    rename("   ", numbered)
+    assert client.delete("/v1/photos/" + another["id"]).status_code == 204
+    assert page(vivo)["items"] == [original]
+    assert client.delete("/v1/photos/" + original["id"]).status_code == 204
+
+    for photo in (other, shared):
+        assert client.delete("/v1/photos/" + photo["id"]).status_code == 204
+    assert page()["devices"] == [huawei]
+    for photo in (legacy, live):
+        assert client.delete("/v1/photos/" + photo["id"]).status_code == 204
+    assert page() == before
+
+
 def check_storage(client, yunce, root: Path) -> None:
     def send(session, role, data, start=0, total=None):
         length = total or len(data)
@@ -299,10 +469,10 @@ def check_storage(client, yunce, root: Path) -> None:
         for role, part in parts.items():
             assert send(session, role, part).status_code == 200
 
-    def finish(session):
+    def finish(session, **fields):
         return client.post(f"/v1/uploads/{session}/complete", json={
             "kind": "live", "image_filename": "thumbnail.jpg", "video_filename": "recording.mp4",
-            "video_type": "video/mp4",
+            "video_type": "video/mp4", **fields,
         })
 
     image = b"original" * 4096
@@ -349,14 +519,18 @@ def check_storage(client, yunce, root: Path) -> None:
         assert r.content == video[offset:offset + 1048576]
         assert r.headers["content-range"] == f"bytes {offset}-{offset+len(r.content)-1}/{len(video)}"
 
-    # 模拟配套视频丢失，修复后原 ID 保持有效，统计不能增加。
+    # 分片上传的重复确认同样补齐时间。原片丢失后再修复，已有时间仍应保留。
+    taken = "2013-05-07T01:02:03Z"
+    begin("dated-copy", parts, digest)
+    dated = finish("dated-copy", taken_at=taken)
+    assert dated.status_code == 200 and dated.json() == dict(photo, taken_at=taken, deduped=True)
     movie = root / yunce.owned_photo(photo["id"])["video_path"]
     movie.unlink()
     assert client.post("/v1/photos/digest", json={"sha256": digest}).status_code == 404
     begin("fix-movie", parts, digest)
     with patch.object(yunce.os, "link", side_effect=OSError("no hard links")):
-        fixed = finish("fix-movie")
-    assert fixed.status_code == 200 and fixed.json()["id"] == photo["id"]
+        fixed = finish("fix-movie", taken_at="2017-05-07T01:02:03Z")
+    assert fixed.status_code == 200 and fixed.json() == dated.json()
     assert client.get(endpoint + "/video").content == video
     after = client.get("/v1/photos").json()
     assert after["total"] == base["total"] + 1 and after["live_count"] == base["live_count"] + 1
@@ -366,15 +540,15 @@ def check_storage(client, yunce, root: Path) -> None:
     assert client.get("/v1/photos").json() == base
 
     # 旧版 multipart 接口和没有预览的小图。
-    def small():
-        return client.post("/v1/photos", data={"kind": "image"},
+    def small(**fields):
+        return client.post("/v1/photos", data={"kind": "image", **fields},
                            files={"image": ("thumbnail.jpg", image, "image/jpeg")})
     original = small().json()
     assert original["has_thumbnail"] is False
     url = "/v1/photos/" + original["id"]
     path = root / yunce.owned_photo(original["id"])["image_path"]
     path.write_bytes(b"cut")
-    assert small().json()["id"] == original["id"]
+    assert small(taken_at=taken).json() == dict(original, taken_at=taken, deduped=True)
     assert client.get(url + "/image").content == image
     (root / yunce.owned_photo(original["id"])["image_path"]).unlink()
     assert client.delete(url).status_code == 204
@@ -454,6 +628,8 @@ def main() -> None:
 
             open_library = client.get("/v1/photos")
             assert open_library.status_code == 200 and open_library.json()["total"] == 0
+            check_taken_at(client, yunce)
+            check_upload_devices(client, yunce)
 
             image = client.post(
                 "/v1/photos",

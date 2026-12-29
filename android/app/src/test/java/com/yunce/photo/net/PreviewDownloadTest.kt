@@ -1,6 +1,7 @@
 package com.yunce.photo.net
 
 import com.yunce.photo.model.ApiException
+import com.yunce.photo.model.UploadDevice
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -20,7 +21,7 @@ import java.util.concurrent.atomic.AtomicReference
 
 class PreviewDownloadTest {
     @get:Rule val cache = TemporaryFolder()
-    private val client = ApiClient()
+    private val client = ApiClient(UploadDevice("test-device", "测试手机"))
 
     @Test
     fun disconnectBeforeHeadersRetriesAndCachesSuccess() {

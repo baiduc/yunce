@@ -1,12 +1,7 @@
 package com.yunce.photo.media
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
-import android.media.MediaCodec
-import android.media.MediaExtractor
-import android.media.MediaFormat
-import android.media.MediaMuxer
 import android.os.Build
 import com.yunce.photo.model.ArchiveException
 import java.io.File
@@ -14,51 +9,105 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
-import java.io.RandomAccessFile
-import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import kotlin.math.max
 
-data class MotionSpan(val start: Long, val presentationUs: Long)
+/** 图片和视频的结束位置均不包含在对应文件中。 */
+data class MotionSpan(val start: Long, val presentationUs: Long, val videoEnd: Long, val imageEnd: Long = start)
 
 object MotionPhoto {
-    fun spanOf(file: File): MotionSpan? {
-        val size = file.length()
+    private const val HEADER_LIMIT = 4 * 1024 * 1024
+
+    fun spanOf(file: File): MotionSpan? = file.inputStream().use { spanOf(it.channel) }
+
+    internal fun forUpload(file: File): MotionSpan? = file.inputStream().use {
+        spanOf(it.channel, failOnBrokenMotion = true)
+    }
+
+    /** 选择页从原件的文件描述符读取，上传时用同一套规则验证内嵌视频。 */
+    internal fun spanOf(channel: FileChannel, failOnBrokenMotion: Boolean = false): MotionSpan? {
+        val size = channel.size()
         if (size < 32) return null
-        val scan = minOf(size, 4L * 1024 * 1024).toInt()
-        val bytes = ByteArray(scan)
-        var filled = 0
-        file.inputStream().use { input ->
-            while (filled < scan) {
-                val read = input.read(bytes, filled, scan - filled)
-                if (read < 0) break
-                filled += read
-            }
+        val head = channel.readAt(0, 12) ?: return null
+        val jpeg = head[0] == 0xFF.toByte() && head[1] == 0xD8.toByte()
+        if (!jpeg && String(head, 4, 4, Charsets.US_ASCII) != "ftyp") return null
+        val appended = AppendedVideo(channel, size)
+        appended.fromFooter(jpeg)?.let { return it }
+        val span = if (jpeg) {
+            jpegSpan(channel, size, appended)
+        } else if (appended.liveLength != null) {
+            appended.afterHeif()
+        } else {
+            val data = channel.readAt(0, minOf(size, HEADER_LIMIT.toLong()).toInt()) ?: return null
+            parseSpan(channel, size, data) ?: appended.afterHeif()
         }
-        val text = String(bytes, 0, filled, Charsets.ISO_8859_1)
+        if (span == null && failOnBrokenMotion && appended.liveLength != null) {
+            throw ArchiveException("识别到动态照片，但无法提取完整视频。请检查手机相册中的原件后重试。")
+        }
+        return span
+    }
+
+    private fun jpegSpan(channel: FileChannel, size: Long, appended: AppendedVideo): MotionSpan? {
+        // 从 APP1 读标准 XMP。若没有标准目录，再检查主图之后的内容。
+        var position = 2L
+        var remainingMarkers = 1024
+        while (position < HEADER_LIMIT && position + 4 <= size && remainingMarkers-- > 0) {
+            val segment = channel.readAt(position, 4) ?: return null
+            if (segment[0] != 0xFF.toByte()) return null
+            val marker = segment[1].toInt() and 0xFF
+            when (marker) {
+                0xD9 -> return appended.afterJpeg(position)
+                0xFF -> { // 标记之前允许有填充字节。
+                    position++
+                    continue
+                }
+                0x01, in 0xD0..0xD7 -> {
+                    position += 2
+                    continue
+                }
+            }
+            val length = ((segment[2].toInt() and 0xFF) shl 8) or (segment[3].toInt() and 0xFF)
+            if (length < 2 || position + 2 + length > size) return null
+            if (marker == 0xDA) return appended.afterJpeg(position + 2 + length)
+            if (marker == 0xE1 && appended.liveLength == null) {
+                val data = channel.readAt(position + 4, length - 2) ?: return null
+                parseSpan(channel, size, data)?.let { return it }
+            }
+            position += 2 + length
+        }
+        return null
+    }
+
+    private fun parseSpan(channel: FileChannel, size: Long, data: ByteArray): MotionSpan? {
+        val text = String(data, Charsets.ISO_8859_1)
         val motion = text.contains("MotionPhoto=\"1\"") || text.contains("MicroVideo=\"1\"")
         if (!motion) return null
-        val presentation = Regex("""MotionPhotoPresentationTimestampUs="(\d+)"""")
-            .find(text)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+        val presentation = Regex("""MotionPhotoPresentationTimestampUs="(-?\d+)"""")
+            .find(text)?.groupValues?.get(1)?.toLongOrNull() ?: -1L
         val items = parseItems(text)
         if (items.isNotEmpty()) {
             var fromEnd = 0L
-            var videoStart: Long? = null
             for (item in items.asReversed()) {
-                if (item.mime.startsWith("video/") && videoStart == null && item.length > 0) {
-                    videoStart = size - fromEnd - item.length
+                if (item.length !in 0..(size - fromEnd)) return null
+                if (item.mime.startsWith("video/") && item.length > 0) {
+                    val end = size - fromEnd
+                    val start = end - item.length
+                    if (hasFtyp(channel, size, start)) {
+                        val mpvd = start >= 8 && channel.readAt(start - 4, 4)?.toString(Charsets.US_ASCII) == "mpvd"
+                        return MotionSpan(start, presentation, end, if (mpvd) start - 8 else start)
+                    }
+                    break
                 }
-                if (item.length > 0) fromEnd += item.length
+                fromEnd += item.length
+                if (item.padding !in 0..(size - fromEnd)) return null
                 fromEnd += item.padding
-            }
-            if (videoStart != null && videoStart in 1 until size && hasFtyp(file, videoStart)) {
-                return MotionSpan(videoStart, presentation)
             }
         }
         val micro = Regex("""MicroVideoOffset="(\d+)"""")
             .find(text)?.groupValues?.get(1)?.toLongOrNull()
         if (micro != null && text.contains("MicroVideo=\"1\"") && micro in 1 until size) {
             val start = size - micro
-            if (hasFtyp(file, start)) return MotionSpan(start, presentation)
+            if (hasFtyp(channel, size, start)) return MotionSpan(start, presentation, size)
         }
         return null
     }
@@ -83,8 +132,27 @@ object MotionPhoto {
         return listOf("heic", "heix", "heif", "mif1", "avif", "avis").any { head.contains(it) }
     }
 
-    fun write(jpeg: File, mp4: File, dest: File, timestampUs: Long) {
-        val app1 = app1Segment(xmpPacket(mp4.length(), timestampUs))
+    fun displayName(name: String): String {
+        val stem = name.substringBeforeLast('.').trim().ifBlank { "云册" }
+        return if (stem.endsWith("MP")) "$stem.jpg" else "${stem}_MP.jpg"
+    }
+
+    /** 只在本次保存的临时目录里组装和校验，成功后调用方才写入相册。 */
+    internal suspend fun assemble(
+        jpeg: File,
+        video: File,
+        work: File,
+        timestampUs: Long,
+        convertToMp4: suspend (File, File) -> Unit,
+    ): File {
+        val mp4 = if (isMp4(video)) video else File(work, "paired.mp4").also {
+            convertToMp4(video, it)
+            if (!it.isFile || !isMp4(it)) throw ArchiveException("实况视频转换失败，未写入相册。")
+        }
+        val videoLength = mp4.length()
+        if (videoLength <= 32) throw ArchiveException("实况视频不完整，未写入相册。")
+        val dest = File(work, "motion.jpg")
+        val app1 = app1Segment(xmpPacket(videoLength, timestampUs))
         FileInputStream(jpeg).buffered(128 * 1024).use { input ->
             FileOutputStream(dest).buffered(128 * 1024).use { output ->
                 val soi = ByteArray(2)
@@ -97,9 +165,14 @@ object MotionPhoto {
                 copyJpegRest(input, output)
             }
         }
-        FileOutputStream(dest, true).use { output ->
+        val videoStart = dest.length()
+        val copied = FileOutputStream(dest, true).use { output ->
             mp4.inputStream().use { it.copyTo(output, 256 * 1024) }
         }
+        if (copied != videoLength || spanOf(dest) != MotionSpan(videoStart, timestampUs, dest.length())) {
+            throw ArchiveException("实况图合成不完整，未写入相册。")
+        }
+        return dest
     }
 
     fun decodeToJpeg(source: File, dest: File) {
@@ -112,73 +185,6 @@ object MotionPhoto {
             }
         } finally {
             bitmap.recycle()
-        }
-    }
-
-    fun remuxMp4(input: File, output: File): Boolean {
-        val extractor = MediaExtractor()
-        var muxer: MediaMuxer? = null
-        var started = false
-        return try {
-            extractor.setDataSource(input.absolutePath)
-            val created = MediaMuxer(output.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-            muxer = created
-            val map = HashMap<Int, Int>()
-            var rotation = 0
-            var hasVideo = false
-            var capacity = 4 * 1024 * 1024
-            for (index in 0 until extractor.trackCount) {
-                val format = extractor.getTrackFormat(index)
-                val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
-                if (!mime.startsWith("video/") && !mime.startsWith("audio/")) continue
-                if (mime.startsWith("video/")) hasVideo = true
-                if (format.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
-                    capacity = max(capacity, format.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE).coerceAtMost(32 * 1024 * 1024))
-                }
-                extractor.selectTrack(index)
-                map[index] = created.addTrack(format)
-                if (mime.startsWith("video/") && format.containsKey(MediaFormat.KEY_ROTATION)) {
-                    rotation = format.getInteger(MediaFormat.KEY_ROTATION)
-                }
-            }
-            if (!hasVideo) return false
-            if (rotation != 0) created.setOrientationHint(rotation)
-            created.start()
-            started = true
-            val buffer = ByteBuffer.allocateDirect(capacity)
-            val info = MediaCodec.BufferInfo()
-            while (true) {
-                buffer.clear()
-                info.offset = 0
-                info.size = extractor.readSampleData(buffer, 0)
-                if (info.size < 0) break
-                val target = map[extractor.sampleTrackIndex]
-                if (target == null) {
-                    extractor.advance()
-                    continue
-                }
-                info.presentationTimeUs = extractor.sampleTime
-                info.flags = extractor.sampleFlags
-                created.writeSampleData(target, buffer, info)
-                extractor.advance()
-            }
-            created.stop()
-            started = false
-            output.length() > 32 && isMp4(output)
-        } catch (_: Exception) {
-            false
-        } finally {
-            if (started) {
-                try {
-                    muxer?.stop()
-                } catch (_: Exception) {
-                }
-            }
-            try {
-                muxer?.release()
-            } catch (_: Exception) {
-            }
-            extractor.release()
         }
     }
 
@@ -201,15 +207,10 @@ object MotionPhoto {
         return Regex("""(?:Item:|GCamera:|Camera:)$name="([^"]*)"""").find(body)?.groupValues?.get(1)
     }
 
-    private fun hasFtyp(file: File, offset: Long): Boolean {
-        if (offset < 0 || offset + 12 > file.length()) return false
-        RandomAccessFile(file, "r").use { random ->
-            random.seek(offset)
-            val head = ByteArray(16)
-            val read = random.read(head)
-            if (read < 8) return false
-            return String(head, 0, read, Charsets.ISO_8859_1).contains("ftyp")
-        }
+    private fun hasFtyp(channel: FileChannel, size: Long, offset: Long): Boolean {
+        if (offset !in 1..(size - 12)) return false
+        val type = channel.readAt(offset + 4, 4) ?: return false
+        return String(type, Charsets.US_ASCII) == "ftyp"
     }
 
     private fun head(file: File, count: Int): ByteArray {
@@ -365,8 +366,14 @@ object MotionPhoto {
     }
 
     private fun decodeBitmap(source: File): Bitmap {
-        if (Build.VERSION.SDK_INT >= 28) return decodeWithImageDecoder(source)
-        return BitmapFactory.decodeFile(source.path) ?: throw ArchiveException("这台手机解不了这张静图。")
+        if (Build.VERSION.SDK_INT >= 28) {
+            try {
+                return decodeWithImageDecoder(source)
+            } catch (_: java.io.IOException) {
+                // 部分 HEIC 在系统 ImageDecoder 解码失败时仍可通过预览用的 BitmapFactory 读取。
+            }
+        }
+        return decodePreview(source, 8000) ?: throw ArchiveException("这台手机无法读取实况静图，未写入相册。")
     }
 
     private fun decodeWithImageDecoder(source: File): Bitmap {

@@ -56,15 +56,15 @@ object PhotoArchive {
             copyUri(context, uri, original, phase, 0.05, 0.82, progress)
             if (original.length() <= 0) throw ArchiveException("原文件是空的，已取消上传。")
 
+            // 以原件容器为准，避免把媒体库标为视频的动态照片直接走普通视频分支。
             val mime = when {
-                hintedMime.startsWith("video/") || MotionPhoto.isMp4(original) && !MotionPhoto.isHeif(original) && !MotionPhoto.isJpeg(original) ->
-                    hintedMime.ifEmpty { "video/mp4" }
+                MotionPhoto.isJpeg(original) -> "image/jpeg"
                 MotionPhoto.isHeif(original) -> "image/heic"
-                MotionPhoto.isJpeg(original) -> hintedMime.ifEmpty { "image/jpeg" }
-                hintedMime.startsWith("image/") -> hintedMime
+                hintedMime.startsWith("video/") -> hintedMime
+                MotionPhoto.isMp4(original) -> "video/mp4"
                 else -> hintedMime.ifEmpty { "application/octet-stream" }
             }
-            val isVideo = mime.startsWith("video/") && !MotionPhoto.isHeif(original)
+            val isVideo = mime.startsWith("video/")
 
             var image: File? = null
             var video: File? = null
@@ -84,29 +84,18 @@ object PhotoArchive {
                 videoName = name
                 videoType = mime.ifEmpty { "video/mp4" }
             } else {
-                val span = imageProcessing.withPermit { MotionPhoto.spanOf(original) }
+                val span = imageProcessing.withPermit { MotionPhoto.forUpload(original) }
                 if (span != null) {
                     kind = PhotoKind.Live
-                    progress("正在导出静图", 0.84)
-                    val stillName = safeName(hintedName, "photo.jpg")
-                    val still = File(directory, "image." + stillName.substringAfterLast('.', "jpg"))
-                    copyRange(original, 0, span.start, still)
-                    var movieName = stillName.substringBeforeLast('.') + ".mp4"
-                    if (movieName == stillName) movieName = "paired.mp4"
-                    progress("正在导出实况视频", 0.9)
-                    val movie = File(directory, "video.mp4")
-                    copyRange(original, span.start, original.length(), movie)
-                    if (still.length() <= 0 || movie.length() <= 0) {
-                        throw ArchiveException("没有取到实况图的配套视频。")
-                    }
+                    val pair = splitMotion(original, span, progress)
                     original.delete()
-                    image = still
-                    video = movie
-                    imageName = stillName
-                    videoName = movieName
-                    imageType = if (MotionPhoto.isJpeg(still)) "image/jpeg" else if (MotionPhoto.isHeif(still)) "image/heic" else mime.ifEmpty { "image/jpeg" }
+                    image = pair.image
+                    video = pair.video
+                    imageName = safeName(hintedName, if (MotionPhoto.isJpeg(image)) "photo.jpg" else "photo.heic")
+                    videoName = pairedName(imageName)
+                    imageType = mime
                     videoType = "video/mp4"
-                    contentId = span.presentationUs.takeIf { it > 0 }?.toString()
+                    contentId = span.presentationUs.takeIf { it >= 0 }?.toString()
                 } else {
                     kind = PhotoKind.Image
                     val fallback = if (MotionPhoto.isHeif(original)) "photo.heic" else "photo.jpg"
@@ -131,8 +120,10 @@ object PhotoArchive {
             if (video != null && video.length() <= 0) throw ArchiveException("原文件是空的，已取消上传。")
 
             val located = readLocation(image, video)
-            val taken = readTakenAt(context, uri, image) 
             val videoMeta = video?.let { readVideoMeta(it) }
+            val taken = sourceDates(context, uri).resolve(hintedName) {
+                image?.let(::readExifTime) ?: videoMeta?.takenAt
+            }
             val imageSize = image?.let { readImageSize(it) }
             val width: Int
             val height: Int
@@ -180,9 +171,7 @@ object PhotoArchive {
         }
     }
 
-    enum class Saved { Original, Separate }
-
-    fun save(context: Context, photo: CloudPhoto, image: File?, video: File?): Saved {
+    suspend fun save(context: Context, photo: CloudPhoto, image: File?, video: File?) {
         when (photo.kind) {
             PhotoKind.Image -> {
                 val file = image ?: throw ArchiveException("没有读到照片原文件。")
@@ -214,46 +203,21 @@ object PhotoArchive {
                 val still = image ?: throw ArchiveException("没有读到照片原文件。")
                 val movie = video ?: throw ArchiveException("没有取到实况图的配套视频。")
                 val work = File(context.cacheDir, "YunCeExport/save-${UUID.randomUUID()}")
-                work.mkdirs()
+                if (!work.mkdirs()) throw ArchiveException("无法创建实况图临时文件夹，请检查剩余空间。")
                 try {
-                    val motion = File(work, "motion.jpg")
-                    try {
-                        val jpeg = File(work, "still.jpg")
-                        if (MotionPhoto.isJpeg(still)) {
-                            still.copyTo(jpeg, overwrite = true)
-                        } else {
-                            MotionPhoto.decodeToJpeg(still, jpeg)
-                        }
-                        stampExif(jpeg, photo)
-                        val mp4 = if (MotionPhoto.isMp4(movie)) movie else File(work, "paired.mp4").also {
-                            if (!MotionPhoto.remuxMp4(movie, it)) throw ArchiveException("无法转换配套视频")
-                        }
-                        val timestamp = photo.contentId?.toLongOrNull() ?: 0L
-                        MotionPhoto.write(jpeg, mp4, motion, timestamp)
-                    } catch (_: Exception) {
-                        // 编解码不支持时保留两个原件，第二项失败则撤销本次创建的第一项。
-                        val first = insert(
-                            context, still, safeName(photo.imageFilename, "云册.jpg"),
-                            photo.imageType ?: "image/jpeg", false,
-                            photo.takenAt ?: photo.createdAt, photo.latitude, photo.longitude,
-                            rewriteExif = false,
-                        )
-                        try {
-                            insert(
-                                context, movie, safeName(photo.videoFilename, "云册.mov"),
-                                photo.videoType ?: "video/mp4", true,
-                                photo.takenAt ?: photo.createdAt, photo.latitude, photo.longitude,
-                            )
-                        } catch (error: Exception) {
-                            runCatching { context.contentResolver.delete(first, null, null) }
-                            throw error
-                        }
-                        return Saved.Separate
+                    val jpeg = File(work, "still.jpg")
+                    if (MotionPhoto.isJpeg(still)) {
+                        still.copyTo(jpeg)
+                    } else {
+                        imageProcessing.withPermit { MotionPhoto.decodeToJpeg(still, jpeg) }
                     }
-                    val name = safeName(photo.imageFilename, "云册.jpg").let { raw ->
-                        val stem = raw.substringBeforeLast('.', raw)
-                        "$stem.jpg"
+                    stampExif(jpeg, photo)
+                    val timestamp = photo.contentId?.toLongOrNull()?.takeIf { it >= 0 } ?: -1L
+                    val motion = MotionPhoto.assemble(jpeg, movie, work, timestamp) { source, output ->
+                        convertMotionVideo(context, source, output)
                     }
+                    coroutineContext.ensureActive()
+                    val name = MotionPhoto.displayName(safeName(photo.imageFilename, "云册.jpg"))
                     insert(
                         context, motion, name, "image/jpeg", false,
                         photo.takenAt ?: photo.createdAt, photo.latitude, photo.longitude,
@@ -264,7 +228,6 @@ object PhotoArchive {
                 }
             }
         }
-        return Saved.Original
     }
 
     private suspend fun copyUri(
@@ -299,6 +262,60 @@ object PhotoArchive {
                 if (length > 0 && sent != length) throw ArchiveException("原文件读取不完整，请重试。")
             }
         } ?: throw ArchiveException("在相册里找不到这张照片。请允许云册访问照片后再试。")
+    }
+
+    private fun pairedName(name: String) = (name.substringBeforeLast('.') + ".mp4")
+        .takeUnless { it == name } ?: "paired.mp4"
+
+    internal data class MotionPair(val image: File, val video: File)
+
+    internal suspend fun splitMotion(
+        original: File,
+        span: MotionSpan,
+        progress: (String, Double) -> Unit = { _, _ -> },
+    ): MotionPair {
+        if (span.imageEnd !in 1..span.start || span.start >= span.videoEnd || span.videoEnd > original.length()) {
+            throw ArchiveException("动态照片原片读取不完整。")
+        }
+        val ext = if (MotionPhoto.isJpeg(original)) ".jpg" else ".heic"
+        val still = File.createTempFile("still-", ext, original.parentFile)
+        var movie: File? = null
+        try {
+            progress("正在导出实况静图", 0.84)
+            copyRange(original, 0, span.imageEnd, still)
+            progress("正在导出实况视频", 0.9)
+            movie = File.createTempFile("motion-", ".mp4", original.parentFile)
+            copyRange(original, span.start, span.videoEnd, movie)
+            return MotionPair(still, movie)
+        } catch (error: Exception) {
+            still.delete()
+            movie?.delete()
+            throw error
+        }
+    }
+
+    /** 旧版队列可能已把整张华为动态照片当成静图缓存。保留原件直到新清单写入成功。 */
+    internal suspend fun upgradeCachedMotion(bundle: ExportBundle): ExportBundle {
+        val original = bundle.image?.takeIf { bundle.kind == PhotoKind.Image } ?: return bundle
+        val span = imageProcessing.withPermit { MotionPhoto.forUpload(original) } ?: return bundle
+        val pair = splitMotion(original, span)
+        try {
+            val meta = readVideoMeta(pair.video)
+            return bundle.copy(
+                kind = PhotoKind.Live,
+                image = pair.image,
+                video = pair.video,
+                videoFilename = pairedName(bundle.imageFilename ?: "photo.jpg"),
+                videoType = "video/mp4",
+                contentId = span.presentationUs.takeIf { it >= 0 }?.toString(),
+                duration = meta?.durationSeconds,
+                takenAt = bundle.takenAt ?: meta?.takenAt,
+            )
+        } catch (error: Exception) {
+            pair.image.delete()
+            pair.video.delete()
+            throw error
+        }
     }
 
     private suspend fun copyRange(source: File, start: Long, end: Long, dest: File) {
@@ -344,11 +361,11 @@ object PhotoArchive {
         return name.replace("/", "_").replace(":", "_")
     }
 
-    private data class VideoMeta(val width: Int, val height: Int, val durationSeconds: Double?)
+    private data class VideoMeta(val width: Int, val height: Int, val durationSeconds: Double?, val takenAt: Long?)
 
-    private fun readVideoMeta(file: File): VideoMeta? {
+    private fun readVideoMeta(file: File): VideoMeta? = try {
         val retriever = MediaMetadataRetriever()
-        return try {
+        try {
             retriever.setDataSource(file.absolutePath)
             val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
             var width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
@@ -359,12 +376,14 @@ object PhotoArchive {
                 width = height
                 height = swap
             }
-            VideoMeta(width, height, durationMs?.let { it / 1000.0 })
-        } catch (_: Exception) {
-            null
+            val takenAt = MediaTime.fromVideo(retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DATE))
+            VideoMeta(width, height, durationMs?.let { it / 1000.0 }, takenAt)
         } finally {
             retriever.release()
         }
+    } catch (_: Exception) {
+        // 元数据服务不可用时也保留已经校验、拆分好的视频。
+        null
     }
 
     private fun readImageSize(file: File): Pair<Int, Int>? {
@@ -392,28 +411,47 @@ object PhotoArchive {
         return width to height
     }
 
-    private fun readTakenAt(context: Context, uri: Uri, image: File?): Long? {
-        val columns = arrayOf(MediaStore.MediaColumns.DATE_TAKEN)
-        try {
+    // 旧版队列可能已经缓存了原片，但没有记录时间。临时副本的修改时间是导出时间，不能用于排序。
+    internal fun recoverTime(context: Context, uri: Uri, bundle: ExportBundle): ExportBundle {
+        if (bundle.takenAt != null) return bundle
+        val taken = sourceDates(context, uri).resolve(bundle.imageFilename ?: bundle.videoFilename) {
+            bundle.image?.let(::readExifTime) ?: bundle.video?.let { readVideoMeta(it)?.takenAt }
+        }
+        return bundle.copy(takenAt = taken)
+    }
+
+    private fun sourceDates(context: Context, uri: Uri): MediaDates {
+        val taken = MediaStore.MediaColumns.DATE_TAKEN
+        val modified = MediaStore.MediaColumns.DATE_MODIFIED
+        val added = MediaStore.MediaColumns.DATE_ADDED
+        fun query(vararg columns: String): MediaDates? = try {
             context.contentResolver.query(uri, columns, null, null, null)?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val index = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_TAKEN)
-                    if (index >= 0 && !cursor.isNull(index)) {
-                        val value = cursor.getLong(index)
-                        if (value > 0) return value
-                    }
+                if (!cursor.moveToFirst()) return@use MediaDates()
+                fun value(column: String): Long? {
+                    val index = cursor.getColumnIndex(column)
+                    if (index < 0 || cursor.isNull(index)) return null
+                    return cursor.getString(index)?.toLongOrNull()
                 }
+                MediaDates(value(taken), value(modified), value(added))
             }
         } catch (_: Exception) {
+            null
         }
-        if (image == null) return null
+        // 个别媒体提供方会拒绝包含不支持字段的整个查询。
+        return query(taken, modified, added) ?: MediaDates(
+            query(taken)?.takenMillis,
+            query(modified)?.modifiedSeconds,
+            query(added)?.addedSeconds,
+        )
+    }
+
+    private fun readExifTime(image: File): Long? {
         return try {
             val exif = ExifInterface(image)
-            val text = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)
-                ?: exif.getAttribute(ExifInterface.TAG_DATETIME)
-            if (text.isNullOrEmpty()) null else {
-                SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).parse(text)?.time
-            }
+            fun read(tag: String, offset: String) = MediaTime.fromExif(exif.getAttribute(tag), exif.getAttribute(offset))
+            read(ExifInterface.TAG_DATETIME_ORIGINAL, ExifInterface.TAG_OFFSET_TIME_ORIGINAL)
+                ?: read(ExifInterface.TAG_DATETIME_DIGITIZED, ExifInterface.TAG_OFFSET_TIME_DIGITIZED)
+                ?: read(ExifInterface.TAG_DATETIME, ExifInterface.TAG_OFFSET_TIME)
         } catch (_: Exception) {
             null
         }

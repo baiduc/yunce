@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
+import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.util.Size
 import androidx.activity.compose.BackHandler
@@ -51,6 +52,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -59,14 +61,23 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.yunce.photo.media.LibraryAccess
+import com.yunce.photo.media.MotionPhoto
 import com.yunce.photo.model.AppModel
+import com.yunce.photo.model.PhotoKind
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.coroutineContext
 
-private data class DeviceMedia(val uri: Uri, val video: Boolean)
+private class DeviceMedia(val uri: Uri, val video: Boolean) {
+    // 仅缓存当前相册列表里看过的项目。刷新列表后，同一 URI 的内容也可能变化。
+    var kind: PhotoKind? = if (video) PhotoKind.Video else null
+}
+
+private val motionChecks = Semaphore(2)
 
 @Composable
 fun DeviceLibraryScreen(
@@ -237,38 +248,69 @@ fun DeviceLibraryScreen(
 private fun DeviceCell(item: DeviceMedia, selected: Boolean, onClick: () -> Unit) {
     val colors = palette()
     val context = LocalContext.current
-    var bitmap by remember(item.uri) { mutableStateOf<Bitmap?>(null) }
-    LaunchedEffect(item.uri) {
+    var bitmap by remember(item) { mutableStateOf<Bitmap?>(null) }
+    var kind by remember(item) { mutableStateOf(item.kind ?: PhotoKind.Image) }
+    LaunchedEffect(item) {
         bitmap = withContext(Dispatchers.IO) {
             runCatching { loadDeviceThumb(context, item) }.getOrNull()
+        }
+        if (item.kind == null) {
+            val detected = motionChecks.withPermit {
+                withContext(Dispatchers.IO) { detectPhotoKind(context, item.uri) }
+            }
+            if (detected != null) {
+                item.kind = detected
+                kind = detected
+            }
         }
     }
     Box(
         Modifier
             .aspectRatio(1f)
             .background(colors.elevated)
-            .semantics { contentDescription = if (item.video) "视频" else "照片" }
+            .semantics { contentDescription = kind.title }
             .toggleable(value = selected, role = Role.Checkbox) { onClick() },
     ) {
         val image = bitmap
         if (image != null) {
             Image(image.asImageBitmap(), contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
         }
-        if (item.video) {
-            Icon(
-                Icons.Filled.PlayArrow,
-                contentDescription = null,
-                tint = colors.ink,
+        SelectionOverlay(selected)
+        if (kind != PhotoKind.Image) {
+            Row(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
                     .padding(6.dp)
                     .clip(RoundedCornerShape(6.dp))
                     .background(colors.bg.copy(alpha = 0.82f))
-                    .padding(5.dp)
-                    .size(12.dp),
-            )
+                    .padding(horizontal = 6.dp, vertical = 4.dp)
+                    .clearAndSetSemantics { },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                if (kind == PhotoKind.Live) {
+                    LiveMark(12.dp)
+                } else {
+                    Icon(Icons.Filled.PlayArrow, null, tint = colors.ink, modifier = Modifier.size(12.dp))
+                }
+                Text(
+                    if (kind == PhotoKind.Live) "实况" else "视频",
+                    color = colors.ink, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1,
+                )
+            }
         }
-        SelectionOverlay(selected)
+    }
+}
+
+private fun detectPhotoKind(context: Context, uri: Uri): PhotoKind? {
+    return try {
+        val descriptor = context.contentResolver.openFileDescriptor(uri, "r") ?: return null
+        ParcelFileDescriptor.AutoCloseInputStream(descriptor).use { stream ->
+            if (MotionPhoto.spanOf(stream.channel) != null) PhotoKind.Live else PhotoKind.Image
+        }
+    } catch (_: Exception) {
+        // 授权变化或原件暂不可读时仍保留缩略图，不缓存本次结果。
+        null
     }
 }
 

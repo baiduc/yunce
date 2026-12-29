@@ -157,7 +157,6 @@ internal fun SelectionDialogs(model: AppModel) {
             LibraryAction.Delete -> "已从云册删除 ${result.succeeded} 项"
         }
         val notes = buildList {
-            if (result.separate > 0) add("${result.separate} 张实况图的照片和视频已分别保存。")
             if (result.failed > 0) add("${result.failed} 项失败。${result.error.orEmpty()}")
             if (result.skipped > 0) add("${result.skipped} 项未处理。")
             if (result.failed + result.skipped > 0) add("未完成的项目仍保持选中，可以重试。")

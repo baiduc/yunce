@@ -4,19 +4,25 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -26,17 +32,21 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.yunce.photo.media.Access
 import com.yunce.photo.media.LibraryAccess
 import com.yunce.photo.model.AppModel
+import com.yunce.photo.model.UploadDevice
 import com.yunce.photo.model.UploadParallelism
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -120,6 +130,8 @@ fun SettingsScreen(model: AppModel, onDismiss: () -> Unit) {
                 fontSize = 13.sp,
             )
 
+            UploadDeviceSettings(model)
+
             SectionTitle("本机缓存")
             Text(cacheText, color = colors.ink, fontSize = 14.sp)
             TextButton(onClick = {
@@ -128,7 +140,7 @@ fun SettingsScreen(model: AppModel, onDismiss: () -> Unit) {
 
             SectionTitle("实况图")
             Text(
-                "上传时会原样带走静图和配套视频，不转成普通照片或普通视频。在云册里按住画面就能播放。保存到系统相册后，会写成动态照片，在相册里按住同样能播，声音也在。",
+                "保存实况图时，云册会把照片和视频合成一张动态照片。支持动态照片的系统相册可以播放。合成失败时会提示你，不会分开保存。",
                 color = colors.muted,
                 fontSize = 14.sp,
             )
@@ -143,6 +155,101 @@ fun SettingsScreen(model: AppModel, onDismiss: () -> Unit) {
             Spacer(Modifier.height(24.dp))
         }
     }
+}
+
+@Composable
+private fun UploadDeviceSettings(model: AppModel) {
+    val choices = model.uploadDevices ?: return
+    val devices = choices.filterNot { it.id == UploadDevice.UNKNOWN }
+    val colors = palette()
+    var editingId by remember { mutableStateOf<String?>(null) }
+    SectionTitle("上传设备")
+    Text(
+        if (devices.isEmpty()) "用新版云册上传后，这里会显示手机型号。"
+        else "点按设备可修改机型名称。连接这台电脑的手机都会看到新名称。",
+        color = colors.muted, fontSize = 13.sp,
+    )
+    if (choices.size > devices.size) {
+        Text("未记录上传设备的照片归在「未知设备」。重新选择原件上传即可补录。", color = colors.muted, fontSize = 13.sp)
+    }
+    devices.forEach { device ->
+        Row(
+            Modifier.fillMaxWidth()
+                .clickable(role = Role.Button, onClickLabel = "修改机型名称") { editingId = device.id }
+                .heightIn(min = 48.dp)
+                .padding(vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(device.name, color = colors.ink, modifier = Modifier.weight(1f))
+            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = colors.muted)
+        }
+    }
+    devices.firstOrNull { it.id == editingId }?.let { device ->
+        RenameDeviceDialog(model, device) { editingId = null }
+    }
+}
+
+private const val MAX_DEVICE_NAME = 48
+
+private fun String.deviceNameLength() = codePointCount(0, length)
+
+@Composable
+private fun RenameDeviceDialog(model: AppModel, device: UploadDevice, onDismiss: () -> Unit) {
+    val colors = palette()
+    val scope = rememberCoroutineScope()
+    var name by remember(device.id) {
+        mutableStateOf(device.name.takeIf { it.deviceNameLength() <= MAX_DEVICE_NAME }.orEmpty())
+    }
+    var saving by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    AlertDialog(
+        onDismissRequest = { if (!saving) onDismiss() },
+        containerColor = colors.bg,
+        title = { Text("修改机型名称", color = colors.ink) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = {
+                        if (it.deviceNameLength() <= MAX_DEVICE_NAME) {
+                            name = it
+                            error = null
+                        }
+                    },
+                    label = { Text("机型名称") },
+                    placeholder = { Text("当前为 ${device.name}") },
+                    supportingText = { Text("${name.deviceNameLength()} / $MAX_DEVICE_NAME") },
+                    singleLine = true,
+                    enabled = !saving,
+                    isError = error != null,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text("清空后可恢复默认名称。", color = colors.muted, fontSize = 13.sp)
+                error?.let { Text(it, color = colors.danger, modifier = Modifier.padding(top = 8.dp)) }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !saving && name.trim() != device.name,
+                onClick = {
+                    saving = true
+                    error = null
+                    scope.launch {
+                        error = model.renameDevice(device, name.trim())
+                        saving = false
+                        if (error == null) onDismiss()
+                    }
+                },
+            ) {
+                Text(when {
+                    saving -> "保存中"
+                    name.isBlank() -> "恢复默认"
+                    else -> "保存"
+                })
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss, enabled = !saving) { Text("取消") } },
+    )
 }
 
 @Composable
